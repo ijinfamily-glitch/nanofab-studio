@@ -835,10 +835,11 @@ dependencies = [
 
 [[package]]
 name = "nanofab"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "egui",
  "egui-winit",
+ "libc",
  "png 0.17.16",
  "rayon",
  "rfd",
@@ -846,6 +847,7 @@ dependencies = [
  "serde_json",
  "softbuffer",
  "tempfile",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

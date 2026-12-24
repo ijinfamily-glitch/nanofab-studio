@@ -1,3 +1,6 @@
+use crate::inspect::Plane;
+#[path = "tools.rs"]
+mod tools;
 use crate::{
     engine::{Engine, Volume},
     model::*,
@@ -153,10 +156,11 @@ fn style(ctx: &Context) {
 type Reply = (u64, Result<Arc<Volume>, String>, f32);
 type Snapshot = (Project, usize);
 enum Action {
+    Restore(Project),
     Load(Project),
     Exit,
 }
-type SectionKey = (Slice, Vec2, Vec2, f32, [usize; 2]);
+type SectionKey = (Plane, bool, Vec2, Vec2, f32, [usize; 2]);
 type Inbox = Arc<Mutex<Option<(u64, Project, usize)>>>;
 struct Workspace {
     v: Arc<Volume>,
@@ -166,6 +170,18 @@ struct Workspace {
     section: Option<(SectionKey, TextureHandle)>,
 }
 pub struct Studio {
+    tab: usize,
+    opacity: [u8; 20],
+    ab: Option<[usize; 4]>,
+    anchor: Option<[usize; 2]>,
+    reference: Option<(Arc<Volume>, String)>,
+    report: Vec<String>,
+    inspection_mask: usize,
+    target: f32,
+    roi: [usize; 4],
+    detail: f32,
+    backup: Option<Instant>,
+    recovered: bool,
     p: Project,
     index: usize,
     saved: Project,
@@ -188,6 +204,7 @@ pub struct Studio {
     scroll_to: bool,
     play: Option<Instant>,
     points: Vec<[f32; 2]>,
+    point_cells: [[usize; 2]; 2],
     section_zoom: f32,
     section_pan: Vec2,
     add: bool,
@@ -196,6 +213,7 @@ pub struct Studio {
     origin: Option<[usize; 2]>,
     grid: bool,
     confirm: Option<Action>,
+    pub limited: bool,
     pub exit: bool,
     pub capture: Option<PathBuf>,
     help: bool,
@@ -228,6 +246,18 @@ impl Studio {
         let p = example(0);
         let mut a = Self {
             index: p.steps.len() - 1,
+            tab: 0,
+            opacity: [100; 20],
+            ab: None,
+            anchor: None,
+            reference: None,
+            report: vec![],
+            inspection_mask: 0,
+            target: p.steps[0].nm,
+            roi: [0, 0, p.die.w, p.die.d],
+            detail: p.die.unit,
+            backup: None,
+            recovered: false,
             saved: p.clone(),
             p,
             undo: vec![],
@@ -254,6 +284,7 @@ impl Studio {
             scroll_to: true,
             play: None,
             points: vec![],
+            point_cells: [[0; 2]; 2],
             section_zoom: 1.,
             section_pan: Vec2::ZERO,
             add: false,
@@ -262,14 +293,30 @@ impl Studio {
             origin: None,
             grid: false,
             confirm: None,
+            limited: false,
             exit: false,
             capture: None,
             help: false,
         };
+        if crate::recovery::path().is_some_and(|p| p.is_file()) {
+            a.message(Ok("프로젝트 메뉴에서 자동 저장본을 열 수 있습니다".into()))
+        }
         a.run();
         a
     }
     fn run(&mut self) {
+        self.report.clear();
+        if self.reference.as_ref().is_some_and(|(v, _)| {
+            v.w != self.p.die.w || v.d != self.p.die.d || v.unit != self.p.die.unit
+        }) {
+            self.reference = None;
+        }
+        if self
+            .ab
+            .is_some_and(|[a, b, c, d]| a.max(c) >= self.p.die.w || b.max(d) >= self.p.die.d)
+        {
+            self.ab = None;
+        }
         self.gen += 1;
         self.pending = true;
         self.error.clear();
@@ -281,7 +328,7 @@ impl Studio {
         }
     }
     fn dirty(&self) -> bool {
-        self.p != self.saved
+        self.recovered || self.p != self.saved
     }
     fn request(&mut self, action: Action) {
         if self.dirty() {
@@ -293,6 +340,10 @@ impl Studio {
     fn apply(&mut self, action: Action) {
         match action {
             Action::Exit => self.exit = true,
+            Action::Restore(p) => {
+                self.apply(Action::Load(p));
+                self.recovered = true;
+            }
             Action::Load(p) => {
                 self.index = p.steps.len() - 1;
                 self.slice = Slice {
@@ -305,6 +356,15 @@ impl Studio {
                     cut: true,
                     hidden: 0,
                 };
+                self.tab = 0;
+                self.ab = None;
+                self.anchor = None;
+                self.reference = None;
+                self.opacity = [100; 20];
+                self.inspection_mask = 0;
+                self.target = p.steps[0].nm;
+                self.backup = None;
+                self.recovered = false;
                 self.p = p;
                 self.saved = self.p.clone();
                 self.cam = Camera::default();
@@ -334,6 +394,7 @@ impl Studio {
             let old = self.p.clone();
             self.import_gds(path);
             if self.p != old {
+                self.backup = Some(Instant::now());
                 self.undo.push((old, self.index));
                 if self.undo.len() > 40 {
                     self.undo.remove(0);
@@ -348,14 +409,18 @@ impl Studio {
                 return Err("16 MiB 이하 JSON만 열 수 있습니다".into());
             }
             let mut p: Project =
-                serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+                serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
                     .map_err(|e| e.to_string())?;
             p.extra.remove("editorIndex");
             p.validate()?;
             Ok(p)
         };
         match read() {
-            Ok(p) => self.request(Action::Load(p)),
+            Ok(p) => self.request(if crate::recovery::path().as_ref() == Some(&path) {
+                Action::Restore(p)
+            } else {
+                Action::Load(p)
+            }),
             Err(e) => self.message(Err(e)),
         }
     }
@@ -365,7 +430,7 @@ impl Studio {
                 return Err("GDS 한도 8 MiB".into());
             }
             let (die, masks, [x, y]) = crate::gds::decode(
-                &std::fs::read(path).map_err(|e| e.to_string())?,
+                &std::fs::read(&path).map_err(|e| e.to_string())?,
                 &self.p.die,
             )?;
             let mut p = self.p.clone();
@@ -412,6 +477,8 @@ impl Studio {
         match result {
             Ok(()) => {
                 self.saved = self.p.clone();
+                self.recovered = false;
+                self.backup = None;
                 self.message(Ok("프로젝트 저장 완료".into()));
                 true
             }
@@ -436,6 +503,7 @@ impl Studio {
         if let Some((p, i)) = a.pop() {
             b.push((std::mem::replace(&mut self.p, p), self.index));
             self.index = i;
+            self.backup = Some(Instant::now());
             self.scroll_to = true;
             self.mask = None;
             self.play = None;
@@ -539,14 +607,30 @@ impl Studio {
                     }
                 }
                 self.last_edit = now;
+                self.backup = Some(now);
                 self.redo.clear();
                 self.play = None;
             }
             self.run();
             ctx.request_repaint()
         }
-        if self.slice != old_slice {
+        if let Some(t) = self.backup {
+            if t.elapsed() >= Duration::from_millis(900) {
+                self.backup = None;
+                if self.dirty() && self.p.validate().is_ok() {
+                    if let Err(e) = crate::recovery::write(&self.p) {
+                        self.message(Err(e))
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250))
+            }
+        }
+        if self.slice != old_slice
+            && (self.slice.axis != old_slice.axis || self.slice.pos != old_slice.pos)
+        {
             self.points.clear();
+            self.report.clear();
             ctx.request_repaint()
         }
         if self.pending {
@@ -611,6 +695,12 @@ impl Studio {
                             ui.close_menu();
                             self.save();
                         }
+                        if let Some(path) = crate::recovery::path().filter(|p| p.is_file()) {
+                            if ui.button("자동 저장본 복구").clicked() {
+                                ui.close_menu();
+                                self.open(path)
+                            }
+                        }
                         if ui.button("GDSII 마스크 가져오기").clicked() {
                             ui.close_menu();
                             if let Some(path) = dialog(None, "gds") {
@@ -627,6 +717,8 @@ impl Studio {
                         }
                     });
                     if button(ui, "격자", false).clicked() {
+                        self.roi = [0, 0, self.p.die.w, self.p.die.d];
+                        self.detail = self.p.die.unit;
                         self.grid = true
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -702,8 +794,13 @@ impl Studio {
                     }));
                     let d = &self.p.die;
                     ui.label(sub(format!(
-                        "   CPU  {} 스레드     /     {} nm 격자     /     {} × {} nm",
+                        "   CPU  {} 스레드 · {}     /     {} nm 격자     /     {} × {} nm",
                         rayon::current_num_threads(),
+                        if self.limited {
+                            "16 GB 제한"
+                        } else {
+                            "OS 제한 미적용"
+                        },
                         d.unit,
                         d.w as f32 * d.unit,
                         d.d as f32 * d.unit
@@ -722,7 +819,7 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else {
-                            "NanoFab Studio    1.0"
+                            "NanoFab Studio    1.1"
                         }));
                     });
                 });
@@ -846,7 +943,9 @@ impl Studio {
                                 true,
                                 fg,
                             );
-                            let suffix = if s.off {
+                            let suffix = if s.op == "stack" && !s.off {
+                                format!("{}회 반복", s.param("cycles", 2.))
+                            } else if s.off {
                                 "비활성".into()
                             } else if has_nm(&s.op) {
                                 format!("{} nm", s.nm)
@@ -897,6 +996,14 @@ impl Studio {
             )
             .show_separator_line(true)
             .show(ctx, |ui| {
+                let width = (ui.available_width() - 6.) / 2.;
+                segment(ui, &["공정 설정", "구조 분석"], &mut self.tab, width);
+                if self.tab == 1 {
+                    ScrollArea::vertical()
+                        .id_salt("analysis")
+                        .show(ui, |ui| self.analysis(ui));
+                    return;
+                }
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -906,7 +1013,7 @@ impl Studio {
                         let u = self.p.die.unit;
                         let s = &mut self.p.steps[idx];
                         ui.horizontal(|ui| {
-                            ui.label(title("공정 설정"));
+                            ui.label(sub(format!("단계 {:02}", idx + 1)));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if idx > 0 {
                                     let mut active = !s.off;
@@ -976,6 +1083,52 @@ impl Studio {
                                     }
                                 });
                             });
+                        }
+                        if s.op == "stack" {
+                            let mut mat = s.param("secondMat", 7.) as u8;
+                            ui.horizontal(|ui| {
+                                ui.label("두 번째 막");
+                                ComboBox::from_id_salt("second")
+                                    .selected_text(MAT[mat as usize].0)
+                                    .width(80.)
+                                    .show_ui(ui, |ui| {
+                                        for (i, m) in MAT.iter().enumerate().skip(1) {
+                                            if i != 14
+                                                && ui
+                                                    .selectable_value(&mut mat, i as u8, m.0)
+                                                    .clicked()
+                                            {
+                                                s.params.insert("secondMat".into(), mat as f32);
+                                            }
+                                        }
+                                    });
+                            });
+                            let mut thick = s.param("secondNm", 10.);
+                            let mut count = s.param("cycles", 2.) as usize;
+                            ui.horizontal(|ui| {
+                                ui.label("두께");
+                                if ui
+                                    .add(
+                                        DragValue::new(&mut thick)
+                                            .range(u..=10000.)
+                                            .speed(u)
+                                            .suffix(" nm"),
+                                    )
+                                    .changed()
+                                {
+                                    s.params.insert("secondNm".into(), (thick / u).round() * u);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("반복");
+                                if ui
+                                    .add(DragValue::new(&mut count).range(1..=4096).suffix("회"))
+                                    .changed()
+                                {
+                                    s.params.insert("cycles".into(), count as f32);
+                                }
+                            });
+                            ui.label(sub(format!("총 {} nm", (s.nm + thick) * count as f32)));
                         }
                         if s.op == "develop" {
                             ui.checkbox(&mut s.negative, "음성 PR");
@@ -1137,14 +1290,18 @@ impl Studio {
                         ui.add_space(4.);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            ui.label(title("재료 표시"));
+                            ui.label(title("재료 · 불투명도"));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.link("전체 표시").clicked() {
-                                    self.slice.hidden = 0
+                                    self.slice.hidden = 0;
+                                    self.opacity = [100; 20];
+                                    if let Some(v) = &mut self.view {
+                                        v.mesh = None;
+                                    }
                                 }
                             });
                         });
-                        if let Some(v) = &self.view {
+                        if let Some(v) = &mut self.view {
                             let sum = v.stats[1..].iter().sum::<u64>().max(1);
                             ui.spacing_mut().item_spacing.y = 1.;
                             for (i, &count) in v.stats.iter().enumerate().skip(1) {
@@ -1155,7 +1312,7 @@ impl Studio {
                                     vec2(ui.available_width(), 29.),
                                     Sense::click(),
                                 );
-                                let p = ui.painter();
+                                let p = &ui.painter().clone();
                                 let on = self.slice.hidden & (1 << i) == 0;
                                 if resp.hovered() {
                                     p.rect_filled(r, 6, SOFT);
@@ -1175,15 +1332,23 @@ impl Studio {
                                     false,
                                     if on { INK } else { MUTED },
                                 );
-                                txt(
-                                    p,
-                                    r.right_center() - vec2(31., 0.),
-                                    Align2::RIGHT_CENTER,
-                                    format!("{:.1}%", count as f64 * 100. / sum as f64),
-                                    12.,
-                                    false,
-                                    MUTED,
+                                let pct = format!("{:.1}% 체적", count as f64 * 100. / sum as f64);
+                                let area = Rect::from_center_size(
+                                    r.right_center() - vec2(63., 0.),
+                                    vec2(68., 24.),
                                 );
+                                if ui
+                                    .put(
+                                        area,
+                                        DragValue::new(&mut self.opacity[i])
+                                            .range(1..=100)
+                                            .suffix("%"),
+                                    )
+                                    .on_hover_text(format!("3D 불투명도 · {pct}"))
+                                    .changed()
+                                {
+                                    v.mesh = None;
+                                }
                                 let c = r.right_center() - vec2(12., 0.);
                                 let stroke = Stroke::new(1.3, if on { BLUE } else { MUTED });
                                 p.add(Shape::ellipse_stroke(c, vec2(8., 5.), stroke));
@@ -1192,7 +1357,11 @@ impl Studio {
                                 } else {
                                     p.line_segment([c - vec2(7., 7.), c + vec2(7., 7.)], stroke);
                                 }
-                                if resp.clicked() {
+                                if resp.clicked()
+                                    && resp
+                                        .interact_pointer_pos()
+                                        .is_none_or(|p| !area.contains(p))
+                                {
                                     self.slice.hidden ^= 1 << i
                                 }
                                 if resp.secondary_clicked() {
@@ -1265,7 +1434,11 @@ impl Studio {
                                     ..Default::default()
                                 }
                             }
-                            ui.toggle_value(&mut self.slice.cut, "절단");
+                            if self.ab.is_none() {
+                                ui.toggle_value(&mut self.slice.cut, "절단");
+                            } else {
+                                ui.label(sub("자유 단면"));
+                            }
                         });
                     },
                 );
@@ -1285,25 +1458,32 @@ impl Studio {
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
                         ui.label(title("단면"));
-                        let mut axis = match self.slice.axis {
-                            1 => 0,
-                            0 => 1,
-                            _ => 2,
-                        };
-                        segment(ui, &["XZ", "YZ", "XY"], &mut axis, 40.);
-                        let dim = match axis {
-                            0 => 1,
-                            1 => 0,
-                            _ => 2,
-                        };
-                        let limit = self.slice.dims(&ws.v)[dim];
-                        if self.slice.axis != dim {
-                            self.slice.axis = dim;
-                            self.slice.pos = limit / 2;
-                            self.section_zoom = 1.;
-                            self.section_pan = Vec2::ZERO;
+                        if self.ab.is_some() {
+                            ui.label(title("A → B"));
+                            if button(ui, "직교 단면", false).clicked() {
+                                self.set_line(None)
+                            }
+                        } else {
+                            let mut axis = match self.slice.axis {
+                                1 => 0,
+                                0 => 1,
+                                _ => 2,
+                            };
+                            segment(ui, &["XZ", "YZ", "XY"], &mut axis, 40.);
+                            let dim = match axis {
+                                0 => 1,
+                                1 => 0,
+                                _ => 2,
+                            };
+                            let limit = self.slice.dims(&ws.v)[dim];
+                            if self.slice.axis != dim {
+                                self.slice.axis = dim;
+                                self.slice.pos = limit / 2;
+                                self.section_zoom = 1.;
+                                self.section_pan = Vec2::ZERO;
+                            }
+                            self.slice_controls(ui, &ws.v);
                         }
-                        self.slice_controls(ui, &ws.v);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add_enabled(!self.pending, Button::new("CSV").corner_radius(8))
@@ -1376,12 +1556,15 @@ impl Studio {
             self.cam = Camera::default()
         }
         let mut key = self.slice;
+        if self.ab.is_some() {
+            key.cut = false
+        }
         if !key.cut {
             key.pos = 0;
             key.axis = 0
         }
         if ws.mesh.as_ref().is_none_or(|(s, _)| *s != key) {
-            match Mesh::build(&ws.v, key) {
+            match Mesh::with_opacity(&ws.v, key, self.opacity) {
                 Ok(m) => {
                     ws.mesh = Some((key, m));
                     ws.frame = None
@@ -1407,7 +1590,16 @@ impl Studio {
         } else {
             0.87
         };
-        let scale = scale.min((5_000_000. / r.area()).sqrt());
+        let budget = if mesh.ray {
+            if high {
+                1_500_000.
+            } else {
+                350_000.
+            }
+        } else {
+            5_000_000.
+        };
+        let scale = scale.min((budget / r.area()).sqrt());
         let (w, h) = (
             (r.width() * scale).max(2.) as usize,
             (r.height() * scale).max(2.) as usize,
@@ -1476,7 +1668,7 @@ impl Studio {
             true,
             MUTED,
         );
-        if self.mode == 1 {
+        if self.mode == 1 && self.ab.is_none() {
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(Rect::from_min_size(r.min + vec2(14., 12.), vec2(300., 32.)))
@@ -1490,7 +1682,7 @@ impl Studio {
                 let xyz = std::array::from_fn::<usize, 3, _>(|i| {
                     (xyz[i].floor() as usize).min(self.slice.dims(&ws.v)[i] - 1)
                 });
-                if resp.clicked() {
+                if resp.clicked() && self.ab.is_none() {
                     self.slice.pos = xyz[self.slice.axis]
                 }
                 let [x, y, z] = xyz.map(|v| v as f32 * ws.v.unit);
@@ -1511,8 +1703,16 @@ impl Studio {
     }
     fn section(&mut self, ui: &mut Ui, r: Rect, ws: &mut Workspace) {
         let v = &ws.v;
-        let s = self.slice;
-        let (nx, ny) = s.size(v);
+        let s = Plane {
+            s: self.slice,
+            ab: self.ab,
+        };
+        let pitch = s.pitch();
+        let (nx, mut ny) = s.size(v);
+        if let Some((old, _)) = &self.reference {
+            ny = ny.max(s.size(old).1)
+        }
+
         let body = r.shrink2(vec2(12., 0.));
         let plot = Rect::from_min_max(body.min + vec2(42., 9.), body.max - vec2(12., 54.));
         if plot.height() < 4. {
@@ -1524,10 +1724,12 @@ impl Studio {
         if resp.double_clicked() {
             self.section_zoom = 1.;
             self.section_pan = Vec2::ZERO;
-            self.points.clear()
+            self.points.clear();
+            self.report.clear()
         }
         if resp.secondary_clicked() {
-            self.points.clear()
+            self.points.clear();
+            self.report.clear()
         }
         self.section_pan += resp.drag_delta();
         if let Some(pos) = resp.hover_pos() {
@@ -1537,8 +1739,9 @@ impl Studio {
             self.section_pan +=
                 (pos - plot.center() - self.section_pan) * (1. - self.section_zoom / old)
         }
-        let scale = (plot.width() / nx as f32).min(plot.height() / ny as f32) * self.section_zoom;
-        let size = vec2(nx as f32, ny as f32) * scale;
+        let scale =
+            (plot.width() / (nx as f32 * pitch)).min(plot.height() / ny as f32) * self.section_zoom;
+        let size = vec2(nx as f32 * pitch, ny as f32) * scale;
         let max = (size - plot.size()).max(Vec2::ZERO) * 0.5;
         self.section_pan = self.section_pan.clamp(-max, max);
         let img = Rect::from_center_size(plot.center() + self.section_pan, size);
@@ -1587,7 +1790,14 @@ impl Studio {
         let tex_size =
             vec2(win.width().ceil(), win.height().ceil()) * ui.ctx().pixels_per_point().min(2.);
         let screen = [(tex_size.x as usize).max(1), (tex_size.y as usize).max(1)];
-        let key = (s, win.min - img.min, win.size(), scale, screen);
+        let key = (
+            s,
+            self.reference.is_some(),
+            win.min - img.min,
+            win.size(),
+            scale,
+            screen,
+        );
         if ws.section.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut tex = ColorImage::new(screen, Color32::TRANSPARENT);
             for (y, row) in tex.pixels.chunks_mut(screen[0]).enumerate() {
@@ -1599,10 +1809,19 @@ impl Studio {
                 for (x, pixel) in row.iter_mut().enumerate() {
                     let i = (((win.left() - img.left()
                         + (x as f32 + 0.5) * win.width() / screen[0] as f32)
-                        / scale) as usize)
+                        / (scale * pitch)) as usize)
                         .min(nx - 1);
-                    let m = s.sample(v, i, j);
-                    if m != 0 {
+                    let m = s.raw(v, i, j);
+                    if let Some((old, _)) = &self.reference {
+                        let prior = s.raw(old, i, j);
+                        *pixel = match (prior, m) {
+                            (0, 0) => Color32::TRANSPARENT,
+                            (0, _) => Color32::from_rgb(0, 177, 123),
+                            (_, 0) => Color32::from_rgb(231, 70, 97),
+                            (a, b) if a != b => Color32::from_rgb(243, 157, 38),
+                            _ => Color32::from_gray(215),
+                        };
+                    } else if m != 0 && s.s.visible(m) != 0 {
                         *pixel = color(m)
                     }
                 }
@@ -1621,34 +1840,23 @@ impl Studio {
         );
         let mut text = "두 점 클릭으로 거리 측정    ·    우클릭 초기화    ·    단위 nm".to_owned();
         if let Some(pos) = resp.hover_pos().filter(|p| img.contains(*p)) {
-            let x = ((pos.x - img.left()) / scale)
+            let x = ((pos.x - img.left()) / (scale * pitch))
                 .floor()
                 .clamp(0., nx as f32 - 1.) as usize;
             let y = ((img.bottom() - pos.y) / scale)
                 .floor()
                 .clamp(0., ny as f32 - 1.) as usize;
-            let m = s.sample(v, x, y);
-            let mut lo = x;
-            let mut hi = x + 1;
-            while lo > 0 && s.sample(v, lo - 1, y) == m {
-                lo -= 1
-            }
-            while hi < nx && s.sample(v, hi, y) == m {
-                hi += 1
-            }
-            let mut bottom = y;
-            let mut top = y + 1;
-            while bottom > 0 && s.sample(v, x, bottom - 1) == m {
-                bottom -= 1
-            }
-            while top < ny && s.sample(v, x, top) == m {
-                top += 1
-            }
+            let (m, width, height) = s.span(v, x, y);
             text = format!(
-                "{}   ·   가로 {} nm    세로 {} nm    ·    두 점 클릭으로 측정",
+                "{}{}   ·   가로 {:.2} nm    세로 {:.2} nm    ·    원본 기준",
                 MAT[m as usize].0,
-                (hi - lo) as f32 * v.unit,
-                (top - bottom) as f32 * v.unit
+                if m != 0 && s.s.visible(m) == 0 {
+                    " (숨김)"
+                } else {
+                    ""
+                },
+                width,
+                height
             );
             line(
                 &clipped,
@@ -1666,13 +1874,15 @@ impl Studio {
                 if self.points.len() == 2 {
                     self.points.clear()
                 }
+                self.report.clear();
+                self.point_cells[self.points.len()] = [x, y];
                 self.points.push([
-                    ((pos.x - img.left()) / scale).round(),
+                    ((pos.x - img.left()) / (scale * pitch)).round(),
                     ((img.bottom() - pos.y) / scale).round(),
                 ])
             }
         }
-        let at = |a: [f32; 2]| img.left_bottom() + vec2(a[0], -a[1]) * scale;
+        let at = |a: [f32; 2]| img.left_bottom() + vec2(a[0] * pitch, -a[1]) * scale;
         for &a in &self.points {
             clipped.circle(at(a), 4., BLUE, Stroke::new(1.5, WHITE));
         }
@@ -1682,7 +1892,7 @@ impl Studio {
             text = format!(
                 "거리 {:.2} nm     ·     가로 {} nm     세로 {} nm     ·     우클릭 초기화",
                 dist.length(),
-                (a[0] - b[0]).abs() * v.unit,
+                (a[0] - b[0]).abs() * v.unit * pitch,
                 (a[1] - b[1]).abs() * v.unit
             );
         }
@@ -1700,15 +1910,19 @@ impl Studio {
         let Some(path) = dialog(Some("section.csv"), "csv") else {
             return;
         };
-        let (nx, ny) = self.slice.size(v);
+        let plane = Plane {
+            s: self.slice,
+            ab: self.ab,
+        };
+        let (nx, ny) = plane.size(v);
         use std::io::Write;
         let result = || -> std::io::Result<()> {
             let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
             writeln!(f, "\u{feff}X_nm,Y_nm,Z_nm,material")?;
             for y in 0..ny {
                 for x in 0..nx {
-                    let [i, j, k] = self.slice.xyz(x, y);
-                    let m = self.slice.sample(v, x, y);
+                    let [i, j, k] = plane.xyz(x, y);
+                    let m = plane.raw(v, x, y);
                     writeln!(
                         f,
                         "{},{},{},{}",
@@ -1723,7 +1937,7 @@ impl Studio {
         };
         self.message(
             result()
-                .map(|_| "표시 단면 CSV 저장 완료".into())
+                .map(|_| "원본 단면 CSV 저장 완료".into())
                 .map_err(|e| e.to_string()),
         )
     }
@@ -1794,47 +2008,7 @@ impl Studio {
         }
         if self.grid {
             let modal = Modal::new("grid".into()).show(ctx, |ui| {
-                ui.label(title("계산 격자"));
-                ui.label(sub(
-                    "마스크 좌표는 격자 칸 기준이며 공정 두께는 nm로 유지됩니다.",
-                ));
-                let d = &mut self.p.die;
-                ui.horizontal(|ui| {
-                    for unit in [0.5, 1., 2.5, 5.] {
-                        ui.selectable_value(&mut d.unit, unit, format!("{unit} nm"));
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("X 칸");
-                    ui.add(DragValue::new(&mut d.w).range(20..=10000));
-                    ui.label("Y 칸");
-                    ui.add(DragValue::new(&mut d.d).range(20..=10000));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("최대 높이");
-                    if ui
-                        .add(
-                            DragValue::new(&mut d.max_z)
-                                .range(100.0..=10000.)
-                                .suffix(" nm"),
-                        )
-                        .changed()
-                    {
-                        d.max_z = (d.max_z / d.unit).round() * d.unit
-                    }
-                });
-                ui.label(format!(
-                    "{} × {} nm    ·    최대 {:.2}억 셀",
-                    d.w as f32 * d.unit,
-                    d.d as f32 * d.unit,
-                    (d.w * d.d) as f32 * d.max_z / d.unit / 1e8
-                ));
-                if let Err(e) = self.p.validate() {
-                    ui.colored_label(Color32::DARK_RED, e);
-                }
-                if button(ui, "닫기", true).clicked() {
-                    self.grid = false
-                }
+                self.grid_panel(ui);
             });
             if modal.should_close() {
                 self.grid = false
@@ -1980,7 +2154,7 @@ impl Studio {
         if self.help {
             let modal=Modal::new("guide".into()).show(ctx,|ui|{
  ui.set_width(448.);ui.label(title("NanoFab Studio 사용법"));
- for t in ["공정 목록에서 단계를 클릭하거나 ← → 키로 이동합니다. Space로 공정 순서를 재생합니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. 클릭한 위치에 단면을 맞춥니다. 더블 클릭하면 시점을 복원합니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 가려진 재료는 단면 측정과 CSV에서 Air로 표시됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
+ for t in ["구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 단계를 클릭하거나 ← → 키로 이동합니다. Space로 공정 순서를 재생합니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. 클릭한 위치에 단면을 맞춥니다. 더블 클릭하면 시점을 복원합니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
  if button(ui,"확인",true).clicked(){self.help=false}
  });
             if modal.should_close() {

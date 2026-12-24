@@ -1,11 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod compressed;
 mod engine;
 mod gds;
+mod grid;
+mod inspect;
+mod limit;
 mod model;
 mod platform;
+mod recovery;
 mod render;
 mod ui;
 fn main() {
+    let limited = limit::install();
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(16);
@@ -19,7 +25,7 @@ fn main() {
         std::fs::write("NanoFab-bench.txt", result).unwrap();
         return;
     }
-    platform::run(std::env::args_os().nth(1).map(Into::into));
+    platform::run(std::env::args_os().nth(1).map(Into::into), limited);
 }
 mod bench;
 #[cfg(test)]

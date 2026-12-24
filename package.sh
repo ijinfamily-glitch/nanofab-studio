@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-dest="$(realpath -m ../.output/nanofab-studio)"
+dest="$(realpath -m "${NANOFAB_DEST:-../.output/nanofab-studio}")"
 mkdir -p "$dest"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT

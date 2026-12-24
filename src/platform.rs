@@ -308,7 +308,7 @@ impl ApplicationHandler<Instant> for Host {
         }
     }
 }
-pub fn run(file: Option<PathBuf>) {
+pub fn run(file: Option<PathBuf>, limited: bool) {
     let el = EventLoop::<Instant>::with_user_event().build().unwrap();
     let ctx = egui::Context::default();
     let proxy = el.create_proxy();
@@ -318,6 +318,7 @@ pub fn run(file: Option<PathBuf>) {
         }
     });
     let mut studio = Studio::new(&ctx);
+    studio.limited = limited;
     if let Some(path) = file {
         studio.open(path)
     }

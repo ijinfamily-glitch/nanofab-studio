@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use std::{collections::HashMap, sync::Arc};
 
 const MAX_STACK_BYTES: usize = 384 * 1024 * 1024;
-const MAX_SURFACE_CELLS: usize = 1_200_000_000;
+const MAX_SURFACE_CELLS: usize = 32_000_000;
 const AIR: u8 = 255;
 #[derive(Clone)]
 pub struct Volume {
@@ -68,7 +68,7 @@ impl Volume {
         if matches!(op, "hole" | "etch") && s.param("angle", 90.) < 90. {
             return self.tapered(s, n, &mask);
         }
-        if side > 0 {
+        if side > 0 || op == "strip" {
             self.surface(s, side, &mask, max)?
         }
         if matches!(
@@ -259,8 +259,8 @@ impl Volume {
             return self.grow(s.mat, n, mask, max);
         }
         let h = self.height() + if grow { n } else { 0 } + 1;
-        if h * self.ids.len() > MAX_SURFACE_CELLS {
-            return Err("측벽 계산 12억 셀 초과 · 영역이나 해상도를 줄이세요".into());
+        if op == "strip" || h * self.ids.len() > MAX_SURFACE_CELLS {
+            return crate::compressed::apply(self, s, n, mask, max);
         }
         let mut a = vec![0u8; h * self.ids.len()];
         let mut b = a.clone();
@@ -271,7 +271,7 @@ impl Volume {
         });
         // Flood overhangs from sky-connected air before the first layer.
         exterior(&mut a, h, self.w);
-        let loops = if op == "strip" { usize::MAX } else { n };
+        let loops = n;
         for layer in 0..loops {
             let changed = b
                 .par_chunks_mut(h)
@@ -354,7 +354,7 @@ impl Volume {
         Ok(())
     }
 }
-fn neighbors(i: usize, w: usize, total: usize) -> [Option<usize>; 4] {
+pub(crate) fn neighbors(i: usize, w: usize, total: usize) -> [Option<usize>; 4] {
     [
         (!i.is_multiple_of(w)).then(|| i - 1),
         (i % w + 1 < w).then_some(i + 1),
@@ -426,7 +426,7 @@ fn trim(c: &mut Vec<u8>) {
         c.pop();
     }
 }
-fn pattern(p: &Project, s: &Step) -> Vec<bool> {
+pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
     if s.mask < 0 {
         return vec![];
     }
@@ -468,6 +468,14 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
     let top = c.last().copied().unwrap_or(0);
     let silicon = |a| matches!(a, 1 | 3 | 12 | 13);
     match op {
+        "stack" => {
+            let b = s.param("secondMat", 7.) as u8;
+            let thick = (s.param("secondNm", 10.) / u) as usize;
+            for _ in 0..s.param("cycles", 2.) as usize {
+                c.resize(c.len() + n, m);
+                c.resize(c.len() + thick, b)
+            }
+        }
         "base" => *c = vec![m; n],
         "deposit" | "resist" | "cvd" | "pvd" => c.resize(c.len() + n - side, m),
         "fill" => {
@@ -528,10 +536,11 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
         }
         "etch" | "hole" | "clean" | "spacer" | "recess" | "multi" => {
             let mut t = if op == "multi" {
-                s.param("seconds", 60.)
+                s.param("seconds", 60.) as f64
             } else {
-                n as f32
+                n as f64
             };
+            let tolerance = (t * f32::EPSILON as f64 * 0.5).min(0.001);
             let limit = if op == "recess" {
                 h.saturating_sub(n)
             } else {
@@ -551,18 +560,18 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
                 }
                 let a = *c.last().unwrap();
                 let cost = if op == "multi" {
-                    60. * u / rates[a as usize]
+                    60. * u as f64 / rates[a as usize] as f64
                 } else if a == m {
                     hit = true;
                     1.
                 } else if matches!(op, "hole" | "etch") && matches!(a, 9 | 14) {
-                    s.param("prRatio", 0.)
+                    s.param("prRatio", 0.) as f64
                 } else if hit {
-                    s.param("selectivity", 0.)
+                    s.param("selectivity", 0.) as f64
                 } else {
                     0.
                 };
-                if cost <= 0. || cost > t + 0.0001 {
+                if cost <= 0. || cost > t + tolerance {
                     break;
                 }
                 t -= cost;
@@ -590,16 +599,46 @@ impl Engine {
         let same = self
             .prev
             .as_ref()
-            .filter(|q| p.die == q.die && p.masks == q.masks)
+            .filter(|q| p.die == q.die)
             .map_or(0, |q| {
                 p.steps
                     .iter()
                     .zip(&q.steps)
-                    .take_while(|(a, b)| a == b)
+                    .take_while(|(a, b)| {
+                        a == b
+                            && (a.mask < 0
+                                || p.masks.get(a.mask as usize) == q.masks.get(a.mask as usize))
+                    })
                     .count()
             });
+        let patched = if same > 0 && same <= end {
+            let get = |index| {
+                self.cache
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map(|(_, v)| v.as_ref())
+            };
+            get(same - 1).zip(get(end)).and_then(|(base, prior)| {
+                patch_columns(self.prev.as_ref()?, p, same, end, base, prior)
+            })
+        } else {
+            None
+        };
         self.cache.retain(|(i, _)| *i < same);
         self.prev = Some(p.clone());
+        if let Some(v) = patched {
+            let v = Arc::new(v);
+            self.cache
+                .retain(|(_, c)| c.bytes() + v.bytes() <= 512 * 1024 * 1024);
+            while !self.cache.is_empty()
+                && self.cache.iter().map(|(_, c)| c.bytes()).sum::<usize>() + v.bytes()
+                    > 512 * 1024 * 1024
+            {
+                self.cache.remove(0);
+            }
+            self.cache.push((end, v.clone()));
+            return Ok(v);
+        }
         let (start, mut v) = match self
             .cache
             .iter()
@@ -613,7 +652,10 @@ impl Engine {
         for i in start..=end {
             v.apply(p, &p.steps[i])
                 .map_err(|err| format!("{}단계 · {}", i + 1, err))?;
-            if i == end || v.bytes() <= 4_000_000 && end - i < 12 {
+            if i == end
+                || (i + 1 == end && v.bytes() <= 64 * 1024 * 1024)
+                || v.bytes() <= 4_000_000 && end - i < 12
+            {
                 while !self.cache.is_empty()
                     && (self.cache.len() >= 16
                         || self.cache.iter().map(|(_, v)| v.bytes()).sum::<usize>() + v.bytes()
@@ -631,4 +673,133 @@ impl Engine {
         }
         unreachable!()
     }
+}
+
+// Re-evaluate only modified XY columns after editing a mask or a local step.
+// The untouched result is reusable only if all following steps are column-local.
+fn patch_columns(
+    old: &Project,
+    p: &Project,
+    start: usize,
+    end: usize,
+    input: &Volume,
+    prior: &Volume,
+) -> Option<Volume> {
+    if start > end || old.steps.len() <= end || end - start > 32 {
+        return None;
+    }
+    let local = |s: &Step| {
+        matches!(
+            s.op.as_str(),
+            "deposit"
+                | "stack"
+                | "resist"
+                | "expose"
+                | "develop"
+                | "ash"
+                | "hole"
+                | "etch"
+                | "multi"
+                | "cmp"
+                | "fill"
+                | "selective"
+                | "epi"
+                | "oxide"
+                | "silicide"
+                | "clean"
+        ) && s.param("angle", 90.) == 90.
+    };
+    let mut dirty = vec![false; input.ids.len()];
+    for i in start..=end {
+        let (a, b) = (&old.steps[i], &p.steps[i]);
+        if !local(a) || !local(b) {
+            return None;
+        }
+        if a == b && (a.mask < 0 || p.masks[a.mask as usize] == old.masks[a.mask as usize]) {
+            continue;
+        }
+        let (ma, mb) = (pattern(old, a), pattern(p, b));
+        let same = a.op == b.op
+            && a.mat == b.mat
+            && a.nm == b.nm
+            && a.negative == b.negative
+            && a.rates == b.rates
+            && [
+                "prRatio",
+                "selectivity",
+                "dish",
+                "seedMat",
+                "seconds",
+                "cycles",
+                "secondNm",
+                "secondMat",
+            ]
+            .iter()
+            .all(|k| a.params.get(*k) == b.params.get(*k));
+        dirty.par_iter_mut().enumerate().for_each(|(i, d)| {
+            let x = !a.off && (ma.is_empty() || ma[i]);
+            let y = !b.off && (mb.is_empty() || mb[i]);
+            *d |= if same { x != y } else { x || y }
+        });
+    }
+    let n = dirty.iter().filter(|&&x| x).count();
+    if n > dirty.len() / 3 || n > 2_000_000 {
+        return None;
+    }
+    if n == 0 {
+        return Some(prior.clone());
+    }
+    let indices: Vec<_> = dirty
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, d)| d.then_some(i))
+        .collect();
+    let mut cells: Vec<_> = indices.par_iter().map(|&i| input.ids[i] as usize).collect();
+    let mut cols = input.stacks.clone();
+    for s in &p.steps[start..=end] {
+        if s.off {
+            continue;
+        }
+        let mask = pattern(p, s);
+        let mut lookup = HashMap::new();
+        let mut bytes = 0;
+        let mut table = HashMap::new();
+        for (&i, id) in indices.iter().zip(&mut cells) {
+            let key = (*id, mask.is_empty() || mask[i]);
+            if let Some(&next) = table.get(&key) {
+                *id = next;
+                continue;
+            }
+            let mut col = cols[*id].clone();
+            if key.1 {
+                modify(&mut col, s, (s.nm / input.unit) as usize, 0, 0, input.unit);
+                trim(&mut col)
+            }
+            if col.len() > (p.die.max_z / input.unit) as usize {
+                return None;
+            }
+            *id = intern(&mut lookup, &col, &mut bytes).ok()? as usize;
+            table.insert(key, *id);
+        }
+        cols = unpack(lookup);
+    }
+    let mut v = prior.clone();
+    let base = v.stacks.len();
+    for (&i, &id) in indices.iter().zip(&cells) {
+        v.ids[i] = (id + base) as u32
+    }
+    v.stacks.extend(cols);
+    // Remove stacks that no longer occur, otherwise their heights skew the viewport.
+    let mut remap = vec![u32::MAX; v.stacks.len()];
+    let mut lookup = HashMap::new();
+    let mut bytes = 0;
+    for id in &mut v.ids {
+        let k = *id as usize;
+        if remap[k] == u32::MAX {
+            remap[k] = intern(&mut lookup, &v.stacks[k], &mut bytes).ok()?
+        }
+        *id = remap[k];
+    }
+    v.stacks = unpack(lookup);
+    Some(v)
 }

@@ -52,6 +52,7 @@ pub const OPS: &[(&str, &str)] = &[
     ("recess", "리세스"),
     ("flip", "웨이퍼 뒤집기"),
     ("coat", "등각 증착"),
+    ("stack", "반복 적층"),
 ];
 pub fn label(op: &str) -> &'static str {
     OPS.iter().find(|x| x.0 == op).map_or("미지원", |x| x.1)
@@ -187,7 +188,12 @@ impl Project {
                     .iter()
                     .any(|&[a, b, c, e]| a >= c || b >= e || c > d.w || e > d.d)
                 || m.circles.iter().any(|&[x, y, r]| {
-                    r <= 0. || x < r || y < r || x + r > d.w as f32 || y + r > d.d as f32
+                    r <= 0.
+                        || r > 100000.
+                        || x.abs() > 100000.
+                        || y.abs() > 100000.
+                        || (m.extra.get("clipToRegion") != Some(&true.into())
+                            && (x < r || y < r || x + r > d.w as f32 || y + r > d.d as f32))
                 })
             {
                 return Err(format!("{} 마스크 범위 오류", m.name));
@@ -237,12 +243,23 @@ impl Project {
                         matches!(op, "selective" | "epi") && *v >= 1. && *v < 20. && v.fract() == 0.
                     }
                     "dish" => op == "cmp" && (0.0..=500.).contains(v),
+                    "secondMat" => {
+                        op == "stack" && (1.0..=19.).contains(v) && v.fract() == 0. && *v != 14.
+                    }
+                    "secondNm" => {
+                        op == "stack" && (d.unit..=10000.).contains(v) && v % d.unit == 0.
+                    }
+                    "cycles" => op == "stack" && (1.0..=4096.).contains(v) && v.fract() == 0.,
                     "seconds" => op == "multi" && (0.01..=36000.).contains(v),
                     _ => false,
                 };
                 if !valid {
                     return Err(format!("{}단계 {} 옵션 미지원 또는 범위 초과", i + 1, key));
                 }
+            }
+            if op == "stack" && (s.nm + s.param("secondNm", 10.)) * s.param("cycles", 2.) > d.max_z
+            {
+                return Err("반복 적층 높이가 격자 한도를 넘습니다".into());
             }
             if op == "multi"
                 && (s.rates.is_empty()
@@ -395,10 +412,10 @@ pub fn example(index: usize) -> Project {
             p.die.unit = 1.;
             p.die.max_z = 6000.;
             p.steps[0].nm = 100.;
-            for _ in 0..256 {
-                p.steps.push(Step::new("deposit", 2, 10., -1));
-                p.steps.push(Step::new("deposit", 7, 10., -1))
-            }
+            let mut stack = Step::new("stack", 2, 10., -1);
+            stack.name = "산화막 + W · 반복".into();
+            stack.params.insert("cycles".into(), 256.);
+            p.steps.push(stack);
             p.masks.push(crate::model::Mask {
                 name: "Channels".into(),
                 circles: (0..64)

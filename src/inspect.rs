@@ -1,0 +1,159 @@
+use crate::{engine::Volume, render::Slice};
+use std::collections::HashSet;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plane {
+    pub s: Slice,
+    pub ab: Option<[usize; 4]>,
+}
+impl Plane {
+    pub fn size(&self, v: &Volume) -> (usize, usize) {
+        if self.ab.is_some() {
+            (self.length().ceil().max(1.) as usize, v.height().max(1))
+        } else {
+            self.s.size(v)
+        }
+    }
+    fn length(&self) -> f32 {
+        let [a, b, x, y] = self.ab.unwrap();
+        (a.abs_diff(x) as f32).hypot(b.abs_diff(y) as f32)
+    }
+    pub fn pitch(&self) -> f32 {
+        if self.ab.is_some() {
+            self.length().max(1.) / self.length().ceil().max(1.)
+        } else {
+            1.
+        }
+    }
+    pub fn xyz(&self, x: usize, z: usize) -> [usize; 3] {
+        if let Some([a, b, c, d]) = self.ab {
+            let t = (x as f32 + 0.5) / self.length().ceil().max(1.);
+            let coord =
+                |u: usize, v: usize| (u as f32 + (v as f32 - u as f32) * t).floor() as usize;
+            [coord(a, c), coord(b, d), z]
+        } else {
+            self.s.xyz(x, z)
+        }
+    }
+    pub fn raw(&self, v: &Volume, x: usize, y: usize) -> u8 {
+        if self.ab.is_none() {
+            return self.s.raw(v, x, y);
+        }
+        let [a, b, z] = self.xyz(x, y);
+        v.at(a, b, z)
+    }
+    pub fn span(&self, v: &Volume, x: usize, y: usize) -> (u8, f32, f32) {
+        let (nx, ny) = self.size(v);
+        let m = self.raw(v, x, y);
+        let (mut l, mut r, mut b, mut t) = (x, x + 1, y, y + 1);
+        while l > 0 && self.raw(v, l - 1, y) == m {
+            l -= 1
+        }
+        while r < nx && self.raw(v, r, y) == m {
+            r += 1
+        }
+        while b > 0 && self.raw(v, x, b - 1) == m {
+            b -= 1
+        }
+        while t < ny && self.raw(v, x, t) == m {
+            t += 1
+        }
+        (
+            m,
+            (r - l) as f32 * v.unit * self.pitch(),
+            (t - b) as f32 * v.unit,
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct Opening {
+    pub cd: [f32; 3],
+    pub depth: f32,
+    pub angle: f32,
+    pub floor: f32,
+}
+pub fn opening(v: &Volume, x: usize, y: usize) -> Option<Opening> {
+    if x >= v.w || y >= v.d {
+        return None;
+    }
+    let bottom = v.col(x, y).len();
+    // A bounded opening needs material on both sides at the same Z.
+    let left = (0..x).map(|i| v.col(i, y).len()).max()?;
+    let right = (x + 1..v.w).map(|i| v.col(i, y).len()).max()?;
+    let height = left.min(right);
+    if height <= bottom {
+        return None;
+    }
+    let width = |z: usize| -> Option<f32> {
+        let mut l = x;
+        let mut r = x + 1;
+        while l > 0 && v.at(l - 1, y, z) == 0 {
+            l -= 1
+        }
+        while r < v.w && v.at(r, y, z) == 0 {
+            r += 1
+        }
+        if l == 0 || r == v.w {
+            None
+        } else {
+            Some((r - l) as f32 * v.unit)
+        }
+    };
+    let top = (bottom..height).rev().find(|&z| width(z).is_some())?;
+    let cd = [width(top)?, width((top + bottom) / 2)?, width(bottom)?];
+    let depth = (top + 1 - bottom) as f32 * v.unit;
+    let angle = ((top - bottom).max(1) as f32 * v.unit)
+        .atan2((cd[0] - cd[2]) / 2.)
+        .to_degrees();
+    Some(Opening {
+        cd,
+        depth,
+        angle,
+        floor: bottom as f32 * v.unit,
+    })
+}
+pub fn conductive(m: u8) -> bool {
+    matches!(m, 5 | 7 | 8 | 11 | 15..=18)
+}
+// Six-connected metal path, visiting whole vertical intervals at once.
+pub fn connected(v: &Volume, a: [usize; 3], b: [usize; 3]) -> Result<bool, String> {
+    for [x, y, z] in [a, b] {
+        if x >= v.w || y >= v.d || !conductive(v.at(x, y, z)) {
+            return Err("두 점을 금속 내부에 찍어 주세요".into());
+        }
+    }
+    let mut todo = vec![(a[1] * v.w + a[0], a[2])];
+    let mut seen = HashSet::new();
+    while let Some((i, z)) = todo.pop() {
+        let col = &v.stacks[v.ids[i] as usize];
+        let mut lo = z;
+        while lo > 0 && conductive(col[lo - 1]) {
+            lo -= 1
+        }
+        if !seen.insert((i, lo)) {
+            continue;
+        }
+        let mut hi = z + 1;
+        while hi < col.len() && conductive(col[hi]) {
+            hi += 1
+        }
+        if i == b[1] * v.w + b[0] && (lo..hi).contains(&b[2]) {
+            return Ok(true);
+        }
+        if seen.len() + todo.len() > 3_000_000 {
+            return Err("연결 검사 한도 초과 · ROI를 줄이세요".into());
+        }
+        for j in crate::engine::neighbors(i, v.w, v.ids.len())
+            .into_iter()
+            .flatten()
+        {
+            let near = &v.stacks[v.ids[j] as usize];
+            for k in lo..hi.min(near.len()) {
+                if conductive(near[k]) && (k == lo || !conductive(near[k - 1])) {
+                    todo.push((j, k))
+                }
+            }
+        }
+    }
+    Ok(false)
+}

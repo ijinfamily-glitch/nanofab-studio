@@ -125,6 +125,7 @@ fn buried_void_stays_closed() {
     let v = run(&p);
     assert_eq!(v.at(4, 10, 19), 0);
     assert_eq!(v.at(4, 10, 25), 8);
+    assert!(crate::compressed::voids(&v).unwrap().0 > 0);
 }
 #[test]
 fn multi_stop_and_cmp() {
@@ -265,6 +266,243 @@ fn all_operations_execute() {
         }
         p.steps.push(s);
         let v = run(&p);
-        assert!(v.height() <= 12, "{op}")
+        if op == "stack" {
+            assert_eq!(v.height(), 34);
+        } else {
+            assert!(v.height() <= 12, "{op}");
+        }
     }
+}
+
+#[test]
+fn etch_time_boundary_and_growth() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 300., -1));
+    let mut m = Step::new("multi", 2, 300., -1);
+    m.rates.insert("2".into(), 300.);
+    p.steps.push(m);
+    p.steps.push(Step::new("selective", 19, 10., -1));
+    for (t, oxide, grown) in [(59.8, 1, 0), (60., 0, 10), (60.2, 0, 10)] {
+        p.steps[2].params.insert("seconds".into(), t);
+        let v = run(&p);
+        assert_eq!(v.stats()[2], 400 * oxide);
+        assert_eq!(v.stats()[19], 400 * grown);
+    }
+}
+#[test]
+fn cmp_only_dishes_target() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 8, 5., 0));
+    p.steps.push(Step::new("fill", 2, 15., -1));
+    let mut cmp = Step::new("cmp", 8, 15., -1);
+    cmp.params.insert("dish".into(), 2.);
+    p.steps.push(cmp);
+    let v = run(&p);
+    assert_eq!(v.col(6, 7).len(), 13);
+    assert_eq!(v.col(0, 0).len(), 15)
+}
+#[test]
+fn dense_and_compressed_sidewalls() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 8., -1));
+    p.steps.push(Step::new("deposit", 6, 4., -1));
+    p.steps.push(Step::new("etch", 6, 4., 0));
+    for op in ["release", "wet", "lateral", "ald"] {
+        let m = if op == "ald" { 8 } else { 2 };
+        let s = Step::new(op, m, 4., -1);
+        let mut a = (*run(&p)).clone();
+        crate::compressed::apply(&mut a, &s, 4, &[], 900).unwrap();
+        let mut q = p.clone();
+        q.steps.push(s);
+        let b = run(&q);
+        for y in 0..20 {
+            for x in 0..20 {
+                assert_eq!(a.col(x, y), b.col(x, y), "{op} {x} {y}");
+            }
+        }
+    }
+}
+#[test]
+fn nand256_visibility_and_followup() {
+    let p = example(5);
+    let mut e = Engine::default();
+    let last = p.steps.len() - 1;
+    let v = e.run(&p, last).unwrap();
+    for hidden in [1 << 2, 1 << 7, !(1 << 7)] {
+        let s = Slice {
+            axis: 1,
+            pos: 896,
+            cut: true,
+            hidden,
+        };
+        let mesh = Mesh::build(&v, s).unwrap();
+        let now = std::time::Instant::now();
+        let (_, f) = render(&v, &mesh, Camera::default(), 900, 450, true);
+        let mut hits = 0;
+        for y in 0..450 {
+            for x in 0..900 {
+                if let Some((_, m)) = f.pick((x as f32 + 0.5) / 900., (y as f32 + 0.5) / 450.) {
+                    assert_ne!(s.visible(m), 0);
+                    hits += 1
+                }
+            }
+        }
+        println!("hidden {hidden} hits {hits} {:?}", now.elapsed());
+        assert!(hits > 10000)
+    }
+    for op in ["wet", "strip", "release", "lateral"] {
+        let mut q = p.clone();
+        q.steps.push(Step::new(op, 2, 3., -1));
+        let t = std::time::Instant::now();
+        let b = e.run(&q, last + 1).unwrap();
+        println!("{op} {:?} {} stacks", t.elapsed(), b.stacks.len());
+        assert_eq!(b.at(192, 128, 100), 0);
+        assert_eq!(b.at(192, 128, 110), 7);
+        if op == "strip" {
+            assert_eq!(b.stats()[2], 0)
+        } else {
+            assert_eq!(b.at(196, 128, 100), 2)
+        }
+    }
+}
+
+#[test]
+fn grid_keeps_dimensions() {
+    let p = example(3);
+    let q = p.resampled(0.5).unwrap();
+    assert_eq!(q.die.w, 1000);
+    assert_eq!(q.die.d, 780);
+    assert_eq!(q.masks[0].circles[0][2], 65.);
+    assert_eq!(q.resampled(2.5).unwrap(), p);
+    let roi = p.region([20, 15, 35, 40], 0.5).unwrap();
+    let v = run(&roi);
+    assert_eq!(v.col(0, 75).len(), 130);
+    assert_eq!(v.col(90, 75).len(), 360);
+    assert!(sample().resampled(2.5).is_ok());
+    let mut bad = sample();
+    bad.masks[0].rects[0][0] = 6;
+    assert!(bad.resampled(2.5).is_err());
+}
+#[test]
+fn measurement_and_air() {
+    let v = run(&example(3));
+    let mut plane = crate::inspect::Plane {
+        s: Slice {
+            axis: 1,
+            pos: 78,
+            cut: true,
+            hidden: 1 << 2,
+        },
+        ab: None,
+    };
+    assert_eq!(plane.span(&v, 20, 26), (0, 65., 115.));
+    assert_eq!(plane.raw(&v, 0, 26), 2);
+    assert_eq!(plane.s.sample(&v, 0, 26), 0);
+    let hole = crate::inspect::opening(&v, 20, 78).unwrap();
+    assert_eq!(hole.cd, [65.; 3]);
+    assert_eq!(hole.angle, 90.);
+    plane.ab = Some([0, 0, 120, 90]);
+    assert_eq!(plane.size(&v).0, 150);
+    assert_eq!(plane.xyz(149, 0), [119, 89, 0]);
+}
+#[test]
+fn metal_path() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 8, 5., -1));
+    let a = [1, 10, 11];
+    let b = [18, 10, 11];
+    assert_eq!(crate::inspect::connected(&run(&p), a, b), Ok(true));
+    p.masks[0].rects[0] = [5, 0, 15, 20];
+    p.steps.push(Step::new("etch", 8, 5., 0));
+    assert_eq!(crate::inspect::connected(&run(&p), a, b), Ok(false));
+}
+
+#[test]
+fn incremental_matches_replay() {
+    let mut p = sample();
+    let mut engine = Engine::default();
+    p.steps.push(Step::new("deposit", 2, 5., 0));
+    p.steps.push(Step::new("etch", 2, 1., -1));
+    p.steps.push(Step::new("deposit", 7, 3., -1));
+    for i in 0..6 {
+        match i {
+            1 => p.masks[0].rects[0][0] += 2,
+            2 => p.steps[1].nm = 7.,
+            3 => p.steps[1].off = true,
+            4 => p.steps[1].off = false,
+            5 => p.steps[2] = Step::new("wet", 2, 2., -1),
+            _ => {}
+        }
+        let v = engine.run(&p, 3).unwrap();
+        let fresh = run(&p);
+        assert_eq!(v.height(), fresh.height());
+        for y in 0..v.d {
+            for x in 0..v.w {
+                assert_eq!(v.col(x, y), fresh.col(x, y), "edit {i}, x={x}, y={y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn v1_expanded_nand_matches_repeated_pair() {
+    let mut p = example(5);
+    // Use the same film count and etch with a smaller XY map for a full replay.
+    p.die.w = 64;
+    p.die.d = 64;
+    p.masks[0].circles = vec![[32., 32., 12.]];
+    let paired = run(&p);
+    let old_steps = (0..256).flat_map(|_| {
+        [
+            Step::new("deposit", 2, 10., -1),
+            Step::new("deposit", 7, 10., -1),
+        ]
+    });
+    p.steps.splice(1..2, old_steps);
+    let legacy: Project = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    let expanded = run(&legacy);
+    assert_eq!(expanded.height(), 5220);
+    assert_eq!(expanded.col(32, 32).len(), 100);
+    for i in 0..64 * 64 {
+        assert_eq!(expanded.col(i % 64, i / 64), paired.col(i % 64, i / 64));
+    }
+}
+
+#[test]
+fn transparent_top_view_keeps_first_surface_pick() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 5., 0));
+    let v = run(&p);
+    let s = Slice {
+        axis: 1,
+        pos: 10,
+        cut: false,
+        hidden: 0,
+    };
+    let camera = Camera {
+        az: 0.,
+        el: std::f32::consts::FRAC_PI_2,
+        ..Camera::default()
+    };
+    let mut opacity = [100; 20];
+    opacity[2] = 40;
+    let transparent = Mesh::with_opacity(&v, s, opacity).unwrap();
+    let (image, f) = render(&v, &transparent, camera, 320, 240, false);
+    assert_eq!(f.pick(0.5, 0.5).unwrap().1, 2);
+    let (opaque, _) = render(&v, &Mesh::build(&v, s).unwrap(), camera, 320, 240, false);
+    assert_ne!(
+        image.pixels[120 * 320 + 160],
+        opaque.pixels[120 * 320 + 160]
+    );
+    let hidden = Mesh::with_opacity(
+        &v,
+        Slice {
+            hidden: 1 << 2,
+            ..s
+        },
+        opacity,
+    )
+    .unwrap();
+    let (_, f) = render(&v, &hidden, camera, 320, 240, false);
+    assert_eq!(f.pick(0.5, 0.5).unwrap().1, 1);
 }

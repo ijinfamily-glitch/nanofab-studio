@@ -1,3 +1,5 @@
+#[path = "ray.rs"]
+mod ray;
 use crate::{engine::Volume, model::MAT};
 use egui::{Color32, ColorImage};
 use rayon::prelude::*;
@@ -34,9 +36,13 @@ impl Slice {
             _ => [x, y, self.pos],
         }
     }
+    #[cfg(test)]
     pub fn sample(&self, v: &Volume, x: usize, y: usize) -> u8 {
+        self.visible(self.raw(v, x, y))
+    }
+    pub fn raw(&self, v: &Volume, x: usize, y: usize) -> u8 {
         let [i, j, k] = self.xyz(x, y);
-        self.visible(v.at(i, j, k))
+        v.at(i, j, k)
     }
 }
 #[derive(Clone, Copy)]
@@ -51,6 +57,9 @@ pub struct Face {
     stack: u32,
 }
 pub struct Mesh {
+    pub ray: bool,
+    slice: Slice,
+    opacity: [u8; 20],
     faces: Vec<Face>,
     lo: [f32; 3],
     hi: [f32; 3],
@@ -60,6 +69,9 @@ impl Mesh {
         self.faces.len()
     }
     pub fn build(vol: &Volume, s: Slice) -> Result<Self, String> {
+        Self::with_opacity(vol, s, [100; 20])
+    }
+    pub fn with_opacity(vol: &Volume, s: Slice, opacity: [u8; 20]) -> Result<Self, String> {
         let mut l = [0; 3];
         let mut h = s.dims(vol);
         if s.cut {
@@ -69,10 +81,20 @@ impl Mesh {
             }
         }
         let mut out = Self {
+            ray: false,
+            slice: s,
+            opacity,
             faces: vec![],
             lo: l.map(|x| x as f32),
             hi: h.map(|x| x as f32),
         };
+        if opacity.iter().any(|&x| x < 100)
+            || vol.ids.len() > 500_000
+                && (s.hidden != 0 || vol.stacks.iter().any(|c| c.contains(&0)))
+        {
+            out.ray = true;
+            return Ok(out);
+        }
         let mut horizontal = Vec::new();
         let mut count = 0;
         for d in &vol.stacks {
@@ -91,7 +113,8 @@ impl Mesh {
             }
             count += spans.len();
             if count > 1_500_000 {
-                return Err("표면 한도 초과".into());
+                out.ray = true;
+                return Ok(out);
             }
             horizontal.push(spans);
         }
@@ -127,7 +150,9 @@ impl Mesh {
                         end += 1
                     }
                     if out.faces.len() > 1_500_000 {
-                        return Err("표면 150만 개 초과 · 절단 범위를 줄이세요".into());
+                        out.faces = vec![];
+                        out.ray = true;
+                        return Ok(out);
                     }
                     let col = |id: Option<u32>| id.map_or(&[][..], |k| &vol.stacks[k as usize][..]);
                     let (c, d) = (col(a), col(b));
@@ -327,6 +352,9 @@ pub fn render(
     high: bool,
 ) -> (ColorImage, Frame) {
     let p = Projection::new(mesh, cam, w, h);
+    if mesh.ray {
+        return ray::trace(vol, mesh, p, w, h, high);
+    }
     let mut pixels = vec![
         Pixel {
             z: f32::NEG_INFINITY,
