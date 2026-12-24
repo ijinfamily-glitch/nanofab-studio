@@ -1,0 +1,50 @@
+use crate::{
+    engine::Engine,
+    model::example,
+    render::{self, Camera, Mesh, Slice},
+};
+use std::time::Instant;
+pub fn run() -> String {
+    let mut report = format!(
+        "{} {} · {} CPU threads\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        rayon::current_num_threads()
+    );
+    for index in [0, 1, 2, 3, 4] {
+        let p = example(if index == 4 { 5 } else { index });
+        let start = Instant::now();
+        let mut engine = Engine::default();
+        let v = engine.run(&p, p.steps.len() - 1).unwrap();
+        let calc = start.elapsed().as_secs_f64() * 1000.;
+        if index == 4 {
+            assert_eq!(v.col(128, 128).len(), 100);
+            assert_eq!(v.height(), 5220);
+        }
+        let start = Instant::now();
+        let s = Slice {
+            axis: 1,
+            pos: if index == 4 { 896 } else { v.d / 2 },
+            cut: true,
+            hidden: 0,
+        };
+        let mesh = Mesh::build(&v, s).unwrap();
+        let build = start.elapsed().as_secs_f64() * 1000.;
+        let mut times = vec![];
+        for i in 0..32 {
+            let start = Instant::now();
+            let c = Camera {
+                az: 0.03 + i as f32 * 0.098,
+                ..Default::default()
+            };
+            let (image, _) = render::render(&v, &mesh, c, 900, 450, false);
+            std::hint::black_box(image);
+            if i >= 2 {
+                times.push(start.elapsed().as_secs_f64() * 1000.)
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        report.push_str(&format!("{} | {} cells | {:.3} MiB stacks+IDs | {:.2} ms process | {} faces, {:.2} ms mesh | 900x450 CPU raster p50 {:.2} ms, p95 {:.2} ms\n",p.name,v.w*v.d*v.height(),v.bytes()as f64/1048576.,calc,mesh.len(),build,times[15],times[28]));
+    }
+    report
+}

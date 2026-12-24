@@ -1,0 +1,2073 @@
+use crate::{
+    engine::{Engine, Volume},
+    model::*,
+    platform::dialog,
+    render::{self, color, Camera, Mesh, Slice},
+};
+use egui::*;
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+const BLUE: Color32 = Color32::from_rgb(0, 111, 242);
+const INK: Color32 = Color32::from_rgb(29, 35, 48);
+const MUTED: Color32 = Color32::from_rgb(103, 114, 134);
+const LINE: Color32 = Color32::from_rgb(222, 227, 235);
+const SOFT: Color32 = Color32::from_rgb(241, 244, 249);
+const PALE: Color32 = Color32::from_rgb(226, 239, 255);
+const WHITE: Color32 = Color32::WHITE;
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Strong".into()))
+}
+fn title(t: impl Into<String>) -> RichText {
+    RichText::new(t).font(bold(15.)).color(INK)
+}
+fn sub(t: impl Into<String>) -> RichText {
+    RichText::new(t).color(MUTED).size(12.)
+}
+fn txt(
+    p: &Painter,
+    pos: Pos2,
+    align: Align2,
+    t: impl ToString,
+    size: f32,
+    strong: bool,
+    c: Color32,
+) {
+    p.text(
+        pos,
+        align,
+        t,
+        if strong {
+            bold(size)
+        } else {
+            FontId::proportional(size)
+        },
+        c,
+    );
+}
+fn line(p: &Painter, a: Pos2, b: Pos2, c: Color32) {
+    p.line_segment([a, b], Stroke::new(1., c));
+}
+fn button(ui: &mut Ui, t: &str, primary: bool) -> Response {
+    ui.add(
+        Button::new(
+            RichText::new(t)
+                .color(if primary { WHITE } else { INK })
+                .font(bold(13.)),
+        )
+        .min_size(vec2(0., 30.))
+        .corner_radius(8)
+        .fill(if primary { BLUE } else { SOFT })
+        .stroke(Stroke::NONE),
+    )
+}
+fn segment(ui: &mut Ui, items: &[&str], selected: &mut usize, width: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(width * items.len() as f32 + 6., 32.), Sense::hover());
+    ui.painter().rect_filled(rect, 10, SOFT);
+    for (i, t) in items.iter().enumerate() {
+        let r = Rect::from_min_size(rect.min + vec2(3. + i as f32 * width, 3.), vec2(width, 26.));
+        let resp = ui
+            .interact(
+                r,
+                ui.id()
+                    .with((rect.left().to_bits(), rect.top().to_bits(), i)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if resp.clicked() {
+            *selected = i
+        }
+        let on = i == *selected;
+        if on {
+            ui.painter()
+                .rect(r, 7, WHITE, Stroke::new(1., LINE), StrokeKind::Outside);
+        }
+        txt(
+            ui.painter(),
+            r.center(),
+            Align2::CENTER_CENTER,
+            t,
+            13.,
+            on,
+            if on {
+                INK
+            } else if resp.hovered() {
+                BLUE
+            } else {
+                MUTED
+            },
+        )
+    }
+}
+fn style(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    for (name, data) in [
+        (
+            "Regular",
+            include_bytes!("../assets/Regular.otf").as_slice(),
+        ),
+        ("Bold", include_bytes!("../assets/Bold.otf").as_slice()),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_static(data)));
+    }
+    fonts
+        .families
+        .get_mut(&FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "Regular".into());
+    let mut family = fonts.families[&FontFamily::Proportional].clone();
+    family.insert(0, "Bold".into());
+    fonts
+        .families
+        .insert(FontFamily::Name("Strong".into()), family);
+    ctx.set_fonts(fonts);
+    let mut s = Style {
+        visuals: Visuals::light(),
+        ..Default::default()
+    };
+    s.spacing.item_spacing = vec2(8., 8.);
+    s.spacing.button_padding = vec2(10., 5.);
+    s.spacing.interact_size = vec2(30., 27.);
+    s.visuals.override_text_color = Some(INK);
+    s.visuals.widgets.inactive.weak_bg_fill = SOFT;
+    s.visuals.widgets.inactive.bg_fill = SOFT;
+    s.visuals.widgets.inactive.bg_stroke = Stroke::new(1., LINE);
+    s.visuals.widgets.hovered.weak_bg_fill = PALE;
+    s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., LINE);
+    s.visuals.selection.bg_fill = PALE;
+    s.visuals.selection.stroke = Stroke::new(1., BLUE);
+    s.visuals.window_fill = WHITE;
+    s.visuals.panel_fill = WHITE;
+    s.visuals.window_corner_radius = 12.into();
+    s.visuals.extreme_bg_color = SOFT;
+    for t in [TextStyle::Body, TextStyle::Button] {
+        s.text_styles.insert(t, FontId::proportional(13.));
+    }
+    ctx.set_style(s)
+}
+type Reply = (u64, Result<Arc<Volume>, String>, f32);
+type Snapshot = (Project, usize);
+enum Action {
+    Load(Project),
+    Exit,
+}
+type SectionKey = (Slice, Vec2, Vec2, f32, [usize; 2]);
+type Inbox = Arc<Mutex<Option<(u64, Project, usize)>>>;
+struct Workspace {
+    v: Arc<Volume>,
+    stats: [u64; 20],
+    mesh: Option<(Slice, Mesh)>,
+    frame: Option<(Camera, bool, render::Frame, TextureHandle)>,
+    section: Option<(SectionKey, TextureHandle)>,
+}
+pub struct Studio {
+    p: Project,
+    index: usize,
+    saved: Project,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    last_edit: Instant,
+    view: Option<Workspace>,
+    gen: u64,
+    tx: mpsc::SyncSender<()>,
+    inbox: Inbox,
+    last_size: Vec2,
+    rx: mpsc::Receiver<Reply>,
+    pending: bool,
+    ms: f32,
+    error: String,
+    toast: Option<(Instant, String)>,
+    mode: usize,
+    slice: Slice,
+    cam: Camera,
+    scroll_to: bool,
+    play: Option<Instant>,
+    points: Vec<[f32; 2]>,
+    section_zoom: f32,
+    section_pan: Vec2,
+    add: bool,
+    mask: Option<usize>,
+    circle: bool,
+    origin: Option<[usize; 2]>,
+    grid: bool,
+    confirm: Option<Action>,
+    pub exit: bool,
+    pub capture: Option<PathBuf>,
+    help: bool,
+}
+impl Studio {
+    pub fn new(ctx: &Context) -> Self {
+        style(ctx);
+        let (tx, jobs) = mpsc::sync_channel(1);
+        let inbox: Inbox = Arc::default();
+        let next = inbox.clone();
+        let (out, rx) = mpsc::sync_channel(1);
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let mut engine = Engine::default();
+            while jobs.recv().is_ok() {
+                let Some(job) = next.lock().unwrap().take() else {
+                    continue;
+                };
+                let start = Instant::now();
+                let result = engine.run(&job.1, job.2);
+                if out
+                    .send((job.0, result, start.elapsed().as_secs_f32() * 1000.))
+                    .is_err()
+                {
+                    break;
+                }
+                wake.request_repaint()
+            }
+        });
+        let p = example(0);
+        let mut a = Self {
+            index: p.steps.len() - 1,
+            saved: p.clone(),
+            p,
+            undo: vec![],
+            redo: vec![],
+            last_edit: Instant::now(),
+            view: None,
+            gen: 0,
+            inbox,
+            last_size: Vec2::ZERO,
+            tx,
+            rx,
+            pending: false,
+            ms: 0.,
+            error: String::new(),
+            toast: None,
+            mode: 0,
+            slice: Slice {
+                axis: 1,
+                pos: 78,
+                cut: true,
+                hidden: 0,
+            },
+            cam: Camera::default(),
+            scroll_to: true,
+            play: None,
+            points: vec![],
+            section_zoom: 1.,
+            section_pan: Vec2::ZERO,
+            add: false,
+            mask: None,
+            circle: false,
+            origin: None,
+            grid: false,
+            confirm: None,
+            exit: false,
+            capture: None,
+            help: false,
+        };
+        a.run();
+        a
+    }
+    fn run(&mut self) {
+        self.gen += 1;
+        self.pending = true;
+        self.error.clear();
+        self.points.clear();
+        *self.inbox.lock().unwrap() = Some((self.gen, self.p.clone(), self.index));
+        if let Err(mpsc::TrySendError::Disconnected(())) = self.tx.try_send(()) {
+            self.error = "계산 스레드 종료".into();
+            self.pending = false
+        }
+    }
+    fn dirty(&self) -> bool {
+        self.p != self.saved
+    }
+    fn request(&mut self, action: Action) {
+        if self.dirty() {
+            self.confirm = Some(action)
+        } else {
+            self.apply(action)
+        }
+    }
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Exit => self.exit = true,
+            Action::Load(p) => {
+                self.index = p.steps.len() - 1;
+                self.slice = Slice {
+                    axis: 1,
+                    pos: if p.name == "NAND 256 · 2048² XY" && p.die.d > 896 {
+                        896
+                    } else {
+                        p.die.d / 2
+                    },
+                    cut: true,
+                    hidden: 0,
+                };
+                self.p = p;
+                self.saved = self.p.clone();
+                self.cam = Camera::default();
+                self.section_pan = Vec2::ZERO;
+                self.section_zoom = 1.;
+                self.play = None;
+                self.mask = None;
+                self.grid = false;
+                self.origin = None;
+                self.add = false;
+                self.scroll_to = true;
+                self.undo.clear();
+                self.redo.clear();
+                self.view = None;
+                self.run()
+            }
+        }
+    }
+    pub fn close(&mut self) {
+        self.request(Action::Exit)
+    }
+    pub fn open(&mut self, path: PathBuf) {
+        if path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("gds"))
+        {
+            let old = self.p.clone();
+            self.import_gds(path);
+            if self.p != old {
+                self.undo.push((old, self.index));
+                if self.undo.len() > 40 {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+                self.run()
+            }
+            return;
+        }
+        let read = || -> Result<Project, String> {
+            if path.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+                return Err("16 MiB 이하 JSON만 열 수 있습니다".into());
+            }
+            let mut p: Project =
+                serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            p.extra.remove("editorIndex");
+            p.validate()?;
+            Ok(p)
+        };
+        match read() {
+            Ok(p) => self.request(Action::Load(p)),
+            Err(e) => self.message(Err(e)),
+        }
+    }
+    fn import_gds(&mut self, path: PathBuf) {
+        let result = || -> Result<_, String> {
+            if path.metadata().map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
+                return Err("GDS 한도 8 MiB".into());
+            }
+            let (die, masks, [x, y]) = crate::gds::decode(
+                &std::fs::read(path).map_err(|e| e.to_string())?,
+                &self.p.die,
+            )?;
+            let mut p = self.p.clone();
+            let n = masks.len();
+            p.die = die;
+            p.masks.extend(masks);
+            p.validate()?;
+            Ok((
+                p,
+                format!("마스크 {n}개 추가 · GDS 이동 X {x:.2}, Y {y:.2} nm"),
+            ))
+        };
+        match result() {
+            Ok((p, msg)) => {
+                self.p = p;
+                self.message(Ok(msg))
+            }
+            Err(e) => self.message(Err(e)),
+        }
+    }
+    fn save(&mut self) -> bool {
+        if let Err(e) = self.p.validate() {
+            self.message(Err(e));
+            return false;
+        }
+        let Some(path) = dialog(Some("NanoFab.json"), "json") else {
+            return false;
+        };
+        let result = serde_json::to_vec(&self.p)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                if bytes.len() > 16 * 1024 * 1024 {
+                    return Err("프로젝트 파일 한도 16 MiB 초과".into());
+                }
+                let mut file = tempfile::NamedTempFile::new_in(
+                    path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+                )
+                .map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())?;
+                file.as_file().sync_all().map_err(|e| e.to_string())?;
+                file.persist(&path).map_err(|e| e.to_string())?;
+                Ok(())
+            });
+        match result {
+            Ok(()) => {
+                self.saved = self.p.clone();
+                self.message(Ok("프로젝트 저장 완료".into()));
+                true
+            }
+            Err(e) => {
+                self.message(Err(e));
+                false
+            }
+        }
+    }
+    pub fn message(&mut self, result: Result<String, String>) {
+        self.toast = Some((
+            Instant::now(),
+            result.unwrap_or_else(|e| format!("오류 · {e}")),
+        ))
+    }
+    fn history(&mut self, redo: bool) {
+        let (a, b) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        if let Some((p, i)) = a.pop() {
+            b.push((std::mem::replace(&mut self.p, p), self.index));
+            self.index = i;
+            self.scroll_to = true;
+            self.mask = None;
+            self.play = None;
+            self.run()
+        }
+    }
+    fn jump(&mut self, i: usize) {
+        self.index = i.min(self.p.steps.len() - 1);
+        self.scroll_to = true;
+    }
+    pub fn show(&mut self, ctx: &Context) {
+        if self.last_size != ctx.screen_rect().size() {
+            self.last_size = ctx.screen_rect().size();
+            self.scroll_to = true;
+        }
+        while let Ok((id, result, ms)) = self.rx.try_recv() {
+            if id != self.gen {
+                continue;
+            }
+            self.pending = false;
+            self.ms = ms;
+            match result {
+                Ok(v) => {
+                    self.slice.pos = self.slice.pos.min(self.slice.dims(&v)[self.slice.axis] - 1);
+                    self.view = Some(Workspace {
+                        stats: v.stats(),
+                        v,
+                        mesh: None,
+                        frame: None,
+                        section: None,
+                    })
+                }
+                Err(e) => {
+                    self.error = e;
+                    self.view = None;
+                    self.play = None
+                }
+            }
+        }
+        let modal =
+            self.mask.is_some() || self.add || self.grid || self.help || self.confirm.is_some();
+        if !modal {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
+                self.save();
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
+                if let Some(path) = dialog(None, "json") {
+                    self.open(path)
+                }
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z))
+                && !ctx.wants_keyboard_input()
+            {
+                self.history(ctx.input(|i| i.modifiers.shift))
+            }
+        }
+        let before = (self.p.clone(), self.index);
+        let generation = self.gen;
+        self.header(ctx);
+        let old_slice = self.slice;
+        if !modal && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                self.jump(self.index.saturating_sub(1))
+            }
+            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+                self.jump(self.index + 1)
+            }
+            if ctx.input(|i| i.key_pressed(Key::Space)) {
+                self.toggle_play()
+            }
+        }
+        if let Some(since) = self.play {
+            if !modal && !self.pending && since.elapsed().as_millis() >= 520 {
+                if self.index + 1 == self.p.steps.len() {
+                    self.play = None
+                } else {
+                    self.jump(self.index + 1);
+                    self.play = Some(Instant::now())
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(40))
+        }
+        self.footer(ctx);
+        self.timeline(ctx);
+        self.inspector(ctx);
+        CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(WHITE))
+            .show(ctx, |ui| self.center(ui));
+        self.dialogs(ctx);
+        if generation == self.gen && (before.0 != self.p || before.1 != self.index) {
+            if before.0 != self.p {
+                let now = Instant::now();
+                if self.undo.is_empty()
+                    || now.duration_since(self.last_edit) > Duration::from_millis(350)
+                    || before.0.steps.len() != self.p.steps.len()
+                    || before.0.masks.len() != self.p.masks.len()
+                {
+                    self.undo.push(before);
+                    if self.undo.len() > 40 {
+                        self.undo.remove(0);
+                    }
+                }
+                self.last_edit = now;
+                self.redo.clear();
+                self.play = None;
+            }
+            self.run();
+            ctx.request_repaint()
+        }
+        if self.slice != old_slice {
+            self.points.clear();
+            ctx.request_repaint()
+        }
+        if self.pending {
+            ctx.request_repaint_after(Duration::from_millis(40))
+        }
+        if let Some((start, message)) = &self.toast {
+            if start.elapsed().as_secs() < 5 {
+                Area::new("toast".into())
+                    .order(Order::Tooltip)
+                    .anchor(Align2::CENTER_BOTTOM, [0., -45.])
+                    .show(ctx, |ui| {
+                        Frame::NONE
+                            .fill(INK)
+                            .corner_radius(12)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.set_max_width(640.);
+                                ui.colored_label(WHITE, message);
+                            });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(300))
+            }
+        }
+    }
+    fn header(&mut self, ctx: &Context) {
+        TopBottomPanel::top("header")
+            .exact_height(66.)
+            .frame(
+                Frame::NONE
+                    .fill(WHITE)
+                    .inner_margin(Margin::symmetric(18, 0)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r, 10, BLUE);
+                    for j in (0..3).rev() {
+                        let c = r.center() + vec2(0., j as f32 * 5. - 5.);
+                        p.add(Shape::convex_polygon(
+                            vec![
+                                c - vec2(12., 0.),
+                                c - vec2(0., 6.),
+                                c + vec2(12., 0.),
+                                c + vec2(0., 6.),
+                            ],
+                            WHITE.gamma_multiply(1. - 0.26 * j as f32),
+                            Stroke::NONE,
+                        ));
+                    }
+                    ui.label(RichText::new("NanoFab").font(bold(19.)));
+                    ui.add_space(6.);
+                    ui.menu_button("프로젝트", |ui| {
+                        if ui.button("열기    Ctrl+O").clicked() {
+                            ui.close_menu();
+                            if let Some(path) = dialog(None, "json") {
+                                self.open(path)
+                            }
+                        }
+                        if ui.button("저장    Ctrl+S").clicked() {
+                            ui.close_menu();
+                            self.save();
+                        }
+                        if ui.button("GDSII 마스크 가져오기").clicked() {
+                            ui.close_menu();
+                            if let Some(path) = dialog(None, "gds") {
+                                self.import_gds(path)
+                            }
+                        }
+                        ui.separator();
+                        ui.label(sub("예제 및 새 설계"));
+                        for (i, name) in EXAMPLES.iter().enumerate() {
+                            if ui.button(*name).clicked() {
+                                ui.close_menu();
+                                self.request(Action::Load(example(i)))
+                            }
+                        }
+                    });
+                    if button(ui, "격자", false).clicked() {
+                        self.grid = true
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, "저장", true).clicked() {
+                            self.save();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.pending && self.error.is_empty(),
+                                Button::new("PNG").corner_radius(8),
+                            )
+                            .on_hover_text("현재 화면 내보내기")
+                            .clicked()
+                        {
+                            self.capture = dialog(Some("NanoFab.png"), "png")
+                        }
+                        if button(ui, "?", false).clicked() {
+                            self.help = true
+                        }
+                        ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
+                            if button(ui, "다시", false).clicked() {
+                                self.history(true)
+                            }
+                        });
+                        ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
+                            if button(ui, "취소", false).clicked() {
+                                self.history(false)
+                            }
+                        });
+                        ui.add_space(10.);
+                        let available = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            vec2(available, 38.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add_space(((available - 188.) * 0.5).max(0.));
+                                segment(ui, &["분할", "3D", "단면"], &mut self.mode, 59.)
+                            },
+                        );
+                    });
+                });
+            });
+    }
+    fn footer(&mut self, ctx: &Context) {
+        TopBottomPanel::bottom("status")
+            .exact_height(33.)
+            .frame(
+                Frame::NONE
+                    .fill(WHITE)
+                    .inner_margin(Margin::symmetric(16, 0)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(9.), Sense::hover());
+                    ui.painter().circle_filled(
+                        r.center(),
+                        4.,
+                        if self.pending {
+                            Color32::ORANGE
+                        } else if self.error.is_empty() {
+                            Color32::from_rgb(28, 184, 114)
+                        } else {
+                            Color32::RED
+                        },
+                    );
+                    ui.label(sub(if self.pending {
+                        "계산 중".into()
+                    } else if self.error.is_empty() {
+                        format!("공정 계산 {:.1} ms", self.ms)
+                    } else {
+                        "계산 중단".into()
+                    }));
+                    let d = &self.p.die;
+                    ui.label(sub(format!(
+                        "   CPU  {} 스레드     /     {} nm 격자     /     {} × {} nm",
+                        rayon::current_num_threads(),
+                        d.unit,
+                        d.w as f32 * d.unit,
+                        d.d as f32 * d.unit
+                    )));
+                    if let Some(v) = &self.view {
+                        ui.label(sub(format!(
+                            "   /     높이 {} nm     /     구조 {:.2} MiB",
+                            v.v.height() as f32 * d.unit,
+                            v.v.bytes() as f32 / 1048576.
+                        )))
+                        .on_hover_text(
+                            "현재 압축 구조의 배열 용량입니다. 렌더링, 캐시, 작업 공간 제외",
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(sub(if self.dirty() {
+                            "수정됨"
+                        } else {
+                            "NanoFab Studio    1.0"
+                        }));
+                    });
+                });
+            });
+    }
+    fn toggle_play(&mut self) {
+        if self.play.is_some() {
+            self.play = None
+        } else {
+            if self.index + 1 == self.p.steps.len() {
+                self.jump(0)
+            }
+            self.play = Some(Instant::now())
+        }
+    }
+    fn timeline(&mut self, ctx: &Context) {
+        let width = if ctx.screen_rect().width() < 1220. {
+            211.
+        } else {
+            249.
+        };
+        SidePanel::left("timeline")
+            .exact_width(width)
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(249, 250, 252))
+                    .inner_margin(Margin::symmetric(12, 14)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.p.name)
+                        .font(bold(16.))
+                        .frame(false)
+                        .desired_width(width - 28.)
+                        .char_limit(50),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(sub(format!(
+                        "공정 순서    {} / {}",
+                        self.index + 1,
+                        self.p.steps.len()
+                    )));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(
+                            ui,
+                            if self.play.is_some() {
+                                "정지"
+                            } else {
+                                "재생"
+                            },
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_play()
+                        }
+                    });
+                });
+                ui.separator();
+                let max = ui.available_height() - 47.;
+                let mut select = None;
+                ScrollArea::vertical()
+                    .max_height(max)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.;
+                        for (i, s) in self.p.steps.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 50.),
+                                Sense::click(),
+                            );
+                            let on = i == self.index;
+                            let later = i > self.index || s.off;
+                            if resp.clicked() {
+                                select = Some(i)
+                            }
+                            if self.scroll_to && on {
+                                resp.scroll_to_me(None);
+                                self.scroll_to = false
+                            }
+                            let p = ui.painter();
+                            if on || resp.hovered() {
+                                p.rect_filled(r, 10, if on { BLUE } else { SOFT });
+                            }
+                            let a = r.left_center();
+                            let fg = if on {
+                                WHITE
+                            } else if later {
+                                MUTED
+                            } else {
+                                INK
+                            };
+                            let dim = if on {
+                                Color32::from_rgb(204, 229, 255)
+                            } else {
+                                MUTED
+                            };
+                            txt(
+                                p,
+                                a + vec2(20., 0.),
+                                Align2::CENTER_CENTER,
+                                format!("{:02}", i + 1),
+                                11.,
+                                true,
+                                dim,
+                            );
+                            p.rect_filled(
+                                Rect::from_center_size(a + vec2(41., 0.), vec2(5., 27.)),
+                                3,
+                                color(s.mat),
+                            );
+                            let textp = p.with_clip_rect(p.clip_rect().intersect(r.shrink(4.)));
+                            txt(
+                                &textp,
+                                a + vec2(54., -9.),
+                                Align2::LEFT_CENTER,
+                                &s.name,
+                                13.,
+                                true,
+                                fg,
+                            );
+                            let suffix = if s.off {
+                                "비활성".into()
+                            } else if has_nm(&s.op) {
+                                format!("{} nm", s.nm)
+                            } else {
+                                label(&s.op).into()
+                            };
+                            txt(
+                                &textp,
+                                a + vec2(54., 10.),
+                                Align2::LEFT_CENTER,
+                                format!("{}   ·   {}", MAT[s.mat as usize].0, suffix),
+                                11.5,
+                                false,
+                                dim,
+                            );
+                        }
+                    });
+                if let Some(i) = select {
+                    self.index = i;
+                    self.play = None
+                }
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 36.],
+                        Button::new(RichText::new("+  공정 추가").color(BLUE).font(bold(13.)))
+                            .fill(PALE)
+                            .corner_radius(9),
+                    )
+                    .clicked()
+                {
+                    self.add = true
+                }
+            });
+    }
+    fn inspector(&mut self, ctx: &Context) {
+        let width = if ctx.screen_rect().width() < 1220. {
+            240.
+        } else {
+            276.
+        };
+        SidePanel::right("inspect")
+            .exact_width(width)
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(WHITE)
+                    .inner_margin(Margin::symmetric(17, 15)),
+            )
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        let idx = self.index;
+                        let total = self.p.steps.len();
+                        let u = self.p.die.unit;
+                        let s = &mut self.p.steps[idx];
+                        ui.horizontal(|ui| {
+                            ui.label(title("공정 설정"));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if idx > 0 {
+                                    let mut active = !s.off;
+                                    if ui
+                                        .toggle_value(
+                                            &mut active,
+                                            if s.off { "꺼짐" } else { "활성" },
+                                        )
+                                        .clicked()
+                                    {
+                                        s.off = !active
+                                    }
+                                }
+                            });
+                        });
+                        ui.add(
+                            TextEdit::singleline(&mut s.name)
+                                .font(bold(14.))
+                                .desired_width(w)
+                                .char_limit(50)
+                                .margin(Margin::symmetric(9, 6)),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(sub(label(&s.op)));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if fixed_mat(&s.op).is_none() && s.op != "multi" && s.op != "flip" {
+                                    ComboBox::from_id_salt("material")
+                                        .width(83.)
+                                        .selected_text(MAT[s.mat as usize].0)
+                                        .show_ui(ui, |ui| {
+                                            for (i, m) in MAT.iter().enumerate().skip(1) {
+                                                if i == 14
+                                                    || idx == 0 && !matches!(i, 1 | 3 | 12 | 13)
+                                                {
+                                                    continue;
+                                                }
+                                                ui.selectable_value(&mut s.mat, i as u8, m.0);
+                                            }
+                                        });
+                                } else if fixed_mat(&s.op).is_some() {
+                                    ui.label(MAT[s.mat as usize].0);
+                                }
+                            });
+                        });
+                        if has_nm(&s.op) {
+                            let text = match s.op.as_str() {
+                                "fill" | "cmp" => "목표 높이",
+                                "etch" | "hole" | "recess" | "wet" | "lateral" | "release" => {
+                                    "식각 깊이"
+                                }
+                                _ => "막 두께",
+                            };
+                            let lo = if s.op == "cmp" { 0. } else { u };
+                            ui.horizontal(|ui| {
+                                ui.label(text);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            DragValue::new(&mut s.nm)
+                                                .range(lo..=10000.)
+                                                .speed(u / 2.)
+                                                .suffix(" nm"),
+                                        )
+                                        .changed()
+                                    {
+                                        s.nm = (s.nm / u).round() * u
+                                    }
+                                });
+                            });
+                        }
+                        if s.op == "develop" {
+                            ui.checkbox(&mut s.negative, "음성 PR");
+                        }
+                        if has_mask(&s.op) {
+                            ui.horizontal(|ui| {
+                                ui.label(sub("마스크"));
+                                if s.mask >= 0 {
+                                    ui.checkbox(&mut s.invert, "반전");
+                                }
+                            });
+                            ComboBox::from_id_salt("mask")
+                                .width(w - 2.)
+                                .selected_text(if s.mask < 0 {
+                                    "전체 영역"
+                                } else {
+                                    &self.p.masks[s.mask as usize].name
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_value(&mut s.mask, -1, "전체 영역").clicked()
+                                    {
+                                        s.invert = false;
+                                        for k in ["bias", "dx", "dy"] {
+                                            s.params.remove(k);
+                                        }
+                                    }
+                                    for (i, m) in self.p.masks.iter().enumerate() {
+                                        ui.selectable_value(&mut s.mask, i as i32, &m.name);
+                                    }
+                                });
+                            if s.mask >= 0 {
+                                let m = &self.p.masks[s.mask as usize];
+                                let r = mask_canvas(ui, m, &self.p.die, 95.);
+                                if r.clicked() {
+                                    self.mask = Some(s.mask as usize)
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if button(ui, "마스크 편집", false).clicked() {
+                                    self.mask = Some(s.mask.max(0) as usize)
+                                }
+                                if button(ui, "+ 새로", false).clicked() {
+                                    self.mask = Some(self.p.masks.len())
+                                }
+                            });
+                        }
+                        if s.mask >= 0
+                            || matches!(
+                                s.op.as_str(),
+                                "multi"
+                                    | "etch"
+                                    | "hole"
+                                    | "pvd"
+                                    | "cvd"
+                                    | "selective"
+                                    | "epi"
+                                    | "cmp"
+                            )
+                        {
+                            ui.collapsing("세부 조건", |ui| {
+                                let mut param =
+                                    |k: &str, name: &str, def: f32, lo: f32, hi: f32| {
+                                        let mut val = *s.params.get(k).unwrap_or(&def);
+                                        ui.horizontal(|ui| {
+                                            ui.label(name);
+                                            if ui
+                                                .add(
+                                                    DragValue::new(&mut val)
+                                                        .range(lo..=hi)
+                                                        .speed(0.5)
+                                                        .max_decimals(if k == "seedMat" {
+                                                            0
+                                                        } else {
+                                                            2
+                                                        }),
+                                                )
+                                                .changed()
+                                            {
+                                                s.params.insert(k.into(), val);
+                                            }
+                                        });
+                                    };
+                                if s.mask >= 0 {
+                                    for (k, name) in [
+                                        ("dx", "X 이동 nm"),
+                                        ("dy", "Y 이동 nm"),
+                                        ("bias", "CD 보정 nm"),
+                                    ] {
+                                        param(k, name, 0., -500., 500.)
+                                    }
+                                }
+                                match s.op.as_str() {
+                                    "etch" | "hole" => {
+                                        param("angle", "측벽각 °", 90., 45., 90.);
+                                        param("selectivity", "하부 선택비", 0., 0., 1000.);
+                                        param("prRatio", "PR 선택비", 0., 0., 1000.);
+                                        ui.label(sub("0은 해당 막에서 식각 정지"));
+                                    }
+                                    "selective" | "epi" => {
+                                        param("seedMat", "시드 재료 번호", 1., 1., 19.)
+                                    }
+                                    "cvd" | "pvd" => param(
+                                        "side",
+                                        "측벽 비율 %",
+                                        if s.op == "cvd" { 60. } else { 10. },
+                                        0.,
+                                        100.,
+                                    ),
+                                    "cmp" => param("dish", "추가 연마 nm", 0., 0., 500.),
+                                    "multi" => {
+                                        param("seconds", "시간 (초)", 60., 0.01, 36000.);
+                                        ui.label(sub("재료별 속도 · nm/min"));
+                                        for (i, m) in MAT.iter().enumerate().skip(1) {
+                                            ui.horizontal(|ui| {
+                                                ui.label(m.0);
+                                                let mut rate = s
+                                                    .rates
+                                                    .get(&i.to_string())
+                                                    .copied()
+                                                    .unwrap_or(0.);
+                                                if ui
+                                                    .add(
+                                                        DragValue::new(&mut rate)
+                                                            .range(0.0..=10000.),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    s.rates.insert(i.to_string(), rate);
+                                                }
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            });
+                        }
+                        if idx > 0 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                                ui.spacing_mut().button_padding.x = 7.;
+                                if button(ui, "↑", false).clicked() && idx > 1 {
+                                    self.p.steps.swap(idx - 1, idx);
+                                    self.jump(idx - 1)
+                                }
+                                if button(ui, "↓", false).clicked() && idx + 1 < total {
+                                    self.p.steps.swap(idx + 1, idx);
+                                    self.jump(idx + 1)
+                                }
+                                if button(ui, "복제", false).clicked() && total < 1024 {
+                                    self.p.steps.insert(idx + 1, self.p.steps[idx].clone());
+                                    self.jump(idx + 1)
+                                }
+                                if button(ui, "삭제", false).clicked() {
+                                    self.p.steps.remove(idx);
+                                    self.jump(idx.saturating_sub(1))
+                                }
+                            });
+                        }
+                        ui.add_space(4.);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(title("재료 표시"));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.link("전체 표시").clicked() {
+                                    self.slice.hidden = 0
+                                }
+                            });
+                        });
+                        if let Some(v) = &self.view {
+                            let sum = v.stats[1..].iter().sum::<u64>().max(1);
+                            ui.spacing_mut().item_spacing.y = 1.;
+                            for (i, &count) in v.stats.iter().enumerate().skip(1) {
+                                if count == 0 {
+                                    continue;
+                                }
+                                let (r, resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 29.),
+                                    Sense::click(),
+                                );
+                                let p = ui.painter();
+                                let on = self.slice.hidden & (1 << i) == 0;
+                                if resp.hovered() {
+                                    p.rect_filled(r, 6, SOFT);
+                                }
+                                let a = r.left_center();
+                                p.rect_filled(
+                                    Rect::from_center_size(a + vec2(10., 0.), Vec2::splat(13.)),
+                                    4,
+                                    if on { color(i as u8) } else { LINE },
+                                );
+                                txt(
+                                    p,
+                                    a + vec2(25., 0.),
+                                    Align2::LEFT_CENTER,
+                                    MAT[i].0,
+                                    13.,
+                                    false,
+                                    if on { INK } else { MUTED },
+                                );
+                                txt(
+                                    p,
+                                    r.right_center() - vec2(31., 0.),
+                                    Align2::RIGHT_CENTER,
+                                    format!("{:.1}%", count as f64 * 100. / sum as f64),
+                                    12.,
+                                    false,
+                                    MUTED,
+                                );
+                                let c = r.right_center() - vec2(12., 0.);
+                                let stroke = Stroke::new(1.3, if on { BLUE } else { MUTED });
+                                p.add(Shape::ellipse_stroke(c, vec2(8., 5.), stroke));
+                                if on {
+                                    p.circle_filled(c, 2.4, BLUE);
+                                } else {
+                                    p.line_segment([c - vec2(7., 7.), c + vec2(7., 7.)], stroke);
+                                }
+                                if resp.clicked() {
+                                    self.slice.hidden ^= 1 << i
+                                }
+                                if resp.secondary_clicked() {
+                                    self.slice.hidden = !(1 << i)
+                                }
+                                resp.on_hover_text(format!(
+                                    "{} 번 · {} 복셀 · 우클릭 단독 표시",
+                                    i, count
+                                ));
+                            }
+                        }
+                    });
+            });
+    }
+    fn center(&mut self, ui: &mut Ui) {
+        if !self.error.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(&self.error).color(Color32::DARK_RED))
+            });
+            return;
+        }
+        let Some(mut ws) = self.view.take() else {
+            ui.centered_and_justified(|ui| ui.label("구조 계산 중…"));
+            return;
+        };
+        let bounds = ui.max_rect();
+        let split = if self.mode == 0 {
+            bounds.top() + bounds.height() * 0.61
+        } else if self.mode == 1 {
+            bounds.bottom()
+        } else {
+            bounds.top()
+        };
+        if self.mode != 2 {
+            let r = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
+            ui.scope_builder(UiBuilder::new().id_salt("scene").max_rect(r), |ui| {
+                ui.set_clip_rect(r);
+                let bar = Rect::from_min_size(r.min, vec2(r.width(), 47.));
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(bar.shrink2(vec2(15., 0.)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.label(title("3D 구조"));
+                        ui.add_space(3.);
+                        if self.mode == 1 {
+                            let old_axis = self.slice.axis;
+                            segment(ui, &["YZ", "XZ", "XY"], &mut self.slice.axis, 37.);
+                            if self.slice.axis != old_axis {
+                                self.slice.pos = self.slice.dims(&ws.v)[self.slice.axis] / 2;
+                            }
+                        } else if ui.available_width() > 465. {
+                            ui.label(sub("드래그 회전   ·   휠 확대"));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, "맞춤", false).clicked() {
+                                self.cam = Camera::default()
+                            }
+                            if button(ui, "위", false).clicked() {
+                                self.cam = Camera {
+                                    el: std::f32::consts::FRAC_PI_2,
+                                    az: 0.,
+                                    ..Default::default()
+                                }
+                            }
+                            if button(ui, "앞", false).clicked() {
+                                self.cam = Camera {
+                                    el: 0.,
+                                    az: 0.,
+                                    ..Default::default()
+                                }
+                            }
+                            ui.toggle_value(&mut self.slice.cut, "절단");
+                        });
+                    },
+                );
+                let area = Rect::from_min_max(bar.left_bottom(), r.max);
+                self.scene(ui, area, &mut ws);
+            });
+        }
+        if self.mode != 1 {
+            let r = Rect::from_min_max(pos2(bounds.left(), split), bounds.max);
+            ui.scope_builder(UiBuilder::new().id_salt("section").max_rect(r), |ui| {
+                ui.set_clip_rect(r);
+                line(ui.painter(), r.left_top(), r.right_top(), LINE);
+                let toolbar = Rect::from_min_size(r.min, vec2(r.width(), 48.));
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(toolbar.shrink2(vec2(13., 0.)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.label(title("단면"));
+                        let mut axis = match self.slice.axis {
+                            1 => 0,
+                            0 => 1,
+                            _ => 2,
+                        };
+                        segment(ui, &["XZ", "YZ", "XY"], &mut axis, 40.);
+                        let dim = match axis {
+                            0 => 1,
+                            1 => 0,
+                            _ => 2,
+                        };
+                        let limit = self.slice.dims(&ws.v)[dim];
+                        if self.slice.axis != dim {
+                            self.slice.axis = dim;
+                            self.slice.pos = limit / 2;
+                            self.section_zoom = 1.;
+                            self.section_pan = Vec2::ZERO;
+                        }
+                        self.slice_controls(ui, &ws.v);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!self.pending, Button::new("CSV").corner_radius(8))
+                                .clicked()
+                            {
+                                self.export(&ws.v)
+                            }
+                        });
+                    },
+                );
+                self.section(
+                    ui,
+                    Rect::from_min_max(toolbar.left_bottom(), r.max),
+                    &mut ws,
+                );
+            });
+        }
+        if self.pending {
+            let p = ui.painter();
+            let r = Rect::from_center_size(bounds.center(), vec2(166., 39.));
+            p.rect_filled(r, 12, INK);
+            txt(
+                p,
+                r.center(),
+                Align2::CENTER_CENTER,
+                "계산 중 · 이전 구조",
+                13.,
+                true,
+                WHITE,
+            )
+        }
+        self.view = Some(ws)
+    }
+    fn slice_controls(&mut self, ui: &mut Ui, v: &Volume) {
+        let axis = self.slice.axis;
+        let limit = self.slice.dims(v)[axis] - 1;
+        ui.label(sub(["X", "Y", "Z"][axis]));
+        ui.spacing_mut().slider_width = (ui.available_width() - 178.).clamp(43., 240.);
+        ui.add(Slider::new(&mut self.slice.pos, 0..=limit).show_value(false));
+        let mut val = self.slice.pos as f32 * v.unit;
+        if ui
+            .add(
+                DragValue::new(&mut val)
+                    .speed(v.unit)
+                    .suffix(" nm")
+                    .range(0.0..=limit as f32 * v.unit),
+            )
+            .changed()
+        {
+            self.slice.pos = (val / v.unit).round() as usize
+        }
+    }
+    fn scene(&mut self, ui: &mut Ui, r: Rect, ws: &mut Workspace) {
+        let resp = ui.interact(r, ui.id().with("drag"), Sense::click_and_drag());
+        let delta = resp.drag_delta();
+        if resp.dragged_by(PointerButton::Primary) {
+            self.cam.az -= delta.x * 0.009;
+            self.cam.el = (self.cam.el + delta.y * 0.008).clamp(-1.57, 1.57);
+        } else if resp.dragged() {
+            self.cam.pan[0] += delta.x / r.width();
+            self.cam.pan[1] += delta.y / r.height()
+        }
+        let scroll = if resp.hovered() {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.
+        };
+        self.cam.zoom = (self.cam.zoom * (scroll * 0.003).exp()).clamp(0.25, 25.);
+        if resp.double_clicked() {
+            self.cam = Camera::default()
+        }
+        let mut key = self.slice;
+        if !key.cut {
+            key.pos = 0;
+            key.axis = 0
+        }
+        if ws.mesh.as_ref().is_none_or(|(s, _)| *s != key) {
+            match Mesh::build(&ws.v, key) {
+                Ok(m) => {
+                    ws.mesh = Some((key, m));
+                    ws.frame = None
+                }
+                Err(e) => {
+                    txt(
+                        ui.painter(),
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        e,
+                        13.,
+                        false,
+                        INK,
+                    );
+                    return;
+                }
+            }
+        }
+        let mesh = &ws.mesh.as_ref().unwrap().1;
+        let high = !resp.dragged() && scroll.abs() < 0.1;
+        let scale = if high {
+            (ui.ctx().pixels_per_point() * 1.55).min(3.)
+        } else {
+            0.87
+        };
+        let scale = scale.min((5_000_000. / r.area()).sqrt());
+        let (w, h) = (
+            (r.width() * scale).max(2.) as usize,
+            (r.height() * scale).max(2.) as usize,
+        );
+        if ws
+            .frame
+            .as_ref()
+            .is_none_or(|(c, q, f, _)| *c != self.cam || *q != high || f.w != w || f.h != h)
+        {
+            let (img, frame) = render::render(&ws.v, mesh, self.cam, w, h, high);
+            let img = if high {
+                downsample(img, ui.ctx().pixels_per_point() / scale)
+            } else {
+                img
+            };
+            let tex = ui.ctx().load_texture("model", img, TextureOptions::NEAREST);
+            ws.frame = Some((self.cam, high, frame, tex));
+        }
+        let (_, _, frame, tex) = ws.frame.as_ref().unwrap();
+        let p = ui.painter().with_clip_rect(r);
+        p.image(
+            tex.id(),
+            r,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            WHITE,
+        );
+        let c = r.left_bottom() + vec2(43., -40.);
+        for (i, col) in [
+            Color32::from_rgb(223, 84, 94),
+            Color32::from_rgb(23, 165, 121),
+            BLUE,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let v = frame.proj.direction(i);
+            let d = vec2(v[0], v[1]);
+            if d.length() < 0.1 {
+                continue;
+            }
+            p.line_segment([c, c + d * 20.], Stroke::new(2., *col));
+            txt(
+                &p,
+                c + d * 30.,
+                Align2::CENTER_CENTER,
+                ["X", "Y", "Z"][i],
+                11.,
+                true,
+                *col,
+            )
+        }
+        let nm_per_px = ws.v.unit * w as f32 / (frame.proj.scale * r.width());
+        let bar = nice(90. * nm_per_px);
+        let end = r.right_bottom() - vec2(21., 20.);
+        let start = end - vec2(bar / nm_per_px, 0.);
+        p.line_segment([start, end], Stroke::new(2., MUTED));
+        for a in [start, end] {
+            line(&p, a - vec2(0., 4.), a + vec2(0., 4.), MUTED)
+        }
+        txt(
+            &p,
+            end - vec2(0., 6.),
+            Align2::RIGHT_BOTTOM,
+            format!("{} nm", bar),
+            11.,
+            true,
+            MUTED,
+        );
+        if self.mode == 1 {
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_size(r.min + vec2(14., 12.), vec2(300., 32.)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| self.slice_controls(ui, &ws.v),
+            );
+        }
+        if let Some(pos) = resp.hover_pos() {
+            let q = (pos - r.min) / r.size();
+            if let Some((xyz, m)) = frame.pick(q.x, q.y) {
+                let xyz = std::array::from_fn::<usize, 3, _>(|i| {
+                    (xyz[i].floor() as usize).min(self.slice.dims(&ws.v)[i] - 1)
+                });
+                if resp.clicked() {
+                    self.slice.pos = xyz[self.slice.axis]
+                }
+                let [x, y, z] = xyz.map(|v| v as f32 * ws.v.unit);
+                txt(
+                    &p,
+                    r.left_top() + vec2(14., if self.mode == 1 { 52. } else { 9. }),
+                    Align2::LEFT_TOP,
+                    format!("{}    X {x}    Y {y}    Z {z} nm", MAT[m as usize].0),
+                    12.,
+                    true,
+                    INK,
+                )
+            }
+        }
+        if !high {
+            ui.ctx().request_repaint()
+        }
+    }
+    fn section(&mut self, ui: &mut Ui, r: Rect, ws: &mut Workspace) {
+        let v = &ws.v;
+        let s = self.slice;
+        let (nx, ny) = s.size(v);
+        let body = r.shrink2(vec2(12., 0.));
+        let plot = Rect::from_min_max(body.min + vec2(42., 9.), body.max - vec2(12., 54.));
+        if plot.height() < 4. {
+            return;
+        }
+        let resp = ui
+            .interact(plot, ui.id().with("ruler"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::Crosshair);
+        if resp.double_clicked() {
+            self.section_zoom = 1.;
+            self.section_pan = Vec2::ZERO;
+            self.points.clear()
+        }
+        if resp.secondary_clicked() {
+            self.points.clear()
+        }
+        self.section_pan += resp.drag_delta();
+        if let Some(pos) = resp.hover_pos() {
+            let old = self.section_zoom;
+            self.section_zoom =
+                (old * (ui.input(|i| i.smooth_scroll_delta.y) * 0.004).exp()).clamp(1., 200.);
+            self.section_pan +=
+                (pos - plot.center() - self.section_pan) * (1. - self.section_zoom / old)
+        }
+        let scale = (plot.width() / nx as f32).min(plot.height() / ny as f32) * self.section_zoom;
+        let size = vec2(nx as f32, ny as f32) * scale;
+        let max = (size - plot.size()).max(Vec2::ZERO) * 0.5;
+        self.section_pan = self.section_pan.clamp(-max, max);
+        let img = Rect::from_center_size(plot.center() + self.section_pan, size);
+        let p = ui.painter();
+        let clipped = p.with_clip_rect(plot);
+        let step = nice(80. * v.unit / scale);
+        let interval = step / v.unit * scale;
+        let xmin = ((plot.left() - img.left()) / interval).ceil().max(0.) as usize;
+        let xmax = ((plot.right().min(img.right()) - img.left()) / interval).round() as usize;
+        let ymin = ((img.bottom() - plot.bottom()) / interval).ceil().max(0.) as usize;
+        let ymax = ((img.bottom() - plot.top().max(img.top())) / interval).round() as usize;
+        for i in xmin..=xmax {
+            let x = img.left() + i as f32 * interval;
+            if x > img.right() + 0.5 || x > plot.right() + 0.5 {
+                continue;
+            }
+            line(&clipped, pos2(x, plot.top()), pos2(x, plot.bottom()), SOFT);
+            txt(
+                p,
+                pos2(x, plot.bottom() + 4.),
+                Align2::CENTER_TOP,
+                format!("{}", i as f32 * step),
+                11.,
+                false,
+                MUTED,
+            )
+        }
+        for i in ymin..=ymax {
+            let y = img.bottom() - i as f32 * interval;
+            if y < img.top() - 0.5 || y < plot.top() - 0.5 {
+                continue;
+            }
+            line(&clipped, pos2(plot.left(), y), pos2(plot.right(), y), SOFT);
+            txt(
+                p,
+                pos2(plot.left() - 6., y),
+                Align2::RIGHT_CENTER,
+                format!("{}", i as f32 * step),
+                11.,
+                false,
+                MUTED,
+            )
+        }
+        // Render at screen resolution, including when the full section exceeds texture limits.
+        let win = img.intersect(plot);
+        let tex_size =
+            vec2(win.width().ceil(), win.height().ceil()) * ui.ctx().pixels_per_point().min(2.);
+        let screen = [(tex_size.x as usize).max(1), (tex_size.y as usize).max(1)];
+        let key = (s, win.min - img.min, win.size(), scale, screen);
+        if ws.section.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut tex = ColorImage::new(screen, Color32::TRANSPARENT);
+            for (y, row) in tex.pixels.chunks_mut(screen[0]).enumerate() {
+                let j = (((img.bottom()
+                    - win.top()
+                    - (y as f32 + 0.5) * win.height() / screen[1] as f32)
+                    / scale) as usize)
+                    .min(ny - 1);
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let i = (((win.left() - img.left()
+                        + (x as f32 + 0.5) * win.width() / screen[0] as f32)
+                        / scale) as usize)
+                        .min(nx - 1);
+                    let m = s.sample(v, i, j);
+                    if m != 0 {
+                        *pixel = color(m)
+                    }
+                }
+            }
+            ws.section = Some((
+                key,
+                ui.ctx()
+                    .load_texture("section", tex, TextureOptions::NEAREST),
+            ));
+        }
+        clipped.image(
+            ws.section.as_ref().unwrap().1.id(),
+            win,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            WHITE,
+        );
+        let mut text = "두 점 클릭으로 거리 측정    ·    우클릭 초기화    ·    단위 nm".to_owned();
+        if let Some(pos) = resp.hover_pos().filter(|p| img.contains(*p)) {
+            let x = ((pos.x - img.left()) / scale)
+                .floor()
+                .clamp(0., nx as f32 - 1.) as usize;
+            let y = ((img.bottom() - pos.y) / scale)
+                .floor()
+                .clamp(0., ny as f32 - 1.) as usize;
+            let m = s.sample(v, x, y);
+            let mut lo = x;
+            let mut hi = x + 1;
+            while lo > 0 && s.sample(v, lo - 1, y) == m {
+                lo -= 1
+            }
+            while hi < nx && s.sample(v, hi, y) == m {
+                hi += 1
+            }
+            let mut bottom = y;
+            let mut top = y + 1;
+            while bottom > 0 && s.sample(v, x, bottom - 1) == m {
+                bottom -= 1
+            }
+            while top < ny && s.sample(v, x, top) == m {
+                top += 1
+            }
+            text = format!(
+                "{}   ·   가로 {} nm    세로 {} nm    ·    두 점 클릭으로 측정",
+                MAT[m as usize].0,
+                (hi - lo) as f32 * v.unit,
+                (top - bottom) as f32 * v.unit
+            );
+            line(
+                &clipped,
+                pos2(pos.x, plot.top()),
+                pos2(pos.x, plot.bottom()),
+                INK,
+            );
+            line(
+                &clipped,
+                pos2(plot.left(), pos.y),
+                pos2(plot.right(), pos.y),
+                INK,
+            );
+            if resp.clicked() && !resp.double_clicked() {
+                if self.points.len() == 2 {
+                    self.points.clear()
+                }
+                self.points.push([
+                    ((pos.x - img.left()) / scale).round(),
+                    ((img.bottom() - pos.y) / scale).round(),
+                ])
+            }
+        }
+        let at = |a: [f32; 2]| img.left_bottom() + vec2(a[0], -a[1]) * scale;
+        for &a in &self.points {
+            clipped.circle(at(a), 4., BLUE, Stroke::new(1.5, WHITE));
+        }
+        if let [a, b] = self.points.as_slice() {
+            let dist = (at(*a) - at(*b)) / scale * v.unit;
+            clipped.line_segment([at(*a), at(*b)], Stroke::new(2., INK));
+            text = format!(
+                "거리 {:.2} nm     ·     가로 {} nm     세로 {} nm     ·     우클릭 초기화",
+                dist.length(),
+                (a[0] - b[0]).abs() * v.unit,
+                (a[1] - b[1]).abs() * v.unit
+            );
+        }
+        txt(
+            p,
+            body.center_bottom() - vec2(0., 9.),
+            Align2::CENTER_BOTTOM,
+            text,
+            12.,
+            false,
+            if self.points.is_empty() { MUTED } else { BLUE },
+        )
+    }
+    fn export(&mut self, v: &Volume) {
+        let Some(path) = dialog(Some("section.csv"), "csv") else {
+            return;
+        };
+        let (nx, ny) = self.slice.size(v);
+        use std::io::Write;
+        let result = || -> std::io::Result<()> {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+            writeln!(f, "\u{feff}X_nm,Y_nm,Z_nm,material")?;
+            for y in 0..ny {
+                for x in 0..nx {
+                    let [i, j, k] = self.slice.xyz(x, y);
+                    let m = self.slice.sample(v, x, y);
+                    writeln!(
+                        f,
+                        "{},{},{},{}",
+                        i as f32 * v.unit,
+                        j as f32 * v.unit,
+                        k as f32 * v.unit,
+                        MAT[m as usize].0
+                    )?
+                }
+            }
+            f.flush()
+        };
+        self.message(
+            result()
+                .map(|_| "표시 단면 CSV 저장 완료".into())
+                .map_err(|e| e.to_string()),
+        )
+    }
+    fn dialogs(&mut self, ctx: &Context) {
+        if self.confirm.is_some() {
+            Modal::new("confirm".into()).show(ctx, |ui| {
+                ui.label(title("변경 사항을 저장할까요?"));
+                ui.horizontal(|ui| {
+                    if button(ui, "돌아가기", false).clicked() {
+                        self.confirm = None
+                    }
+                    if button(ui, "저장 안 함", false).clicked()
+                        || button(ui, "저장 후 계속", true).clicked() && self.save()
+                    {
+                        if let Some(a) = self.confirm.take() {
+                            self.apply(a)
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        if self.add {
+            let modal = Modal::new("add".into()).show(ctx, |ui| {
+                ui.label(title("선택한 단계 다음에 추가"));
+                ui.add_space(6.);
+                Grid::new("operations")
+                    .num_columns(3)
+                    .spacing(vec2(7., 7.))
+                    .show(ui, |ui| {
+                        for (i, &(op, name)) in OPS.iter().enumerate().skip(1) {
+                            if ui
+                                .add_sized([146., 36.], Button::new(name).corner_radius(8))
+                                .clicked()
+                            {
+                                if self.p.steps.len() < 1024 {
+                                    let mut s =
+                                        Step::new(op, if op == "metal" { 8 } else { 2 }, 20., -1);
+                                    if op == "multi" {
+                                        s.rates.insert("2".into(), 100.);
+                                    }
+                                    if op == "expose" && !self.p.masks.is_empty() {
+                                        s.mask = 0
+                                    }
+                                    if op == "spacer" {
+                                        s.mat = 6
+                                    }
+                                    if op == "epi" {
+                                        s.mat = 3
+                                    }
+                                    self.p.steps.insert(self.index + 1, s);
+                                    self.jump(self.index + 1);
+                                }
+                                self.add = false
+                            }
+                            if i % 3 == 0 {
+                                ui.end_row()
+                            }
+                        }
+                    });
+                if button(ui, "닫기", false).clicked() {
+                    self.add = false
+                }
+            });
+            if modal.should_close() {
+                self.add = false
+            }
+        }
+        if self.grid {
+            let modal = Modal::new("grid".into()).show(ctx, |ui| {
+                ui.label(title("계산 격자"));
+                ui.label(sub(
+                    "마스크 좌표는 격자 칸 기준이며 공정 두께는 nm로 유지됩니다.",
+                ));
+                let d = &mut self.p.die;
+                ui.horizontal(|ui| {
+                    for unit in [0.5, 1., 2.5, 5.] {
+                        ui.selectable_value(&mut d.unit, unit, format!("{unit} nm"));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("X 칸");
+                    ui.add(DragValue::new(&mut d.w).range(20..=10000));
+                    ui.label("Y 칸");
+                    ui.add(DragValue::new(&mut d.d).range(20..=10000));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("최대 높이");
+                    if ui
+                        .add(
+                            DragValue::new(&mut d.max_z)
+                                .range(100.0..=10000.)
+                                .suffix(" nm"),
+                        )
+                        .changed()
+                    {
+                        d.max_z = (d.max_z / d.unit).round() * d.unit
+                    }
+                });
+                ui.label(format!(
+                    "{} × {} nm    ·    최대 {:.2}억 셀",
+                    d.w as f32 * d.unit,
+                    d.d as f32 * d.unit,
+                    (d.w * d.d) as f32 * d.max_z / d.unit / 1e8
+                ));
+                if let Err(e) = self.p.validate() {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                if button(ui, "닫기", true).clicked() {
+                    self.grid = false
+                }
+            });
+            if modal.should_close() {
+                self.grid = false
+            }
+        }
+        if let Some(mut i) = self.mask {
+            if i >= self.p.masks.len() {
+                if self.p.masks.len() >= 320 {
+                    self.mask = None;
+                    self.message(Err("마스크 최대 320개".into()));
+                    return;
+                }
+                i = self.p.masks.len();
+                self.p.masks.push(Mask {
+                    name: format!("Mask {}", i + 1),
+                    ..Default::default()
+                });
+            }
+            let modal = Modal::new("mask_edit".into()).show(ctx, |ui| {
+                ui.set_width(540.);
+                ui.label(title("마스크 편집"));
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt("active-mask")
+                        .selected_text(&self.p.masks[i].name)
+                        .show_ui(ui, |ui| {
+                            for (k, m) in self.p.masks.iter().enumerate() {
+                                ui.selectable_value(&mut i, k, &m.name);
+                            }
+                        });
+                    ui.selectable_value(&mut self.circle, false, "직사각형");
+                    ui.selectable_value(&mut self.circle, true, "원");
+                    if button(ui, "새 마스크", false).clicked() {
+                        self.mask = Some(self.p.masks.len());
+                        return;
+                    }
+                    self.mask = Some(i);
+                });
+                let m = &mut self.p.masks[i];
+                let d = &self.p.die;
+                ui.text_edit_singleline(&mut m.name);
+                let resp = mask_canvas(ui, m, d, ctx.screen_rect().height().min(900.) * 0.39);
+                let rect = resp.rect;
+                let to_cell = |pos: Pos2| {
+                    let a = (pos - rect.min) / rect.size();
+                    [
+                        (a.x.clamp(0., 1.) * d.w as f32).round() as usize,
+                        ((1. - a.y.clamp(0., 1.)) * d.d as f32).round() as usize,
+                    ]
+                };
+                if resp.drag_started() {
+                    self.origin = ctx.input(|j| j.pointer.press_origin()).map(to_cell)
+                }
+                if let (Some(origin), Some(pos)) = (self.origin, resp.interact_pointer_pos()) {
+                    let [x, y] = to_cell(pos);
+                    let [l, b] = origin;
+                    let a = rect.left_bottom()
+                        + vec2(l as f32 / d.w as f32, -(b as f32) / d.d as f32) * rect.size();
+                    let rad = ((x.abs_diff(l) as f32).hypot(y.abs_diff(b) as f32).round() as usize)
+                        .min(l.min(d.w - l).min(b.min(d.d - b)));
+                    if self.circle {
+                        ui.painter().circle_stroke(
+                            a,
+                            rad as f32 * rect.width() / d.w as f32,
+                            Stroke::new(2., BLUE),
+                        );
+                    } else {
+                        ui.painter().rect_stroke(
+                            Rect::from_two_pos(a, rect.clamp(pos)),
+                            0,
+                            Stroke::new(2., BLUE),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if resp.drag_stopped() {
+                        if self.circle && rad > 0 {
+                            m.circles.push([l as f32, b as f32, rad as f32])
+                        }
+                        if !self.circle && x != l && y != b {
+                            m.rects.push([l.min(x), b.min(y), l.max(x), b.max(y)])
+                        }
+                        self.origin = None
+                    }
+                }
+                ui.label(sub(format!(
+                    "드래그로 추가   ·   좌표는 격자 칸   ·   1칸 {} nm",
+                    d.unit
+                )));
+                ScrollArea::vertical().max_height(99.).show(ui, |ui| {
+                    let mut remove = None;
+                    for (k, r) in m.rects.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label("사각");
+                            for (j, a) in r.iter_mut().enumerate() {
+                                ui.add(
+                                    DragValue::new(a)
+                                        .prefix(["X₁ ", "Y₁ ", "X₂ ", "Y₂ "][j])
+                                        .range(0..=if j % 2 == 0 { d.w } else { d.d }),
+                                );
+                            }
+                            if ui.small_button("삭제").clicked() {
+                                remove = Some(k)
+                            }
+                        });
+                    }
+                    if let Some(k) = remove {
+                        m.rects.remove(k);
+                    }
+                    let mut remove = None;
+                    for (k, r) in m.circles.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label("원");
+                            for (j, a) in r.iter_mut().enumerate() {
+                                ui.add(
+                                    DragValue::new(a)
+                                        .prefix(["X ", "Y ", "R "][j])
+                                        .speed(1.)
+                                        .range(0.0..=10000.),
+                                );
+                            }
+                            if ui.small_button("삭제").clicked() {
+                                remove = Some(k)
+                            }
+                        });
+                    }
+                    if let Some(k) = remove {
+                        m.circles.remove(k);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if button(ui, "닫기", false).clicked() {
+                        self.mask = None
+                    }
+                    if button(ui, "이 단계에 사용", true).clicked() {
+                        self.p.steps[self.index].mask = i as i32;
+                        self.mask = None
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.mask = None
+            }
+        }
+        if self.help {
+            let modal=Modal::new("guide".into()).show(ctx,|ui|{
+ ui.set_width(448.);ui.label(title("NanoFab Studio 사용법"));
+ for t in ["공정 목록에서 단계를 클릭하거나 ← → 키로 이동합니다. Space로 공정 순서를 재생합니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. 클릭한 위치에 단면을 맞춥니다. 더블 클릭하면 시점을 복원합니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 가려진 재료는 단면 측정과 CSV에서 Air로 표시됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
+ if button(ui,"확인",true).clicked(){self.help=false}
+ });
+            if modal.should_close() {
+                self.help = false
+            }
+        }
+    }
+}
+fn mask_canvas(ui: &mut Ui, m: &Mask, d: &Die, height: f32) -> Response {
+    let (wrap, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let scale = ((wrap.width() - 8.) / d.w as f32).min((height - 6.) / d.d as f32);
+    let r = Rect::from_center_size(wrap.center(), vec2(d.w as f32, d.d as f32) * scale);
+    ui.painter().rect_filled(wrap, 8, SOFT);
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
+    p.rect_filled(r, 1, Color32::from_rgb(228, 233, 241));
+    for i in 1..10 {
+        let a = i as f32 * 0.1;
+        line(
+            &p,
+            r.left_top() + vec2(a * r.width(), 0.),
+            r.left_bottom() + vec2(a * r.width(), 0.),
+            SOFT,
+        );
+        line(
+            &p,
+            r.left_top() + vec2(0., a * r.height()),
+            r.right_top() + vec2(0., a * r.height()),
+            SOFT,
+        )
+    }
+    let at = |x: f32, y: f32| r.left_bottom() + vec2(x, -y) * scale;
+    for &[x, y, a, b] in &m.rects {
+        p.rect_filled(
+            Rect::from_two_pos(at(x as f32, y as f32), at(a as f32, b as f32)),
+            1,
+            BLUE,
+        );
+    }
+    for &[x, y, rad] in &m.circles {
+        p.circle_filled(at(x, y), rad * scale, BLUE);
+    }
+    ui.interact(r, ui.id().with("mask_canvas"), Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::Crosshair)
+}
+fn nice(value: f32) -> f32 {
+    let k = 10f32.powf(value.log10().floor());
+    let v = value / k;
+    k * if v < 1.6 {
+        1.
+    } else if v < 3.5 {
+        2.
+    } else if v < 7.5 {
+        5.
+    } else {
+        10.
+    }
+}
+fn downsample(src: ColorImage, factor: f32) -> ColorImage {
+    if factor >= 0.95 {
+        return src;
+    }
+    use rayon::prelude::*;
+    let [w, h] = src.size;
+    let nw = (w as f32 * factor).round().max(1.) as usize;
+    let nh = (h as f32 * factor).round().max(1.) as usize;
+    let mut out = ColorImage::new([nw, nh], WHITE);
+    out.pixels
+        .par_chunks_mut(nw)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let a = y * h / nh;
+            let b = ((y + 1) * h / nh).saturating_sub(1);
+            for (x, c) in row.iter_mut().enumerate() {
+                let i = x * w / nw;
+                let j = ((x + 1) * w / nw).saturating_sub(1);
+                let pix = [
+                    src.pixels[a * w + i],
+                    src.pixels[a * w + j],
+                    src.pixels[b * w + i],
+                    src.pixels[b * w + j],
+                ];
+                let avg = |k: usize| {
+                    ((pix[0][k] as u16 + pix[1][k] as u16 + pix[2][k] as u16 + pix[3][k] as u16)
+                        / 4) as u8
+                };
+                *c = Color32::from_rgb(avg(0), avg(1), avg(2))
+            }
+        });
+    out
+}

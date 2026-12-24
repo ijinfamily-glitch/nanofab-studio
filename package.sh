@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+dest="$(realpath -m ../.output/nanofab-studio)"
+mkdir -p "$dest"
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+cp README.md assets/Noto-LICENSE "$stage/"
+python3 - "$stage" <<'PY'
+import json,pathlib,subprocess,sys
+stage=pathlib.Path(sys.argv[1])
+packages={}
+for target in ['aarch64-unknown-linux-gnu','x86_64-pc-windows-gnu']:
+    info=json.loads(subprocess.check_output(['cargo','metadata','--format-version=1','--locked','--filter-platform',target]))
+    packages.update({p['id']:p for p in info['packages'] if p['source']})
+with open(stage/'Third-party.txt','w') as f:
+    for _,p in sorted(packages.items()):
+        print(p['name'],p['version'],p['license'],p['repository'],file=f)
+        root=pathlib.Path(p['manifest_path']).parent
+        for path in sorted(root.glob('LICENSE*')):
+            if path.is_file() and path.stat().st_size<100000:
+                print(path.read_text(errors='replace'),file=f)
+PY
+cp target/x86_64-pc-windows-gnu/release/nanofab.exe "$stage/NanoFab.exe"
+printf '@echo off\r\ncd /d "%%~dp0"\r\nstart /wait "" "NanoFab.exe" --bench\r\nif exist NanoFab-bench.txt start "" notepad.exe NanoFab-bench.txt\r\n' > "$stage/Benchmark.cmd"
+(cd "$stage" && zip -q "$dest/NanoFab-Windows-x64.zip" NanoFab.exe Benchmark.cmd README.md Noto-LICENSE Third-party.txt)
+cp target/release/nanofab "$stage/"
+tar -czf "$dest/NanoFab-Linux-arm64.tar.gz" -C "$stage" nanofab README.md Noto-LICENSE Third-party.txt
+zip -q "$dest/NanoFab-Source.zip" Cargo.toml Cargo.lock README.md package.sh src/*.rs assets/*
+cp README.md "$dest/Guide.txt"
+cp NanoFab-bench.txt "$dest/ARM64-bench.txt"
+(cd "$dest" && sha256sum NanoFab-* > SHA256SUMS.txt)

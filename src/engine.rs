@@ -1,0 +1,634 @@
+use crate::model::*;
+use rayon::prelude::*;
+use std::{collections::HashMap, sync::Arc};
+
+const MAX_STACK_BYTES: usize = 384 * 1024 * 1024;
+const MAX_SURFACE_CELLS: usize = 1_200_000_000;
+const AIR: u8 = 255;
+#[derive(Clone)]
+pub struct Volume {
+    pub w: usize,
+    pub d: usize,
+    pub unit: f32,
+    pub ids: Vec<u32>,
+    pub stacks: Vec<Vec<u8>>,
+}
+impl Volume {
+    pub fn height(&self) -> usize {
+        self.stacks.iter().map(Vec::len).max().unwrap_or(0)
+    }
+    pub fn col(&self, x: usize, y: usize) -> &[u8] {
+        &self.stacks[self.ids[y * self.w + x] as usize]
+    }
+    pub fn at(&self, x: usize, y: usize, z: usize) -> u8 {
+        self.col(x, y).get(z).copied().unwrap_or(0)
+    }
+    pub fn bytes(&self) -> usize {
+        self.ids.capacity() * 4
+            + self.stacks.capacity() * 24
+            + self.stacks.iter().map(Vec::capacity).sum::<usize>()
+    }
+    pub fn stats(&self) -> [u64; 20] {
+        let mut n = vec![0u64; self.stacks.len()];
+        for &i in &self.ids {
+            n[i as usize] += 1
+        }
+        let mut a = [0; 20];
+        for (col, k) in self.stacks.iter().zip(n) {
+            for &m in col {
+                a[m as usize] += k
+            }
+        }
+        a
+    }
+    fn new(d: &Die) -> Self {
+        Self {
+            w: d.w,
+            d: d.d,
+            unit: d.unit,
+            ids: vec![0; d.w * d.d],
+            stacks: vec![vec![]],
+        }
+    }
+    fn apply(&mut self, p: &Project, s: &Step) -> Result<(), String> {
+        if s.off {
+            return Ok(());
+        }
+        let op = s.op.as_str();
+        let n = (s.nm / self.unit) as usize;
+        let mask = pattern(p, s);
+        let max = (p.die.max_z / self.unit) as usize;
+        let side = match op {
+            "ald" | "coat" | "metal" | "spacer" | "wet" | "release" | "strip" | "lateral" => n,
+            "cvd" | "pvd" => (n as f32 * s.param("side", if op == "cvd" { 60. } else { 10. })
+                / 100.)
+                .round() as usize,
+            _ => 0,
+        };
+        if matches!(op, "hole" | "etch") && s.param("angle", 90.) < 90. {
+            return self.tapered(s, n, &mask);
+        }
+        if side > 0 {
+            self.surface(s, side, &mask, max)?
+        }
+        if matches!(
+            op,
+            "ald" | "coat" | "metal" | "wet" | "release" | "strip" | "lateral"
+        ) {
+            return Ok(());
+        }
+        let h = self.height();
+        if op == "flip" {
+            for row in 0..self.d / 2 {
+                for x in 0..self.w {
+                    self.ids
+                        .swap(row * self.w + x, (self.d - row - 1) * self.w + x)
+                }
+            }
+        }
+        if mask.is_empty() && self.stacks.len() == 1 {
+            let c = &mut self.stacks[0];
+            modify(c, s, n, side, h, self.unit);
+            trim(c);
+            if c.len() > max {
+                return Err(format!("{} 높이 한도 {} nm 초과", s.name, p.die.max_z));
+            }
+            return Ok(());
+        }
+        let mut table = vec![[false; 2]; self.stacks.len()];
+        for (i, &k) in self.ids.iter().enumerate() {
+            table[k as usize][usize::from(mask.is_empty() || mask[i])] = true
+        }
+        let mut lookup = HashMap::<Vec<u8>, u32>::new();
+        let mut keys = vec![[0; 2]; table.len()];
+        let mut bytes = 0;
+        for (k, used) in table.iter().enumerate() {
+            for (j, &active) in used.iter().enumerate() {
+                if active {
+                    let mut c = self.stacks[k].clone();
+                    if j == 1 {
+                        modify(&mut c, s, n, side, h, self.unit)
+                    }
+                    trim(&mut c);
+                    if c.len() > max {
+                        return Err(format!("{} 높이 한도 {} nm 초과", s.name, p.die.max_z));
+                    }
+                    keys[k][j] = intern(&mut lookup, &c, &mut bytes)?;
+                }
+            }
+        }
+        self.ids
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, id)| *id = keys[*id as usize][usize::from(mask.is_empty() || mask[i])]);
+        self.stacks = unpack(lookup);
+        Ok(())
+    }
+    // Distance from the mask or resist boundary limits depth at a sloped wall.
+    fn tapered(&mut self, s: &Step, n: usize, mask: &[bool]) -> Result<(), String> {
+        let w = self.w;
+        let mut dist: Vec<u16> = self
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                let top = self.stacks[k as usize].last().copied().unwrap_or(0);
+                if (mask.is_empty() || mask[i]) && top == s.mat {
+                    u16::MAX
+                } else {
+                    0
+                }
+            })
+            .collect();
+        for i in 0..dist.len() {
+            if i >= w {
+                dist[i] = dist[i].min(dist[i - w].saturating_add(1))
+            }
+            if i % w > 0 {
+                dist[i] = dist[i].min(dist[i - 1].saturating_add(1))
+            }
+        }
+        for i in (0..dist.len()).rev() {
+            if i + w < dist.len() {
+                dist[i] = dist[i].min(dist[i + w].saturating_add(1))
+            }
+            if i % w + 1 < w {
+                dist[i] = dist[i].min(dist[i + 1].saturating_add(1))
+            }
+        }
+        let slope = s.param("angle", 90.).to_radians().tan();
+        let mut table = HashMap::new();
+        let mut lookup = HashMap::new();
+        let mut bytes = 0;
+        for (i, id) in self.ids.iter_mut().enumerate() {
+            let depth = if dist[i] == 0 {
+                n
+            } else {
+                n.min(((dist[i] as f32 - 0.5) * slope).round() as usize)
+            };
+            let open = mask.is_empty() || mask[i];
+            let key = (*id, depth, open);
+            if let Some(k) = table.get(&key) {
+                *id = *k;
+                continue;
+            }
+            if table.len() > 4_000_000 {
+                return Err("경사 식각 계산 한도 초과".into());
+            }
+            let mut c = self.stacks[*id as usize].clone();
+            if open {
+                modify(&mut c, s, depth, 0, 0, self.unit);
+                trim(&mut c)
+            }
+            *id = intern(&mut lookup, &c, &mut bytes)?;
+            table.insert(key, *id);
+        }
+        self.stacks = unpack(lookup);
+        Ok(())
+    }
+    // On continuous stacks a six-neighbour dilation grows exactly to the
+    // highest adjacent column or one cell above the old top, whichever is higher.
+    fn grow(&mut self, m: u8, n: usize, mask: &[bool], max: usize) -> Result<(), String> {
+        let mut heights: Vec<u16> = self
+            .ids
+            .par_iter()
+            .map(|&id| self.stacks[id as usize].len() as u16)
+            .collect();
+        let mut tmp = heights.clone();
+        for _ in 0..n {
+            tmp.par_iter_mut().enumerate().for_each(|(i, z)| {
+                let current = heights[i];
+                if !mask.is_empty() && !mask[i] {
+                    *z = current;
+                    return;
+                }
+                let mut hi = if current == 0 { 0 } else { current + 1 };
+                if i >= self.w {
+                    hi = hi.max(heights[i - self.w])
+                }
+                if i + self.w < heights.len() {
+                    hi = hi.max(heights[i + self.w])
+                }
+                if i % self.w > 0 {
+                    hi = hi.max(heights[i - 1])
+                }
+                if i % self.w + 1 < self.w {
+                    hi = hi.max(heights[i + 1])
+                }
+                *z = hi;
+            });
+            std::mem::swap(&mut tmp, &mut heights);
+        }
+        drop(tmp);
+        let mut table = HashMap::new();
+        let mut lookup = HashMap::new();
+        let mut bytes = 0;
+        let mut last = None;
+        for (id, h) in self.ids.iter_mut().zip(heights) {
+            let key = (*id, h);
+            if let Some((prev, x)) = last {
+                if key == prev {
+                    *id = x;
+                    continue;
+                }
+            }
+            if let Some(k) = table.get(&key) {
+                *id = *k
+            } else {
+                if h as usize > max {
+                    return Err("증착 높이 한도 초과".into());
+                }
+                if table.len() > 4_000_000 {
+                    return Err("적층 조합 한도 초과".into());
+                }
+                let mut col = self.stacks[*id as usize].clone();
+                col.resize(h as usize, m);
+                *id = intern(&mut lookup, &col, &mut bytes)?;
+                table.insert(key, *id);
+            }
+            last = Some((key, *id))
+        }
+        self.stacks = unpack(lookup);
+        Ok(())
+    }
+    // Unpack only the occupied height and the growth margin. Closed air stays zero.
+    fn surface(&mut self, s: &Step, n: usize, mask: &[bool], max: usize) -> Result<(), String> {
+        let op = s.op.as_str();
+        let grow = matches!(op, "ald" | "coat" | "metal" | "spacer" | "cvd" | "pvd");
+        if grow && self.stacks.iter().all(|c| !c.contains(&0)) {
+            return self.grow(s.mat, n, mask, max);
+        }
+        let h = self.height() + if grow { n } else { 0 } + 1;
+        if h * self.ids.len() > MAX_SURFACE_CELLS {
+            return Err("측벽 계산 12억 셀 초과 · 영역이나 해상도를 줄이세요".into());
+        }
+        let mut a = vec![0u8; h * self.ids.len()];
+        let mut b = a.clone();
+        a.par_chunks_mut(h).zip(&self.ids).for_each(|(c, &id)| {
+            let col = &self.stacks[id as usize];
+            c[..col.len()].copy_from_slice(col);
+            c[col.len()..].fill(AIR);
+        });
+        // Flood overhangs from sky-connected air before the first layer.
+        exterior(&mut a, h, self.w);
+        let loops = if op == "strip" { usize::MAX } else { n };
+        for layer in 0..loops {
+            let changed = b
+                .par_chunks_mut(h)
+                .enumerate()
+                .map(|(i, c)| {
+                    let start = i * h;
+                    let src = &a[start..start + h];
+                    c.copy_from_slice(src);
+                    if !mask.is_empty() && !mask[i] {
+                        return false;
+                    }
+                    let mut changed = false;
+                    let near = neighbors(i, self.w, self.ids.len());
+                    let mut hi = h - 1;
+                    while hi > 0 && src[hi - 1] == AIR {
+                        hi -= 1
+                    }
+                    if grow {
+                        for &j in near.iter().flatten() {
+                            let mut z = h - 1;
+                            while z > hi && a[j * h + z - 1] == AIR {
+                                z -= 1
+                            }
+                            hi = hi.max(z)
+                        }
+                    }
+                    for z in 0..(hi + 1).min(h - 1) {
+                        if if grow { src[z] != AIR } else { src[z] != s.mat } {
+                            continue;
+                        }
+                        let touch = |m: u8| if grow { m != 0 && m != AIR } else { m == AIR };
+                        if (op != "lateral" && (touch(src[z + 1]) || z > 0 && touch(src[z - 1])))
+                            || near.iter().flatten().any(|j| touch(a[j * h + z]))
+                        {
+                            c[z] = if grow { s.mat } else { AIR };
+                            changed = true;
+                        }
+                    }
+                    changed
+                })
+                .reduce(|| false, |u, v| u || v);
+            std::mem::swap(&mut a, &mut b);
+            if !changed {
+                break;
+            }
+            if layer + 1 < loops {
+                if grow {
+                    a.par_chunks_mut(h).for_each(|c| {
+                        let mut roof = false;
+                        for m in c.iter_mut().rev() {
+                            if *m == AIR {
+                                if roof {
+                                    *m = 0
+                                }
+                            } else if *m != 0 {
+                                roof = true
+                            }
+                        }
+                    })
+                }
+                exterior(&mut a, h, self.w)
+            }
+        }
+        drop(b);
+        let mut lookup = HashMap::new();
+        let mut bytes = 0;
+        for (col, id) in a.chunks_mut(h).zip(&mut self.ids) {
+            for m in &mut *col {
+                if *m == AIR {
+                    *m = 0
+                }
+            }
+            let end = col.iter().rposition(|&m| m != 0).map_or(0, |z| z + 1);
+            if end > max {
+                return Err("측벽 증착 높이 초과".into());
+            }
+            *id = intern(&mut lookup, &col[..end], &mut bytes)?;
+        }
+        self.stacks = unpack(lookup);
+        Ok(())
+    }
+}
+fn neighbors(i: usize, w: usize, total: usize) -> [Option<usize>; 4] {
+    [
+        (!i.is_multiple_of(w)).then(|| i - 1),
+        (i % w + 1 < w).then_some(i + 1),
+        i.checked_sub(w),
+        (i + w < total).then_some(i + w),
+    ]
+}
+fn exterior(a: &mut [u8], h: usize, w: usize) {
+    // Only buried zeroes require a flood. Use a bounded u32 work list.
+    let mut q = Vec::<u32>::new();
+    for i in 0..a.len() / h {
+        let near = neighbors(i, w, a.len() / h);
+        for z in 0..h - 1 {
+            let k = i * h + z;
+            if a[k] == 0
+                && (a[k + 1] == AIR
+                    || z > 0 && a[k - 1] == AIR
+                    || near.iter().flatten().any(|j| a[j * h + z] == AIR))
+            {
+                a[k] = AIR;
+                if q.len() == q.capacity() {
+                    q.reserve_exact(65536)
+                }
+                q.push(k as u32)
+            }
+        }
+    }
+    while let Some(k) = q.pop() {
+        let k = k as usize;
+        let z = k % h;
+        for j in neighbors(k / h, w, a.len() / h)
+            .into_iter()
+            .flatten()
+            .map(|j| j * h + z)
+            .chain((z > 0).then(|| k - 1))
+            .chain((z + 1 < h).then_some(k + 1))
+        {
+            if a[j] == 0 {
+                a[j] = AIR;
+                if q.len() == q.capacity() {
+                    q.reserve_exact(65536)
+                }
+                q.push(j as u32)
+            }
+        }
+    }
+}
+fn intern(map: &mut HashMap<Vec<u8>, u32>, c: &[u8], bytes: &mut usize) -> Result<u32, String> {
+    if let Some(&id) = map.get(c) {
+        return Ok(id);
+    }
+    *bytes += c.len() + 128;
+    if *bytes > MAX_STACK_BYTES {
+        return Err("고유 적층 데이터 한도 초과".into());
+    }
+    let id = map.len() as u32;
+    map.insert(c.to_vec(), id);
+    Ok(id)
+}
+fn unpack(map: HashMap<Vec<u8>, u32>) -> Vec<Vec<u8>> {
+    let mut v = vec![Vec::new(); map.len()];
+    for (c, i) in map {
+        v[i as usize] = c
+    }
+    v
+}
+fn trim(c: &mut Vec<u8>) {
+    while c.last() == Some(&0) {
+        c.pop();
+    }
+}
+fn pattern(p: &Project, s: &Step) -> Vec<bool> {
+    if s.mask < 0 {
+        return vec![];
+    }
+    let d = &p.die;
+    let mask = &p.masks[s.mask as usize];
+    let mut a = vec![s.invert; d.w * d.d];
+    let (dx, dy, r) = (
+        s.param("dx", 0.) / d.unit,
+        s.param("dy", 0.) / d.unit,
+        s.param("bias", 0.) / d.unit / 2.,
+    );
+    let mark = |v: f32, n: usize| (v - 0.5).ceil().clamp(0., n as f32) as usize;
+    let mut row = |y: usize, l: f32, b: f32| {
+        let start = mark(l + dx, d.w);
+        let end = mark(b + dx, d.w);
+        if end > start {
+            a[y * d.w + start..y * d.w + end].fill(!s.invert)
+        }
+    };
+    for &[l, t, b, e] in &mask.rects {
+        for y in mark(t as f32 + dy - r, d.d)..mark(e as f32 + dy + r, d.d) {
+            row(y, l as f32 - r, b as f32 + r)
+        }
+    }
+    for &[x, y, rad] in &mask.circles {
+        let rad = rad + r;
+        for j in mark(y + dy - rad, d.d)..mark(y + dy + rad, d.d) {
+            let hw = (rad * rad - (j as f32 + 0.5 - y - dy).powi(2))
+                .max(0.)
+                .sqrt();
+            row(j, x - hw, x + hw)
+        }
+    }
+    a
+}
+fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
+    let op = s.op.as_str();
+    let m = s.mat;
+    let top = c.last().copied().unwrap_or(0);
+    let silicon = |a| matches!(a, 1 | 3 | 12 | 13);
+    match op {
+        "base" => *c = vec![m; n],
+        "deposit" | "resist" | "cvd" | "pvd" => c.resize(c.len() + n - side, m),
+        "fill" => {
+            if c.len() < n {
+                c.resize(n, m)
+            }
+        }
+        "cmp" => {
+            c.truncate(n);
+            trim(c);
+            let dish = (s.param("dish", 0.) / u).round() as usize;
+            for _ in 0..dish {
+                if c.last() != Some(&m) {
+                    break;
+                }
+                c.pop();
+            }
+        }
+        "selective" | "epi" => {
+            if top == s.param("seedMat", 1.) as u8 {
+                c.resize(c.len() + n, m)
+            }
+        }
+        "oxide" | "silicide" => {
+            if silicon(top) {
+                let take = if op == "oxide" {
+                    (0.44 * n as f32).round() as usize
+                } else {
+                    n
+                };
+                let k = c
+                    .iter()
+                    .rev()
+                    .take(take)
+                    .take_while(|&&a| silicon(a))
+                    .count();
+                c.truncate(c.len() - k);
+                c.resize(c.len() + if op == "oxide" { n } else { k }, m)
+            }
+        }
+        "expose" => {
+            for a in c.iter_mut().rev().take_while(|a| matches!(**a, 9 | 14)) {
+                *a = 14
+            }
+        }
+        "ash" | "develop" => {
+            while c
+                .last()
+                .is_some_and(|&a| matches!(a, 9 | 14) && (op == "ash" || (a == 14) != s.negative))
+            {
+                c.pop();
+            }
+            if op == "develop" {
+                for a in c.iter_mut().rev().take_while(|a| **a == 14) {
+                    *a = 9
+                }
+            }
+        }
+        "etch" | "hole" | "clean" | "spacer" | "recess" | "multi" => {
+            let mut t = if op == "multi" {
+                s.param("seconds", 60.)
+            } else {
+                n as f32
+            };
+            let limit = if op == "recess" {
+                h.saturating_sub(n)
+            } else {
+                0
+            };
+            let mut hit = false;
+            let mut rates = [0.; 20];
+            if op == "multi" {
+                for (k, v) in &s.rates {
+                    rates[k.parse::<usize>().unwrap()] = *v
+                }
+            }
+            while c.len() > limit {
+                trim(c);
+                if c.len() <= limit {
+                    break;
+                }
+                let a = *c.last().unwrap();
+                let cost = if op == "multi" {
+                    60. * u / rates[a as usize]
+                } else if a == m {
+                    hit = true;
+                    1.
+                } else if matches!(op, "hole" | "etch") && matches!(a, 9 | 14) {
+                    s.param("prRatio", 0.)
+                } else if hit {
+                    s.param("selectivity", 0.)
+                } else {
+                    0.
+                };
+                if cost <= 0. || cost > t + 0.0001 {
+                    break;
+                }
+                t -= cost;
+                c.pop();
+            }
+        }
+        "flip" => {
+            c.resize(h, 0);
+            c.reverse()
+        }
+        _ => unreachable!(),
+    }
+}
+#[derive(Default)]
+pub struct Engine {
+    prev: Option<Project>,
+    cache: Vec<(usize, Arc<Volume>)>,
+}
+impl Engine {
+    pub fn run(&mut self, p: &Project, end: usize) -> Result<Arc<Volume>, String> {
+        p.validate()?;
+        if end >= p.steps.len() {
+            return Err("공정 범위 초과".into());
+        }
+        let same = self
+            .prev
+            .as_ref()
+            .filter(|q| p.die == q.die && p.masks == q.masks)
+            .map_or(0, |q| {
+                p.steps
+                    .iter()
+                    .zip(&q.steps)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+        self.cache.retain(|(i, _)| *i < same);
+        self.prev = Some(p.clone());
+        let (start, mut v) = match self
+            .cache
+            .iter()
+            .filter(|(i, _)| *i <= end)
+            .max_by_key(|(i, _)| i)
+        {
+            Some((i, a)) if *i == end => return Ok(a.clone()),
+            Some((i, a)) => (*i + 1, (**a).clone()),
+            None => (0, Volume::new(&p.die)),
+        };
+        for i in start..=end {
+            v.apply(p, &p.steps[i])
+                .map_err(|err| format!("{}단계 · {}", i + 1, err))?;
+            if i == end || v.bytes() <= 4_000_000 && end - i < 12 {
+                while !self.cache.is_empty()
+                    && (self.cache.len() >= 16
+                        || self.cache.iter().map(|(_, v)| v.bytes()).sum::<usize>() + v.bytes()
+                            > 512 * 1024 * 1024)
+                {
+                    self.cache.remove(0);
+                }
+                if i == end {
+                    let v = Arc::new(v);
+                    self.cache.push((i, v.clone()));
+                    return Ok(v);
+                }
+                self.cache.push((i, Arc::new(v.clone())));
+            }
+        }
+        unreachable!()
+    }
+}

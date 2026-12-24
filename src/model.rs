@@ -1,0 +1,428 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const MAT: [(&str, u32); 20] = [
+    ("Air", 0xf7f9fc),
+    ("Si", 0x7083a3),
+    ("SiO₂", 0x98cefa),
+    ("c-Si", 0x376fee),
+    ("HfO₂", 0x31d6c1),
+    ("TiN", 0x384665),
+    ("Si₃N₄", 0x9d87f5),
+    ("W", 0xffbb63),
+    ("Cu", 0xf28a53),
+    ("PR", 0xf277a5),
+    ("Poly-Si", 0x82cf98),
+    ("Al", 0xd7e4f1),
+    ("n-Si", 0x27b7ee),
+    ("p-Si", 0xf0777c),
+    ("PR*", 0xfbd65b),
+    ("NiSi", 0x3cc7a0),
+    ("TaN", 0x5476bb),
+    ("Ta", 0xc692da),
+    ("Cu seed", 0xffb587),
+    ("SiGe", 0xbe76cb),
+];
+pub const OPS: &[(&str, &str)] = &[
+    ("base", "기판"),
+    ("deposit", "수직 증착"),
+    ("ald", "ALD 등각 증착"),
+    ("cvd", "CVD 증착"),
+    ("pvd", "PVD 증착"),
+    ("selective", "선택 증착"),
+    ("epi", "에피 성장"),
+    ("oxide", "열산화"),
+    ("silicide", "실리사이드"),
+    ("resist", "PR 도포"),
+    ("expose", "노광"),
+    ("develop", "현상"),
+    ("ash", "PR 제거"),
+    ("etch", "이방성 식각"),
+    ("hole", "홀 식각"),
+    ("multi", "다중막 식각"),
+    ("wet", "등방성 식각"),
+    ("lateral", "측방 식각"),
+    ("release", "희생막 제거"),
+    ("strip", "박막 제거"),
+    ("clean", "세정"),
+    ("spacer", "스페이서"),
+    ("fill", "평탄 매립"),
+    ("metal", "금속 매립"),
+    ("cmp", "CMP 연마"),
+    ("recess", "리세스"),
+    ("flip", "웨이퍼 뒤집기"),
+    ("coat", "등각 증착"),
+];
+pub fn label(op: &str) -> &'static str {
+    OPS.iter().find(|x| x.0 == op).map_or("미지원", |x| x.1)
+}
+pub fn has_mask(op: &str) -> bool {
+    !matches!(
+        op,
+        "base" | "cmp" | "flip" | "resist" | "develop" | "hole" | "ash"
+    )
+}
+pub fn fixed_mat(op: &str) -> Option<u8> {
+    match op {
+        "resist" | "expose" | "develop" | "ash" => Some(9),
+        "oxide" => Some(2),
+        "silicide" => Some(15),
+        _ => None,
+    }
+}
+pub fn has_nm(op: &str) -> bool {
+    !matches!(
+        op,
+        "expose" | "develop" | "ash" | "strip" | "flip" | "multi"
+    )
+}
+type Extra = BTreeMap<String, serde_json::Value>;
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Step {
+    pub name: String,
+    pub op: String,
+    pub mat: u8,
+    pub nm: f32,
+    pub mask: i32,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub off: bool,
+    #[serde(default)]
+    pub negative: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rates: BTreeMap<String, f32>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+impl Step {
+    pub fn new(op: &str, mat: u8, nm: f32, mask: i32) -> Self {
+        Self {
+            name: label(op).into(),
+            op: op.into(),
+            mat: fixed_mat(op).unwrap_or(mat),
+            nm,
+            mask,
+            invert: false,
+            off: false,
+            negative: false,
+            params: BTreeMap::new(),
+            rates: BTreeMap::new(),
+            extra: Extra::new(),
+        }
+    }
+    pub fn param(&self, k: &str, d: f32) -> f32 {
+        *self.params.get(k).unwrap_or(&d)
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Mask {
+    pub name: String,
+    pub rects: Vec<[usize; 4]>,
+    #[serde(default)]
+    pub circles: Vec<[f32; 3]>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Die {
+    #[serde(rename = "W")]
+    pub w: usize,
+    #[serde(rename = "D")]
+    pub d: usize,
+    pub unit: f32,
+    #[serde(rename = "maxZ")]
+    pub max_z: f32,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+impl Default for Die {
+    fn default() -> Self {
+        Self {
+            w: 160,
+            d: 120,
+            unit: 5.,
+            max_z: 900.,
+            extra: Extra::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Project {
+    pub version: u8,
+    pub name: String,
+    #[serde(default)]
+    pub die: Die,
+    pub masks: Vec<Mask>,
+    pub steps: Vec<Step>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+impl Project {
+    pub fn validate(&self) -> Result<(), String> {
+        let d = &self.die;
+        if self.name.trim().is_empty() {
+            return Err("프로젝트 이름을 입력하세요".into());
+        }
+        if self.version != 1
+            || self.steps.is_empty()
+            || self.steps.len() > 1024
+            || self.masks.len() > 320
+            || !(2..=10000).contains(&d.w)
+            || !(2..=10000).contains(&d.d)
+            || ![0.5, 1., 2.5, 5.].contains(&d.unit)
+            || !(1.0..=10000.).contains(&d.max_z)
+            || d.max_z % d.unit != 0.
+            || d.w * d.d * (d.max_z / d.unit) as usize > 200_000_000_000
+        {
+            return Err("격자·공정 개수 또는 프로젝트 버전을 확인하세요".into());
+        }
+        for m in &self.masks {
+            if m.name.trim().is_empty()
+                || m.rects.len() + m.circles.len() > 4096
+                || m.rects
+                    .iter()
+                    .any(|&[a, b, c, e]| a >= c || b >= e || c > d.w || e > d.d)
+                || m.circles.iter().any(|&[x, y, r]| {
+                    r <= 0. || x < r || y < r || x + r > d.w as f32 || y + r > d.d as f32
+                })
+            {
+                return Err(format!("{} 마스크 범위 오류", m.name));
+            }
+        }
+        for (i, s) in self.steps.iter().enumerate() {
+            let op = s.op.as_str();
+            if label(op) == "미지원"
+                || s.extra.contains_key("profile")
+                || s.extra.contains_key("partner")
+                || s.extra.contains_key("variable")
+                || s.extra.get("locked") == Some(&true.into())
+            {
+                return Err(format!(
+                    "{}단계 {} 미지원 공정 또는 연결·잠금 설정",
+                    i + 1,
+                    s.name
+                ));
+            }
+            if s.name.trim().is_empty()
+                || s.mat == 14
+                || i == 0 && !matches!(s.mat, 1 | 3 | 12 | 13)
+                || (i == 0) != (op == "base")
+                || (i == 0 && s.off)
+                || s.mat == 0
+                || s.mat as usize >= MAT.len()
+                || s.mask < -1
+                || s.mask >= self.masks.len() as i32
+                || (!has_mask(op) && s.mask >= 0)
+                || s.nm < 0.
+                || s.nm > 10000.
+                || s.nm % d.unit != 0.
+                || (has_nm(op) && s.nm == 0. && op != "cmp")
+                || fixed_mat(op).is_some_and(|m| m != s.mat)
+            {
+                return Err(format!("{}단계 재료·격자·마스크 오류", i + 1));
+            }
+            for (key, v) in &s.params {
+                let valid = match key.as_str() {
+                    "dx" | "dy" | "bias" => s.mask >= 0 && v.abs() <= 1000.,
+                    "angle" => matches!(op, "hole" | "etch") && (45.0..=90.).contains(v),
+                    "prRatio" | "selectivity" => {
+                        matches!(op, "hole" | "etch") && (0.0..=1000.).contains(v)
+                    }
+                    "side" => matches!(op, "cvd" | "pvd") && (0.0..=100.).contains(v),
+                    "seedMat" => {
+                        matches!(op, "selective" | "epi") && *v >= 1. && *v < 20. && v.fract() == 0.
+                    }
+                    "dish" => op == "cmp" && (0.0..=500.).contains(v),
+                    "seconds" => op == "multi" && (0.01..=36000.).contains(v),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(format!("{}단계 {} 옵션 미지원 또는 범위 초과", i + 1, key));
+                }
+            }
+            if op == "multi"
+                && (s.rates.is_empty()
+                    || s.rates.iter().any(|(k, v)| {
+                        !(1..20).contains(&k.parse::<usize>().unwrap_or(0))
+                            || !(0.0..=10000.).contains(v)
+                    }))
+            {
+                return Err("다중막 식각 속도를 설정하세요".into());
+            }
+        }
+        Ok(())
+    }
+}
+pub const EXAMPLES: &[&str] = &[
+    "FinFET · Gate array",
+    "Cu · 이중 배선",
+    "3D NAND · 32단",
+    "콘택트 · 노광",
+    "새 프로젝트",
+    "3D NAND · 256단",
+];
+pub fn example(index: usize) -> Project {
+    let mut p = Project {
+        version: 1,
+        name: EXAMPLES[index].into(),
+        die: Die {
+            w: 200,
+            d: 156,
+            unit: 2.5,
+            max_z: 1000.,
+            ..Default::default()
+        },
+        steps: vec![],
+        masks: vec![],
+        extra: Extra::new(),
+    };
+    let mut mask = |name: &str, rects: Vec<[usize; 4]>, circles: Vec<[f32; 3]>| {
+        p.masks.push(Mask {
+            name: name.into(),
+            rects,
+            circles,
+            ..Default::default()
+        })
+    };
+    let mut add = |name: &str, op: &str, mat: u8, nm: f32, m: i32, inv: bool| {
+        let mut s = Step::new(op, mat, nm, m);
+        s.name = name.into();
+        s.invert = inv;
+        p.steps.push(s)
+    };
+    add("실리콘 기판", "base", 1, 65., -1, false);
+    match index {
+        0 => {
+            mask(
+                "Fin · 5 lines",
+                (0..5).map(|i| [6, 13 + 30 * i, 194, 23 + 30 * i]).collect(),
+                vec![],
+            );
+            mask(
+                "Gate · 3 lines",
+                (0..3).map(|i| [34 + 56 * i, 5, 54 + 56 * i, 151]).collect(),
+                vec![],
+            );
+            mask(
+                "S/D · 20 sites",
+                (0..20)
+                    .map(|i| {
+                        let (x, y) = (10 + 56 * (i % 4), 13 + 30 * (i / 4));
+                        [x, y, x + 12, y + 10]
+                    })
+                    .collect(),
+                vec![],
+            );
+            add("매몰 산화막", "deposit", 2, 17.5, -1, false);
+            add("활성 실리콘", "deposit", 3, 90., -1, false);
+            add("핀 패터닝", "etch", 3, 90., 0, true);
+            add("소자 분리막", "fill", 2, 115., -1, false);
+            add("게이트 절연막", "ald", 4, 5., 1, false);
+            add("금속 라이너", "ald", 5, 5., 1, false);
+            add("텅스텐 게이트", "fill", 7, 222.5, 1, false);
+            add("질화막 스페이서", "spacer", 6, 10., -1, false);
+            add("소스·드레인", "selective", 19, 15., 2, false);
+            p.steps
+                .last_mut()
+                .unwrap()
+                .params
+                .insert("seedMat".into(), 3.);
+            add_contact(&mut p);
+        }
+        1 => {
+            mask(
+                "M1",
+                (0..5).map(|i| [0, 10 + i * 30, 200, 26 + i * 30]).collect(),
+                vec![],
+            );
+            mask(
+                "V1",
+                vec![],
+                (0..20)
+                    .map(|i| [25. + 50. * (i % 4) as f32, 18. + 30. * (i / 4) as f32, 6.])
+                    .collect(),
+            );
+            mask(
+                "M2",
+                (0..4).map(|i| [16 + i * 50, 0, 34 + i * 50, 156]).collect(),
+                vec![],
+            );
+            add("배선 절연막", "deposit", 2, 25., -1, false);
+            add("하부 구리 배선", "deposit", 8, 40., 0, false);
+            add("층간 절연막", "fill", 6, 205., -1, false);
+            add("비아 개구", "etch", 6, 75., 1, false);
+            add("배리어", "ald", 16, 2.5, -1, false);
+            add("구리 매립", "fill", 8, 225., -1, false);
+            add("과잉막 연마", "cmp", 8, 205., -1, false);
+            add("상부 구리 배선", "deposit", 8, 40., 2, false);
+        }
+        2 | 3 => {
+            mask(
+                "Contact",
+                vec![],
+                (0..15)
+                    .map(|i| [20. + 40. * (i % 5) as f32, 30. + 48. * (i / 5) as f32, 13.])
+                    .collect(),
+            );
+            if index == 2 {
+                for i in 1..=32 {
+                    add(&format!("절연막 {i:02}"), "deposit", 2, 7.5, -1, false);
+                    add(&format!("워드라인 {i:02}"), "deposit", 7, 5., -1, false)
+                }
+                add("채널홀 개구", "multi", 7, 400., 0, false);
+                add("메모리막", "ald", 6, 5., -1, false);
+                add("채널 형성", "ald", 10, 5., -1, false);
+                let s = &mut p.steps[65];
+                s.rates = BTreeMap::from([("2".into(), 400.), ("7".into(), 400.)]);
+            } else {
+                add("층간 산화막", "deposit", 2, 115., -1, false);
+                add("PR 도포", "resist", 9, 55., -1, false);
+                add("마스크 노광", "expose", 9, 5., 0, false);
+                add("양성 현상", "develop", 9, 5., -1, false);
+                add("콘택트 식각", "hole", 2, 115., -1, false);
+                add("PR 제거", "ash", 9, 5., -1, false);
+                p.steps[5].params.insert("prRatio".into(), 5.);
+            }
+        }
+        5 => {
+            p.name = "NAND 256 · 2048² XY".into();
+            p.die.w = 2048;
+            p.die.d = 2048;
+            p.die.unit = 1.;
+            p.die.max_z = 6000.;
+            p.steps[0].nm = 100.;
+            for _ in 0..256 {
+                p.steps.push(Step::new("deposit", 2, 10., -1));
+                p.steps.push(Step::new("deposit", 7, 10., -1))
+            }
+            p.masks.push(crate::model::Mask {
+                name: "Channels".into(),
+                circles: (0..64)
+                    .map(|i| {
+                        [
+                            128. + 256. * (i % 8) as f32,
+                            128. + 256. * (i / 8) as f32,
+                            64.,
+                        ]
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let mut multi = Step::new("multi", 7, 5120., 0);
+            multi.rates.insert("2".into(), 5120.);
+            multi.rates.insert("7".into(), 5120.);
+            p.steps.push(multi);
+        }
+        _ => {}
+    }
+    p
+}
+fn add_contact(p: &mut Project) {
+    let mut s = Step::new("deposit", 8, 22.5, 2);
+    s.name = "구리 콘택트".into();
+    p.steps.push(s)
+}

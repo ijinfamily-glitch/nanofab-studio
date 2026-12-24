@@ -1,0 +1,514 @@
+use crate::{engine::Volume, model::MAT};
+use egui::{Color32, ColorImage};
+use rayon::prelude::*;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Slice {
+    pub axis: usize,
+    pub pos: usize,
+    pub cut: bool,
+    pub hidden: u32,
+}
+impl Slice {
+    pub fn visible(&self, m: u8) -> u8 {
+        if self.hidden & (1 << m) == 0 {
+            m
+        } else {
+            0
+        }
+    }
+    pub fn dims(&self, v: &Volume) -> [usize; 3] {
+        [v.w, v.d, v.height().max(1)]
+    }
+    pub fn size(&self, v: &Volume) -> (usize, usize) {
+        let d = self.dims(v);
+        (
+            d[usize::from(self.axis == 0)],
+            d[if self.axis == 2 { 1 } else { 2 }],
+        )
+    }
+    pub fn xyz(&self, x: usize, y: usize) -> [usize; 3] {
+        match self.axis {
+            0 => [self.pos, x, y],
+            1 => [x, self.pos, y],
+            _ => [x, y, self.pos],
+        }
+    }
+    pub fn sample(&self, v: &Volume, x: usize, y: usize) -> u8 {
+        let [i, j, k] = self.xyz(x, y);
+        self.visible(v.at(i, j, k))
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Face {
+    p: [f32; 3],
+    u: usize,
+    v: usize,
+    a: f32,
+    b: f32,
+    sign: f32,
+    m: u8,
+    stack: u32,
+}
+pub struct Mesh {
+    faces: Vec<Face>,
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+impl Mesh {
+    pub fn len(&self) -> usize {
+        self.faces.len()
+    }
+    pub fn build(vol: &Volume, s: Slice) -> Result<Self, String> {
+        let mut l = [0; 3];
+        let mut h = s.dims(vol);
+        if s.cut {
+            match s.axis {
+                0 | 2 => h[s.axis] = s.pos + 1,
+                _ => l[1] = s.pos,
+            }
+        }
+        let mut out = Self {
+            faces: vec![],
+            lo: l.map(|x| x as f32),
+            hi: h.map(|x| x as f32),
+        };
+        let mut horizontal = Vec::new();
+        let mut count = 0;
+        for d in &vol.stacks {
+            let mut prev = 0;
+            let mut spans = vec![];
+            for z in 0..=h[2].min(d.len()) {
+                let now = if z == h[2] {
+                    0
+                } else {
+                    s.visible(d.get(z).copied().unwrap_or(0))
+                };
+                if (prev == 0) != (now == 0) {
+                    spans.push((z, if now == 0 { 1. } else { -1. }, prev.max(now)))
+                }
+                prev = now;
+            }
+            count += spans.len();
+            if count > 1_500_000 {
+                return Err("표면 한도 초과".into());
+            }
+            horizontal.push(spans);
+        }
+        let solid = horizontal
+            .iter()
+            .all(|spans| spans.is_empty() || spans.len() == 2 && spans[0].0 == 0);
+        let top = |id: Option<u32>| {
+            id.and_then(|i| horizontal[i as usize].last())
+                .map_or(0, |p| p.0)
+        };
+        // Coalesce identical pairs of adjacent columns before comparing sidewalls.
+        for axis in 0..2 {
+            let u = 1 - axis;
+            for y in l[axis]..=h[axis] {
+                let pair = |x: usize| {
+                    let id = |b: usize| {
+                        if axis == 1 {
+                            vol.ids[b * vol.w + x]
+                        } else {
+                            vol.ids[x * vol.w + b]
+                        }
+                    };
+                    (
+                        if y > l[axis] { Some(id(y - 1)) } else { None },
+                        if y < h[axis] { Some(id(y)) } else { None },
+                    )
+                };
+                let mut x = l[u];
+                while x < h[u] {
+                    let (a, b) = pair(x);
+                    let mut end = x + 1;
+                    while end < h[u] && pair(end) == (a, b) {
+                        end += 1
+                    }
+                    if out.faces.len() > 1_500_000 {
+                        return Err("표면 150만 개 초과 · 절단 범위를 줄이세요".into());
+                    }
+                    let col = |id: Option<u32>| id.map_or(&[][..], |k| &vol.stacks[k as usize][..]);
+                    let (c, d) = (col(a), col(b));
+                    let mat = |c: &[u8], z: usize| s.visible(c.get(z).copied().unwrap_or(0));
+                    if a != b && solid {
+                        let (ha, hb) = (top(a), top(b));
+                        if ha != hb {
+                            let mut p = [0., 0., ha.min(hb) as f32];
+                            p[u] = x as f32;
+                            p[axis] = y as f32;
+                            out.faces.push(Face {
+                                p,
+                                u,
+                                v: 2,
+                                a: (end - x) as f32,
+                                b: ha.abs_diff(hb) as f32,
+                                sign: if ha > hb { 1. } else { -1. },
+                                m: 0,
+                                stack: if ha > hb { a.unwrap() } else { b.unwrap() },
+                            })
+                        }
+                    } else if a != b {
+                        let mut z = 0;
+                        let limit = h[2].min(c.len().max(d.len()));
+                        let side = |z| {
+                            let (m, n) = (mat(c, z), mat(d, z));
+                            if n == 0 && m != 0 {
+                                (m, 1.)
+                            } else if m == 0 && n != 0 {
+                                (n, -1.)
+                            } else {
+                                (0, 0.)
+                            }
+                        };
+                        while z < limit {
+                            let (m, sign) = side(z);
+                            let mut k = z + 1;
+                            while k < limit && side(k).1 == sign {
+                                k += 1
+                            }
+                            if m != 0 {
+                                let mut p = [0., 0., z as f32];
+                                p[u] = x as f32;
+                                p[axis] = y as f32;
+                                out.faces.push(Face {
+                                    p,
+                                    u,
+                                    v: 2,
+                                    a: (end - x) as f32,
+                                    b: (k - z) as f32,
+                                    sign,
+                                    m,
+                                    stack: if sign > 0. { a.unwrap() } else { b.unwrap() },
+                                })
+                            }
+                            z = k;
+                        }
+                    }
+                    if axis == 1 {
+                        if let Some(k) = b {
+                            for &(z, sign, m) in &horizontal[k as usize] {
+                                out.faces.push(Face {
+                                    p: [x as f32, y as f32, z as f32],
+                                    u: 0,
+                                    v: 1,
+                                    a: (end - x) as f32,
+                                    b: 1.,
+                                    sign,
+                                    m,
+                                    stack: k,
+                                })
+                            }
+                        }
+                    }
+                    x = end;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub az: f32,
+    pub el: f32,
+    pub zoom: f32,
+    pub pan: [f32; 2],
+}
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            az: 0.57,
+            el: 0.54,
+            zoom: 1.,
+            pan: [0.; 2],
+        }
+    }
+}
+type V = [f32; 3];
+fn dot(a: V, b: V) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn add(a: V, b: V, t: f32) -> V {
+    std::array::from_fn(|i| a[i] + b[i] * t)
+}
+#[derive(Clone, Copy)]
+pub struct Projection {
+    right: V,
+    down: V,
+    eye: V,
+    center: V,
+    offset: [f32; 2],
+    pub scale: f32,
+}
+impl Projection {
+    pub fn new(mesh: &Mesh, c: Camera, w: usize, h: usize) -> Self {
+        let (sa, ca) = c.az.sin_cos();
+        let (se, ce) = c.el.sin_cos();
+        let right = [ca, sa, 0.];
+        let down = [sa * se, -ca * se, -ce];
+        let eye = [sa * ce, -ca * ce, se];
+        let extent = add(mesh.hi, mesh.lo, -1.);
+        let center = add(mesh.lo, extent, 0.5);
+        let size = |v: V| dot(v.map(f32::abs), extent);
+        let scale = (w as f32 * 0.89 / size(right)).min(h as f32 * 0.88 / size(down)) * c.zoom;
+        Self {
+            right,
+            down,
+            eye,
+            center,
+            scale,
+            offset: [w as f32 * (0.5 + c.pan[0]), h as f32 * (0.485 + c.pan[1])],
+        }
+    }
+    pub fn direction(&self, i: usize) -> V {
+        [self.right[i], self.down[i], self.eye[i]]
+    }
+    fn project(&self, p: V) -> V {
+        let a = add(p, self.center, -1.);
+        [
+            self.offset[0] + dot(a, self.right) * self.scale,
+            self.offset[1] + dot(a, self.down) * self.scale,
+            dot(a, self.eye) * self.scale,
+        ]
+    }
+    fn inverse(&self, x: f32, y: f32, z: f32) -> V {
+        let a = add(self.center, self.right, (x - self.offset[0]) / self.scale);
+        add(
+            add(a, self.down, (y - self.offset[1]) / self.scale),
+            self.eye,
+            (z - 0.01) / self.scale,
+        )
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct Pixel {
+    z: f32,
+    m: u8,
+    normal: u8,
+}
+struct Quad {
+    zlo: f32,
+    zhi: f32,
+    points: [V; 4],
+    min: usize,
+    max: usize,
+    m: u8,
+    normal: u8,
+    stack: u32,
+}
+pub struct Frame {
+    pixels: Vec<Pixel>,
+    pub proj: Projection,
+    pub w: usize,
+    pub h: usize,
+}
+impl Frame {
+    pub fn pick(&self, x: f32, y: f32) -> Option<(V, u8)> {
+        let (i, j) = ((x * self.w as f32) as usize, (y * self.h as f32) as usize);
+        if i >= self.w || j >= self.h {
+            return None;
+        }
+        let p = self.pixels[j * self.w + i];
+        (p.m != 0).then(|| (self.proj.inverse(i as f32 + 0.5, j as f32 + 0.5, p.z), p.m))
+    }
+}
+pub fn color(m: u8) -> Color32 {
+    let c = MAT[m as usize].1;
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+pub fn render(
+    vol: &Volume,
+    mesh: &Mesh,
+    cam: Camera,
+    w: usize,
+    h: usize,
+    high: bool,
+) -> (ColorImage, Frame) {
+    let p = Projection::new(mesh, cam, w, h);
+    let mut pixels = vec![
+        Pixel {
+            z: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        w * h
+    ];
+    let mut quads = Vec::with_capacity(mesh.faces.len() / 2);
+    const STRIP: usize = 32;
+    let mut bins = vec![Vec::<u32>::new(); h.div_ceil(STRIP)];
+    let mut entries = 0;
+    for f in &mesh.faces {
+        let n = 3 - f.u - f.v;
+        if p.eye[n] * f.sign < 0.00001 {
+            continue;
+        }
+        let a = p.project(f.p);
+        let b = add(a, p.direction(f.u), p.scale * f.a);
+        let c = add(b, p.direction(f.v), p.scale * f.b);
+        let d = add(a, p.direction(f.v), p.scale * f.b);
+        let points = [a, b, c, d];
+        let min = (a[1].min(b[1]).min(c[1]).min(d[1]) - 0.5).ceil() as usize;
+        let max = ((a[1].max(b[1]).max(c[1]).max(d[1]) - 0.5).ceil() as usize).min(h);
+        if min >= max {
+            continue;
+        }
+        let id = quads.len() as u32;
+        if entries < 16_000_000 {
+            for bin in &mut bins[min / STRIP..=(max - 1) / STRIP] {
+                bin.push(id);
+                entries += 1
+            }
+        }
+        quads.push(Quad {
+            zlo: f.p[2],
+            zhi: f.p[2] + f.b - 1.,
+            points,
+            min,
+            max,
+            m: f.m,
+            stack: f.stack,
+            normal: (n * 2 + usize::from(f.sign > 0.)) as u8,
+        })
+    }
+    pixels
+        .par_chunks_mut(w * STRIP)
+        .enumerate()
+        .for_each(|(k, chunk)| {
+            let start = k * STRIP;
+            let mut draw = |q: &Quad| {
+                for y in q.min.max(start)..q.max.min(start + STRIP) {
+                    let py = y as f32 + 0.5;
+                    let mut left = (f32::INFINITY, 0.);
+                    let mut right = (f32::NEG_INFINITY, 0.);
+                    for i in 0..4 {
+                        let a = q.points[i];
+                        let b = q.points[(i + 1) % 4];
+                        if (a[1] > py) == (b[1] > py) {
+                            continue;
+                        }
+                        let t = (py - a[1]) / (b[1] - a[1]);
+                        let x = a[0] + (b[0] - a[0]) * t;
+                        let z = a[2] + (b[2] - a[2]) * t;
+                        if x < left.0 {
+                            left = (x, z)
+                        }
+                        if x > right.0 {
+                            right = (x, z)
+                        }
+                    }
+                    let lo = (left.0 - 0.5).ceil() as usize;
+                    let hi = ((right.0 - 0.5).ceil() as usize).min(w);
+                    if hi <= lo {
+                        continue;
+                    }
+                    let dz = (right.1 - left.1) / (right.0 - left.0);
+                    let mut z = left.1 + (lo as f32 + 0.5 - left.0) * dz;
+                    let row = (y - start) * w;
+                    let stack = &vol.stacks[q.stack as usize];
+                    let z0 = p.center[2] + (py - p.offset[1]) * p.down[2] / p.scale;
+                    let zscale = p.eye[2] / p.scale;
+                    for pix in &mut chunk[row + lo..row + hi] {
+                        if z > pix.z {
+                            let m = if q.normal < 4 {
+                                let k = (z0 + z * zscale).floor().clamp(q.zlo, q.zhi) as usize;
+                                stack[k]
+                            } else {
+                                q.m
+                            };
+                            *pix = Pixel {
+                                z,
+                                m,
+                                normal: q.normal,
+                            }
+                        }
+                        z += dz;
+                    }
+                }
+            };
+            if entries >= 16_000_000 {
+                for q in &quads {
+                    draw(q)
+                }
+            } else {
+                for &i in &bins[k] {
+                    draw(&quads[i as usize])
+                }
+            }
+        });
+    let mut img = ColorImage::new([w, h], Color32::WHITE);
+    let shade = [0.84, 0.78, 0.96, 0.88, 0.65, 1.12];
+    let offsets = [
+        (-1, 0),
+        (1, 0),
+        (0, 1),
+        (0, -1),
+        (-5, 0),
+        (5, 0),
+        (0, 5),
+        (0, -5),
+        (-11, -9),
+        (11, -9),
+        (-11, 9),
+        (11, 9),
+    ];
+    let footprint = add(mesh.hi, mesh.lo, -1.);
+    let bottom = p.project([p.center[0], p.center[1], mesh.lo[2]])[1];
+    img.pixels
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (x, dst) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                let px = pixels[i];
+                if px.m == 0 {
+                    let dx =
+                        (x as f32 - p.offset[0]) / (p.scale * (footprint[0] + footprint[1]) * 0.41);
+                    let dy = (y as f32 - bottom) / (p.scale * (footprint[0] + footprint[1]) * 0.18);
+                    let shadow = (1. - dx * dx - dy * dy).max(0.).powi(2) * 28.;
+                    let g = (250. - 4. * y as f32 / h as f32 - shadow) as u8;
+                    *dst = Color32::from_rgb(g - 2, g, g + 4);
+                    continue;
+                }
+                let mut factor = shade[px.normal as usize] + 0.04 * (0.5 - x as f32 / w as f32);
+                if high {
+                    let mut rim = false;
+                    for (j, &(dx, dy)) in offsets.iter().enumerate() {
+                        let xx = x.wrapping_add_signed(dx);
+                        let yy = y.wrapping_add_signed(dy);
+                        if xx >= w || yy >= h {
+                            continue;
+                        }
+                        let b = pixels[yy * w + xx];
+                        if j < 4
+                            && (b.m == 0 || px.z - b.z > 3. || b.normal != px.normal && px.z > b.z)
+                        {
+                            rim = true
+                        }
+                        if b.m != 0
+                            && b.z > px.z + if j < 4 { 1.8 } else { 3. }
+                            && b.z - px.z < 90.
+                            && b.normal != px.normal
+                        {
+                            factor -= 0.041
+                        }
+                    }
+                    if rim {
+                        factor += 0.11
+                    }
+                }
+                let [r, g, b, _] = color(px.m).to_array();
+                let tune = |v: u8| ((v as f32 * factor) + (factor - 1.).max(0.) * 32.) as u8;
+                *dst = Color32::from_rgb(tune(r), tune(g), tune(b))
+            }
+        });
+    (
+        img,
+        Frame {
+            pixels,
+            proj: p,
+            w,
+            h,
+        },
+    )
+}
