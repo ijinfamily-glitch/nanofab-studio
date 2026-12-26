@@ -4,7 +4,7 @@ use crate::{engine::Volume, model::MAT};
 use egui::{Color32, ColorImage};
 use rayon::prelude::*;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Slice {
     pub axis: usize,
     pub pos: usize,
@@ -58,6 +58,8 @@ pub struct Face {
 }
 pub struct Mesh {
     pub ray: bool,
+    pub line: Option<[usize; 4]>,
+    pub region: Option<[usize; 4]>,
     slice: Slice,
     opacity: [u8; 20],
     faces: Vec<Face>,
@@ -72,6 +74,16 @@ impl Mesh {
         Self::with_opacity(vol, s, [100; 20])
     }
     pub fn with_opacity(vol: &Volume, s: Slice, opacity: [u8; 20]) -> Result<Self, String> {
+        Self::update(vol, s, opacity, None, None, None)
+    }
+    pub fn update(
+        vol: &Volume,
+        s: Slice,
+        opacity: [u8; 20],
+        line: Option<[usize; 4]>,
+        region: Option<[usize; 4]>,
+        previous: Option<(&Volume, &Mesh)>,
+    ) -> Result<Self, String> {
         let mut l = [0; 3];
         let mut h = s.dims(vol);
         if s.cut {
@@ -80,7 +92,18 @@ impl Mesh {
                 _ => l[1] = s.pos,
             }
         }
+        if let Some([x, y, x1, y1]) = region {
+            l[0] = l[0].max(x);
+            l[1] = l[1].max(y);
+            h[0] = h[0].min(x1);
+            h[1] = h[1].min(y1);
+            if l[0] >= h[0] || l[1] >= h[1] {
+                return Err("절단면과 선택 영역이 겹치지 않습니다".into());
+            }
+        }
         let mut out = Self {
+            line,
+            region,
             ray: false,
             slice: s,
             opacity,
@@ -88,7 +111,9 @@ impl Mesh {
             lo: l.map(|x| x as f32),
             hi: h.map(|x| x as f32),
         };
-        if opacity.iter().any(|&x| x < 100)
+        if line.is_some()
+            || region.is_some()
+            || opacity.iter().any(|&x| x < 100)
             || vol.ids.len() > 500_000
                 && (s.hidden != 0 || vol.stacks.iter().any(|c| c.contains(&0)))
         {
@@ -125,10 +150,62 @@ impl Mesh {
             id.and_then(|i| horizontal[i as usize].last())
                 .map_or(0, |p| p.0)
         };
+        // Keep the previous faces on unaffected scan lines. Stack IDs can
+        // change after interning, so remap by column contents before reuse.
+        let dirty = previous.and_then(|(old, m)| {
+            if m.ray
+                || m.slice != s
+                || m.opacity != opacity
+                || m.lo != out.lo
+                || m.hi != out.hi
+                || old.w != vol.w
+                || old.d != vol.d
+            {
+                return None;
+            }
+            let ids: std::collections::HashMap<&[u8], u32> = vol
+                .stacks
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (a.as_slice(), i as u32))
+                .collect();
+            let remap: Vec<_> = old
+                .stacks
+                .iter()
+                .map(|a| ids.get(a.as_slice()).copied())
+                .collect();
+            let mut flags = [vec![false; vol.w + 1], vec![false; vol.d + 1]];
+            let mut n = 0;
+            for (j, (&a, &b)) in old.ids.iter().zip(&vol.ids).enumerate() {
+                if remap[a as usize] != Some(b) {
+                    for (k, t) in [j % vol.w, j / vol.w].into_iter().enumerate() {
+                        flags[k][t] = true;
+                        flags[k][t + 1] = true;
+                    }
+                    n += 1;
+                    if n > vol.ids.len() / 3 {
+                        return None;
+                    }
+                }
+            }
+            for f in &m.faces {
+                let axis = if f.v == 1 { 1 } else { 1 - f.u };
+                if !flags[axis][f.p[axis] as usize] {
+                    let mut face = *f;
+                    face.stack =
+                        remap[face.stack as usize].expect("unchanged scanline has a stack");
+                    out.faces.push(face);
+                }
+            }
+            Some(flags)
+        });
         // Coalesce identical pairs of adjacent columns before comparing sidewalls.
         for axis in 0..2 {
             let u = 1 - axis;
             for y in l[axis]..=h[axis] {
+                if dirty.as_ref().is_some_and(|f| !f[axis][y]) {
+                    continue;
+                }
                 let pair = |x: usize| {
                     let id = |b: usize| {
                         if axis == 1 {
@@ -234,7 +311,7 @@ impl Mesh {
         Ok(out)
     }
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
     pub az: f32,
     pub el: f32,
@@ -290,7 +367,7 @@ impl Projection {
     pub fn direction(&self, i: usize) -> V {
         [self.right[i], self.down[i], self.eye[i]]
     }
-    fn project(&self, p: V) -> V {
+    pub fn project(&self, p: V) -> V {
         let a = add(p, self.center, -1.);
         [
             self.offset[0] + dot(a, self.right) * self.scale,

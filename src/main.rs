@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod audit;
 mod compressed;
 mod engine;
 mod gds;
@@ -10,6 +11,7 @@ mod outline;
 mod platform;
 mod recovery;
 mod render;
+mod runtime;
 mod ui;
 fn main() {
     let limited = limit::install();

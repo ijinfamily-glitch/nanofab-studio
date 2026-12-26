@@ -177,7 +177,7 @@ impl Project {
             || !(2..=10000).contains(&d.w)
             || !(2..=10000).contains(&d.d)
             || ![0.5, 1., 2.5, 5.].contains(&d.unit)
-            || !(1.0..=10000.).contains(&d.max_z)
+            || !(1.0..=30000.).contains(&d.max_z)
             || d.max_z % d.unit != 0.
             || d.w * d.d * (d.max_z / d.unit) as usize > 200_000_000_000
         {
@@ -234,7 +234,7 @@ impl Project {
                 || s.mask >= self.masks.len() as i32
                 || (!has_mask(op) && s.mask >= 0)
                 || s.nm < 0.
-                || s.nm > 10000.
+                || s.nm > if op == "multi" { 30000. } else { 10000. }
                 || s.nm % d.unit != 0.
                 || (has_nm(op) && s.nm == 0. && op != "cmp")
                 || fixed_mat(op).is_some_and(|m| m != s.mat)
@@ -244,6 +244,19 @@ impl Project {
             for (key, v) in &s.params {
                 let valid = match key.as_str() {
                     "dx" | "dy" | "bias" => s.mask >= 0 && v.abs() <= 1000.,
+                    "corner" => s.mask >= 0 && (0.0..=1000.).contains(v),
+                    "bow" | "notch" => matches!(op, "etch" | "hole") && (0.0..=500.).contains(v),
+                    "arde" => matches!(op, "etch" | "hole") && (0.0..=2.).contains(v),
+                    "topPct" | "bottomPct" => {
+                        matches!(op, "cvd" | "pvd") && (0.0..=200.).contains(v)
+                    }
+                    "wallLoss" => op == "spacer" && (0.0..=500.).contains(v),
+                    "clearPct" => op == "spacer" && (0.0..=300.).contains(v),
+                    "lateralNm" => op == "epi" && (0.0..=500.).contains(v),
+                    "facet" => op == "epi" && (1.0..=89.).contains(v),
+                    "windowNm" | "densityDish" | "erosion" => {
+                        op == "cmp" && (0.0..=1000.).contains(v)
+                    }
                     "angle" => matches!(op, "hole" | "etch") && (45.0..=90.).contains(v),
                     "prRatio" | "selectivity" => {
                         matches!(op, "hole" | "etch") && (0.0..=1000.).contains(v)
@@ -291,6 +304,8 @@ pub const EXAMPLES: &[&str] = &[
     "콘택트 · 노광",
     "새 프로젝트",
     "3D NAND · 256단",
+    "3D NAND · 512단",
+    "3D NAND · 1024단",
 ];
 pub fn example(index: usize) -> Project {
     let mut p = Project {
@@ -415,16 +430,18 @@ pub fn example(index: usize) -> Project {
                 p.steps[5].params.insert("prRatio".into(), 5.);
             }
         }
-        5 => {
-            p.name = "NAND 256 · 2048² XY".into();
+        5..=7 => {
+            let cycles = [256., 512., 1024.][index - 5];
+            let depth = cycles * 20.;
+            p.name = format!("NAND {cycles} · 2048² XY");
             p.die.w = 2048;
             p.die.d = 2048;
             p.die.unit = 1.;
-            p.die.max_z = 6000.;
+            p.die.max_z = (depth + 200_f32).max(6000.);
             p.steps[0].nm = 100.;
             let mut stack = Step::new("stack", 2, 10., -1);
             stack.name = "산화막 + W · 반복".into();
-            stack.params.insert("cycles".into(), 256.);
+            stack.params.insert("cycles".into(), cycles);
             p.steps.push(stack);
             p.masks.push(crate::model::Mask {
                 name: "Channels".into(),
@@ -439,7 +456,10 @@ pub fn example(index: usize) -> Project {
                     .collect(),
                 ..Default::default()
             });
-            let mut multi = Step::new("multi", 7, 5120., 0);
+            let mut multi = Step::new("multi", 7, depth, 0);
+            if index > 5 {
+                multi.params.insert("seconds".into(), depth * 60. / 5120.);
+            }
             multi.rates.insert("2".into(), 5120.);
             multi.rates.insert("7".into(), 5120.);
             p.steps.push(multi);

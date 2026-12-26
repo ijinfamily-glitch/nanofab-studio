@@ -53,6 +53,26 @@ pub(super) fn trace(
                     }
                     far = far.min(a.max(b));
                 }
+                // The retained half-space is to the left of directed A -> B.
+                if let Some([a, b, c, d]) = mesh.line {
+                    let nx = b as f32 - d as f32;
+                    let ny = c as f32 - a as f32;
+                    let offset = nx * (o[0] - a as f32) + ny * (o[1] - b as f32);
+                    let slope = nx * dir[0] + ny * dir[1];
+                    if slope.abs() < 1e-6 {
+                        if offset < 0. {
+                            continue;
+                        }
+                    } else if slope > 0. {
+                        let start = -offset / slope;
+                        if start > t {
+                            t = start;
+                            axis = usize::from(ny.abs() > nx.abs());
+                        }
+                    } else {
+                        far = far.min(-offset / slope);
+                    }
+                }
                 if t >= far {
                     continue;
                 }

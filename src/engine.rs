@@ -1,3 +1,5 @@
+#[path = "profile.rs"]
+mod profile;
 use crate::model::*;
 use rayon::prelude::*;
 use std::{collections::HashMap, sync::Arc};
@@ -57,6 +59,7 @@ impl Volume {
         let op = s.op.as_str();
         let n = (s.nm / self.unit) as usize;
         let mask = pattern(p, s);
+        crate::runtime::check()?;
         let max = (p.die.max_z / self.unit) as usize;
         let side = match op {
             "ald" | "coat" | "metal" | "spacer" | "wet" | "release" | "strip" | "lateral" => n,
@@ -65,8 +68,11 @@ impl Volume {
                 .round() as usize,
             _ => 0,
         };
+        if profile::enabled(s) {
+            return self.profile(s, n, side, &mask, max);
+        }
         if matches!(op, "hole" | "etch") && s.param("angle", 90.) < 90. {
-            return self.tapered(s, n, &mask);
+            return self.tapered(s, n, &mask, None);
         }
         if side > 0 || op == "strip" {
             self.surface(s, side, &mask, max)?
@@ -97,6 +103,9 @@ impl Volume {
         }
         let mut table = vec![[false; 2]; self.stacks.len()];
         for (i, &k) in self.ids.iter().enumerate() {
+            if i % 65536 == 0 {
+                crate::runtime::check()?;
+            }
             table[k as usize][usize::from(mask.is_empty() || mask[i])] = true
         }
         let mut lookup = HashMap::<Vec<u8>, u32>::new();
@@ -125,7 +134,13 @@ impl Volume {
         Ok(())
     }
     // Distance from the mask or resist boundary limits depth at a sloped wall.
-    fn tapered(&mut self, s: &Step, n: usize, mask: &[bool]) -> Result<(), String> {
+    fn tapered(
+        &mut self,
+        s: &Step,
+        n: usize,
+        mask: &[bool],
+        width: Option<&[u16]>,
+    ) -> Result<(), String> {
         let w = self.w;
         let mut dist: Vec<u16> = self
             .ids
@@ -161,10 +176,20 @@ impl Volume {
         let mut lookup = HashMap::new();
         let mut bytes = 0;
         for (i, id) in self.ids.iter_mut().enumerate() {
+            if i % 65536 == 0 {
+                crate::runtime::check()?;
+            }
             let depth = if dist[i] == 0 {
                 n
             } else {
                 n.min(((dist[i] as f32 - 0.5) * slope).round() as usize)
+            };
+            let depth = if let Some(cd) = width.map(|a| a[i]).filter(|&v| v > 0) {
+                depth.min(
+                    (n as f32 / (1. + s.param("arde", 0.) * n as f32 / cd as f32)).round() as usize,
+                )
+            } else {
+                depth
             };
             let open = mask.is_empty() || mask[i];
             let key = (*id, depth, open);
@@ -196,13 +221,18 @@ impl Volume {
             .collect();
         let mut tmp = heights.clone();
         for _ in 0..n {
+            crate::runtime::check()?;
             tmp.par_iter_mut().enumerate().for_each(|(i, z)| {
                 let current = heights[i];
                 if !mask.is_empty() && !mask[i] {
                     *z = current;
                     return;
                 }
-                let mut hi = if current == 0 { 0 } else { current + 1 };
+                let mut hi = if current == 0 {
+                    0
+                } else {
+                    current.saturating_add(1)
+                };
                 if i >= self.w {
                     hi = hi.max(heights[i - self.w])
                 }
@@ -273,6 +303,7 @@ impl Volume {
         exterior(&mut a, h, self.w);
         let loops = n;
         for layer in 0..loops {
+            crate::runtime::check()?;
             let changed = b
                 .par_chunks_mut(h)
                 .enumerate()
@@ -447,11 +478,25 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
         }
     };
     for &[l, t, b, e] in &mask.rects {
+        if crate::runtime::check().is_err() {
+            break;
+        }
         for y in mark(t as f32 + dy - r, d.d)..mark(e as f32 + dy + r, d.d) {
-            row(y, l as f32 - r, b as f32 + r)
+            let radius = (s.param("corner", 0.) / d.unit)
+                .min((b - l).min(e - t) as f32 / 2. + r)
+                .max(0.);
+            let local = y as f32 + 0.5 - dy;
+            let q = (t as f32 - r + radius - local)
+                .max(local - (e as f32 + r - radius))
+                .max(0.);
+            let inset = radius - (radius * radius - q * q).max(0.).sqrt();
+            row(y, l as f32 - r + inset, b as f32 + r - inset)
         }
     }
     for &[x, y, rad] in &mask.circles {
+        if crate::runtime::check().is_err() {
+            break;
+        }
         let rad = rad + r;
         for j in mark(y + dy - rad, d.d)..mark(y + dy + rad, d.d) {
             let hw = (rad * rad - (j as f32 + 0.5 - y - dy).powi(2))
@@ -462,6 +507,9 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
     }
     let mut spans = Vec::new();
     for path in &mask.paths {
+        if crate::runtime::check().is_err() {
+            break;
+        }
         let [_, b, _, t] = path.bounds();
         for j in mark(b + dy - r.max(0.), d.d)..mark(t + dy + r.max(0.), d.d) {
             path.spans(j as f32 + 0.5 - dy, r, &mut spans);
@@ -602,6 +650,7 @@ pub struct Engine {
 }
 impl Engine {
     pub fn run(&mut self, p: &Project, end: usize) -> Result<Arc<Volume>, String> {
+        crate::runtime::check()?;
         p.validate()?;
         if end >= p.steps.len() {
             return Err("공정 범위 초과".into());
@@ -634,6 +683,7 @@ impl Engine {
         } else {
             None
         };
+        crate::runtime::check()?;
         self.cache.retain(|(i, _)| *i < same);
         self.prev = Some(p.clone());
         if let Some(v) = patched {
@@ -660,6 +710,7 @@ impl Engine {
             None => (0, Volume::new(&p.die)),
         };
         for i in start..=end {
+            crate::runtime::check()?;
             v.apply(p, &p.steps[i])
                 .map_err(|err| format!("{}단계 · {}", i + 1, err))?;
             if i == end
@@ -717,7 +768,8 @@ fn patch_columns(
                 | "oxide"
                 | "silicide"
                 | "clean"
-        ) && s.param("angle", 90.) == 90.
+        ) && !profile::enabled(s)
+            && s.param("angle", 90.) == 90.
     };
     let mut dirty = vec![false; input.ids.len()];
     for i in start..=end {
@@ -729,6 +781,7 @@ fn patch_columns(
             continue;
         }
         let (ma, mb) = (pattern(old, a), pattern(p, b));
+        crate::runtime::check().ok()?;
         let same = a.op == b.op
             && a.mat == b.mat
             && a.nm == b.nm
@@ -771,6 +824,7 @@ fn patch_columns(
             continue;
         }
         let mask = pattern(p, s);
+        crate::runtime::check().ok()?;
         let mut lookup = HashMap::new();
         let mut bytes = 0;
         let mut table = HashMap::new();

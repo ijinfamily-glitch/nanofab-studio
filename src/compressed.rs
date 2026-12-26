@@ -98,9 +98,13 @@ fn flood(pool: &mut Pool, ids: &mut [u32], w: usize) -> Result<()> {
         Ok(())
     };
     for i in 0..ids.len() {
+        if i % 65536 == 0 {
+            crate::runtime::check()?;
+        }
         visit(i, pool, ids, &mut q, &mut queued)?;
     }
     while let Some(i) = q.pop_front() {
+        crate::runtime::check()?;
         queued[i] = false;
         visit(i, pool, ids, &mut q, &mut queued)?;
     }
@@ -140,6 +144,8 @@ fn exterior(v: &Volume, strip: Option<u8>, mask: &[bool]) -> Result<(Pool, Vec<u
 }
 pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> Result<()> {
     let strip = s.op == "strip";
+    let horizontal = matches!(s.op.as_str(), "cvd" | "pvd")
+        && (s.params.contains_key("topPct") || s.params.contains_key("bottomPct"));
     let grow = matches!(
         s.op.as_str(),
         "ald" | "coat" | "metal" | "spacer" | "cvd" | "pvd"
@@ -151,6 +157,9 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
         let mut last = None;
         let mut changed = false;
         for (i, out) in v.ids.iter_mut().enumerate() {
+            if i % 65536 == 0 {
+                crate::runtime::check()?;
+            }
             let center = ids[i];
             let active = mask.is_empty() || mask[i];
             let mut key = [center; 5];
@@ -189,7 +198,8 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
                         }
                         let touches = |x: u8| if grow { !air(x) } else { x == OPEN };
                         let at = |a: &[u8], i| a.get(i).copied().unwrap_or(OPEN);
-                        if (s.op != "lateral"
+                        if (!horizontal
+                            && s.op != "lateral"
                             && (touches(at(src, z + 1)) || z > 0 && touches(at(src, z - 1))))
                             || near.clone().any(|other| touches(at(other, z)))
                         {

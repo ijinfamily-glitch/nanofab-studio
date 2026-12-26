@@ -11,20 +11,20 @@ pub fn run() -> String {
         std::env::consts::ARCH,
         rayon::current_num_threads()
     );
-    for index in [0, 1, 2, 3, 4] {
-        let p = example(if index == 4 { 5 } else { index });
+    for index in 0..7 {
+        let p = example(if index >= 4 { index + 1 } else { index });
         let start = Instant::now();
         let mut engine = Engine::default();
         let v = engine.run(&p, p.steps.len() - 1).unwrap();
         let calc = start.elapsed().as_secs_f64() * 1000.;
-        if index == 4 {
+        if index >= 4 {
             assert_eq!(v.col(128, 128).len(), 100);
-            assert_eq!(v.height(), 5220);
+            assert_eq!(v.height(), 100 + p.steps[2].nm as usize);
         }
         let start = Instant::now();
         let s = Slice {
             axis: 1,
-            pos: if index == 4 { 896 } else { v.d / 2 },
+            pos: if index >= 4 { 896 } else { v.d / 2 },
             cut: true,
             hidden: 0,
         };

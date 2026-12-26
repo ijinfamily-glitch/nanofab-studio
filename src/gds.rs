@@ -1,19 +1,191 @@
-// Flattened GDSII BOUNDARY and BOX. Sample scan lines through cell centers.
+// Flatten hierarchical geometry into layer/datatype polygons, in grid units.
 use crate::model::{Die, Mask};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 type Point = [f64; 2];
 type Layers = BTreeMap<(u16, u16), Vec<Vec<Point>>>;
-const BAD: &str = "단일 셀 GDSII 도면의 레코드를 확인하세요";
+const BAD: &str = "GDSII 레코드와 좌표를 확인하세요";
+#[derive(Default)]
+struct Element {
+    tag: u8,
+    layer: u16,
+    dt: u16,
+    xy: Vec<Point>,
+    name: String,
+    cols: u16,
+    rows: u16,
+    mag: f64,
+    angle: f64,
+    mirror: bool,
+    width: f64,
+    cap: u16,
+}
+#[derive(Clone, Copy)]
+struct Affine {
+    p: Point,
+    x: Point,
+    y: Point,
+}
+impl Affine {
+    fn vec(self, [x, y]: Point) -> Point {
+        std::array::from_fn(|k| self.x[k] * x + self.y[k] * y)
+    }
+    fn at(self, q: Point) -> Point {
+        let a = self.vec(q);
+        [self.p[0] + a[0], self.p[1] + a[1]]
+    }
+    fn child(self, p: Point, e: &Element) -> Self {
+        let (s, c) = e.angle.to_radians().sin_cos();
+        let b = if e.mirror { -e.mag } else { e.mag };
+        Self {
+            p: self.at(p),
+            x: self.vec([c * e.mag, s * e.mag]),
+            y: self.vec([-s * b, c * b]),
+        }
+    }
+}
+fn real(b: &[u8]) -> Result<f64, String> {
+    if b.len() != 8 {
+        return Err(BAD.into());
+    }
+    let m = b[1..].iter().fold(0., |v, &c| v * 256. + c as f64);
+    Ok(m * 16_f64.powi((b[0] & 127) as i32 - 78) * if b[0] & 128 == 0 { 1. } else { -1. })
+}
+fn name(b: &[u8]) -> Result<String, String> {
+    let s = std::str::from_utf8(b)
+        .map_err(|_| BAD)?
+        .trim_end_matches('\0');
+    if s.is_empty() || s.len() > 256 {
+        return Err(BAD.into());
+    }
+    Ok(s.into())
+}
+#[derive(Default)]
+struct Layout {
+    cells: BTreeMap<String, Vec<Element>>,
+    layers: Layers,
+    points: usize,
+    visits: usize,
+}
+impl Layout {
+    fn polygon(&mut self, e: &Element, v: Vec<Point>) -> Result<(), String> {
+        self.points += v.len();
+        if self.points > 120000 {
+            return Err("평탄화 후 GDS 꼭짓점 한도 12만 개 초과".into());
+        }
+        if v.iter().flatten().any(|a| !a.is_finite() || a.abs() > 1e8) {
+            return Err(BAD.into());
+        }
+        self.layers.entry((e.layer, e.dt)).or_default().push(v);
+        Ok(())
+    }
+    fn path(&mut self, e: &Element, v: &[Point], scale: f64) -> Result<(), String> {
+        if v.len() < 2 || e.width == 0. || e.cap > 2 {
+            return Err("GDS PATH에 유효한 폭과 끝 형식 0, 1, 2가 필요합니다".into());
+        }
+        let r = e.width.abs() * 0.5 * if e.width < 0. { 1. } else { scale };
+        let mut normals = Vec::new();
+        for edge in v.windows(2) {
+            let (dx, dy) = (edge[1][0] - edge[0][0], edge[1][1] - edge[0][1]);
+            let l = dx.hypot(dy);
+            if l == 0. {
+                return Err(BAD.into());
+            }
+            normals.push([-dy / l, dx / l]);
+        }
+        let mut left = vec![];
+        let mut right = vec![];
+        for (i, &[mut x, mut y]) in v.iter().enumerate() {
+            let a = normals[i.saturating_sub(1)];
+            let b = normals[i.min(normals.len() - 1)];
+            let dot = 1. + a[0] * b[0] + a[1] * b[1];
+            if dot < 1e-8 {
+                return Err("반전된 PATH를 분할하세요".into());
+            }
+            let (nx, ny) = (r * (a[0] + b[0]) / dot, r * (a[1] + b[1]) / dot);
+            if i == 0 || i + 1 == v.len() {
+                if e.cap == 2 {
+                    let dir = if i == 0 { -1. } else { 1. };
+                    x += dir * ny;
+                    y -= dir * nx;
+                }
+                if e.cap == 1 {
+                    self.polygon(
+                        e,
+                        (0..=32)
+                            .map(|j| {
+                                let (s, c) =
+                                    ((j % 32) as f64 * std::f64::consts::TAU / 32.).sin_cos();
+                                [x + r * c, y + r * s]
+                            })
+                            .collect(),
+                    )?;
+                }
+            }
+            left.push([x + nx, y + ny]);
+            right.push([x - nx, y - ny]);
+        }
+        left.extend(right.into_iter().rev());
+        left.push(left[0]);
+        self.polygon(e, left)
+    }
+    fn visit(
+        &mut self,
+        cells: &BTreeMap<String, Vec<Element>>,
+        id: &str,
+        a: Affine,
+        stack: &mut Vec<String>,
+        used: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        self.visits += 1;
+        if self.visits > 120000 || stack.len() >= 64 || stack.iter().any(|s| s == id) {
+            return Err("GDS 계층이 순환하거나 전개 한도를 초과합니다".into());
+        }
+        stack.push(id.into());
+        used.insert(id.into());
+        for e in cells.get(id).ok_or("GDS 참조 셀이 없습니다")? {
+            if matches!(e.tag, 10 | 11) {
+                let required_points = if e.tag == 10 { 1 } else { 3 };
+                if e.xy.len() != required_points || e.cols == 0 || e.rows == 0 {
+                    return Err(BAD.into());
+                }
+                for col in 0..e.cols {
+                    for row in 0..e.rows {
+                        let mut q = e.xy[0];
+                        if e.tag == 11 {
+                            for (k, v) in q.iter_mut().enumerate() {
+                                *v += (e.xy[1][k] - e.xy[0][k]) * col as f64 / e.cols as f64
+                                    + (e.xy[2][k] - e.xy[0][k]) * row as f64 / e.rows as f64;
+                            }
+                        }
+                        self.visit(cells, &e.name, a.child(q, e), stack, used)?;
+                    }
+                }
+            } else {
+                let xy: Vec<_> = e.xy.iter().map(|&p| a.at(p)).collect();
+                if e.tag == 9 {
+                    self.path(e, &xy, a.x[0].hypot(a.x[1]))?;
+                } else if xy.len() < 4 || xy.first() != xy.last() {
+                    return Err(BAD.into());
+                } else {
+                    self.polygon(e, xy)?;
+                }
+            }
+        }
+        stack.pop();
+        Ok(())
+    }
+}
 pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), String> {
     if bytes.len() > 8 * 1024 * 1024 {
         return Err("GDS 한도 8 MiB".into());
     }
-    let mut layers = Layers::new();
+    let mut layout = Layout::default();
+    let mut referenced = BTreeSet::new();
     let mut offset = 0;
-    let (mut unit, mut cell, mut inside, mut done, mut closed) = (0., false, false, false, false);
-    let (mut layer, mut datatype, mut boundary, mut count) = (0, 0, false, 0);
-    let mut lo = [0f64; 2];
-    let mut hi = lo;
+    let (mut unit, mut inside, mut done) = (0., false, false);
+    let mut cell = String::new();
+    let mut elements = vec![];
+    let mut element: Option<Element> = None;
     while offset + 4 <= bytes.len() {
         let n = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]) as usize;
         if n < 4 || !n.is_multiple_of(2) || offset + n > bytes.len() {
@@ -22,69 +194,128 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
         let tag = bytes[offset + 2];
         let data = &bytes[offset + 4..offset + n];
         offset += n;
+        let short = || data.try_into().map(u16::from_be_bytes).map_err(|_| BAD);
         match tag {
-            3 if data.len() == 16 && data[8] < 128 => {
-                let mantissa = data[9..].iter().fold(0., |v, &b| v * 256. + b as f64);
-                unit = mantissa * 16_f64.powi(data[8] as i32 - 64 - 14) * 1e9 / die.unit as f64;
+            3 if data.len() == 16 && !inside => {
+                unit = real(&data[8..])? * 1e9 / die.unit as f64;
                 if !(1e-9..=1e7).contains(&unit) {
                     return Err(BAD.into());
                 }
             }
-            5 => {
-                if cell {
-                    return Err("여러 셀은 하나로 평탄화 후 불러오세요".into());
+            5 if !inside && unit > 0. => {
+                inside = true;
+                cell.clear();
+            }
+            6 if inside && element.is_none() => cell = name(data)?,
+            7 if inside && element.is_none() => {
+                if layout
+                    .cells
+                    .insert(cell.clone(), std::mem::take(&mut elements))
+                    .is_some()
+                {
+                    return Err("중복된 GDS 셀 이름".into());
                 }
-                cell = true;
-                inside = true
+                inside = false;
             }
-            7 if inside && !boundary => {
-                closed = true;
-                inside = false
+            8..=11 | 45 if inside && element.is_none() => {
+                element = Some(Element {
+                    tag,
+                    rows: u16::from(tag != 11),
+                    cols: 1,
+                    mag: 1.,
+                    ..Default::default()
+                })
             }
-            8 | 45 if inside && !boundary => {
-                boundary = true;
-                datatype = 0;
-                layer = 0;
-            }
-            9..=12 | 20 | 21 => return Err("PATH·문자·참조를 BOUNDARY로 변환하세요".into()),
-            13 | 14 | 46 if boundary && data.len() == 2 => {
-                let val = u16::from_be_bytes([data[0], data[1]]);
-                if tag == 13 {
-                    layer = val
-                } else {
-                    datatype = val
-                }
-            }
-            16 if boundary && data.len() >= 32 && data.len().is_multiple_of(8) && unit > 0. => {
-                count += data.len() / 8;
-                if count > 120000 {
-                    return Err("GDS 꼭짓점 한도 12만 개".into());
-                }
-                let polygon: Vec<Point> = data
-                    .chunks_exact(8)
-                    .map(|chunk| {
-                        std::array::from_fn(|i| {
-                            let v = i32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap())
-                                as f64
-                                * unit;
-                            lo[i] = lo[i].min(v);
-                            hi[i] = hi[i].max(v);
-                            v
-                        })
-                    })
-                    .collect();
-                if polygon.first() != polygon.last() {
+            17 if inside => {
+                let e = element.take().ok_or(BAD)?;
+                if e.xy.is_empty() {
                     return Err(BAD.into());
                 }
-                layers.entry((layer, datatype)).or_default().push(polygon);
-                boundary = false;
+                if matches!(e.tag, 10 | 11) {
+                    referenced.insert(e.name.clone());
+                }
+                elements.push(e);
             }
-            4 if closed => {
+            4 if !inside => {
                 done = true;
                 break;
             }
-            3 | 4 | 7 | 8 | 13 | 14 | 16 | 45 | 46 => return Err(BAD.into()),
+            12 | 20 | 21 => return Err("문자와 노드는 도형으로 변환하세요".into()),
+            3..=11 | 45 => return Err(BAD.into()),
+            13..=16 | 18 | 19 | 26..=28 | 33 | 46 => {
+                let e = element.as_mut().ok_or(BAD)?;
+                match tag {
+                    13 => e.layer = short()?,
+                    14 | 46 => e.dt = short()?,
+                    15 => {
+                        e.width =
+                            i32::from_be_bytes(data.try_into().map_err(|_| BAD)?) as f64 * unit
+                    }
+                    16 if !data.is_empty() && data.len().is_multiple_of(8) && e.xy.is_empty() => {
+                        e.xy = data
+                            .chunks_exact(8)
+                            .map(|v| {
+                                std::array::from_fn(|k| {
+                                    i32::from_be_bytes(v[k * 4..k * 4 + 4].try_into().unwrap())
+                                        as f64
+                                        * unit
+                                })
+                            })
+                            .collect();
+                    }
+                    18 => e.name = name(data)?,
+                    19 if data.len() == 4 && e.tag == 11 => {
+                        e.cols = u16::from_be_bytes([data[0], data[1]]);
+                        e.rows = u16::from_be_bytes([data[2], data[3]]);
+                    }
+                    26 => {
+                        let f = short()?;
+                        if f & 6 != 0 {
+                            return Err("절대 각도·배율 참조는 평탄화하세요".into());
+                        }
+                        e.mirror = f & 0x8000 != 0;
+                    }
+                    27 => {
+                        e.mag = real(data)?;
+                        if !(1e-6..=1e6).contains(&e.mag) {
+                            return Err(BAD.into());
+                        }
+                    }
+                    28 => e.angle = real(data)?,
+                    33 => e.cap = short()?,
+                    _ => return Err(BAD.into()),
+                }
+            }
             _ => {}
+        }
+    }
+    let cells = std::mem::take(&mut layout.cells);
+    let roots: Vec<_> = cells.keys().filter(|n| !referenced.contains(*n)).collect();
+    if !done || roots.len() != 1 {
+        return Err("최상위 GDS 셀을 하나로 지정하고 순환 참조를 확인하세요".into());
+    }
+    let mut used = BTreeSet::new();
+    layout.visit(
+        &cells,
+        roots[0],
+        Affine {
+            p: [0.; 2],
+            x: [1., 0.],
+            y: [0., 1.],
+        },
+        &mut vec![],
+        &mut used,
+    )?;
+    if used.len() != cells.len() {
+        return Err("GDS에 연결되지 않은 참조가 있습니다".into());
+    }
+    let layers = layout.layers;
+    let mut lo = [0f64; 2];
+    let mut hi = lo;
+    for p in layers.values().flatten().flatten() {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
         }
     }
     if !done || layers.is_empty() || layers.len() > 320 {

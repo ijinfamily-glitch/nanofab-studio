@@ -604,3 +604,212 @@ fn bundled_mask_example_has_ten_separate_copper_traces() {
         }
     }
 }
+
+#[test]
+fn classify_contact_and_merged_sites() {
+    let mut p = example(3);
+    let a = crate::audit::holes(&run(&p), &p.masks[0], 65.).unwrap();
+    assert_eq!(a.len(), 15);
+    assert!(a
+        .iter()
+        .all(|f| !f.bad && f.hole.as_ref().unwrap().cd == [65.; 3]));
+    p.steps[3].params.insert("bias".into(), 45.);
+    let merged = crate::audit::holes(&run(&p), &p.masks[0], 65.).unwrap();
+    assert!(merged
+        .iter()
+        .all(|f| f.bad && f.label.starts_with("홀 합병")));
+}
+#[test]
+fn wiring_and_minimum_oxide() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 4., -1));
+    p.steps.push(Step::new("deposit", 8, 3., -1));
+    let v = run(&p);
+    let f = crate::audit::thinnest(&v, 2, 5.).unwrap();
+    assert!(f.bad && f.xyz[2] == 10);
+    let net = crate::audit::Net {
+        a: [0, 0, 14],
+        b: [18, 18, 15],
+        expected: false,
+    };
+    assert!(crate::audit::wiring(&v, std::slice::from_ref(&net))[0].bad);
+    p.masks[0].rects[0] = [7, 0, 12, 20];
+    p.steps.push(Step::new("etch", 8, 3., 0));
+    let v = run(&p);
+    assert!(!crate::audit::wiring(&v, std::slice::from_ref(&net))[0].bad);
+    assert!(
+        crate::audit::wiring(
+            &v,
+            &[crate::audit::Net {
+                expected: true,
+                ..net
+            }]
+        )[0]
+        .bad
+    );
+}
+#[test]
+fn new_etch_and_rounding() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 10., -1));
+    p.steps.push(Step::new("etch", 2, 10., 0));
+    p.steps[2].params.insert("arde".into(), 1.);
+    assert_eq!(run(&p).col(10, 10).len(), 15);
+    p.steps[2].params.clear();
+    p.steps[2].params.insert("bow".into(), 2.);
+    let v = run(&p);
+    assert_eq!((v.at(3, 8, 15), v.at(3, 8, 10), v.at(3, 8, 19)), (0, 2, 2));
+    p.steps[2].params.insert("notch".into(), 3.);
+    assert_eq!(run(&p).at(2, 8, 10), 0);
+    p.steps[2].params.clear();
+    p.steps[2].params.insert("corner".into(), 4.);
+    assert_eq!(run(&p).col(5, 5).len(), 20);
+    assert_eq!(run(&p).col(7, 7).len(), 10);
+}
+#[test]
+fn local_deposition_epi_and_spacer() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 8., 0));
+    p.steps.push(Step::new("cvd", 7, 4., -1));
+    for (k, x) in [("topPct", 150.), ("side", 25.), ("bottomPct", 50.)] {
+        p.steps[2].params.insert(k.into(), x);
+    }
+    let v = run(&p);
+    assert_eq!(
+        (v.col(10, 10).len(), v.col(0, 0).len(), v.col(4, 9).len()),
+        (24, 12, 18)
+    );
+    p.steps[2] = Step::new("spacer", 6, 2., -1);
+    p.steps[2].params.insert("clearPct".into(), 50.);
+    let v = run(&p);
+    assert_eq!(v.col(0, 0).len(), 11);
+    p.steps[2].params.insert("wallLoss".into(), 1.);
+    assert!(run(&p).stats()[6] < v.stats()[6]);
+    p.steps[1].mat = 3;
+    p.steps[2] = Step::new("epi", 19, 4., -1);
+    for (k, x) in [("seedMat", 3.), ("lateralNm", 2.), ("facet", 45.)] {
+        p.steps[2].params.insert(k.into(), x);
+    }
+    let v = run(&p);
+    assert_eq!(
+        (v.col(4, 10).len(), v.col(3, 10).len(), v.col(2, 10).len()),
+        (21, 20, 10)
+    );
+}
+#[test]
+fn density_cmp() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 8, 10., 0));
+    p.steps.push(Step::new("fill", 2, 20., -1));
+    p.steps.push(Step::new("cmp", 8, 20., -1));
+    for (k, x) in [("erosion", 2.), ("densityDish", 6.), ("windowNm", 2.)] {
+        p.steps[3].params.insert(k.into(), x);
+    }
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 18);
+    assert!(v.col(5, 10).len() < 18);
+    assert_eq!(v.col(0, 0).len(), 20);
+}
+#[test]
+fn update_mesh_matches_rebuild() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 7, 6., 0));
+    let v = run(&p);
+    let s = Slice {
+        axis: 1,
+        pos: 3,
+        cut: true,
+        hidden: 0,
+    };
+    let first = Mesh::build(&v, s).unwrap();
+    p.masks[0].rects[0][0] += 2;
+    let updated = run(&p);
+    let m = Mesh::update(&updated, s, [100; 20], None, None, Some((&v, &first))).unwrap();
+    let full = Mesh::build(&updated, s).unwrap();
+    let draw = |mesh| render(&updated, mesh, Camera::default(), 300, 220, true).0;
+    assert_eq!(m.len(), full.len());
+    let (a, b) = (draw(&m), draw(&full));
+    assert!(a.pixels == b.pixels);
+}
+#[test]
+fn ray_clip_oblique_and_box() {
+    let v = run(&sample());
+    let s = Slice::default();
+    let cam = Camera {
+        el: std::f32::consts::FRAC_PI_2,
+        az: 0.,
+        ..Default::default()
+    };
+    let m = Mesh::update(&v, s, [100; 20], Some([0, 0, 19, 19]), None, None).unwrap();
+    let (_, f) = render(&v, &m, cam, 180, 180, false);
+    assert!(f.pick(0.25, 0.25).is_some());
+    assert!(f.pick(0.75, 0.75).is_none());
+    let m = Mesh::update(&v, s, [100; 20], None, Some([1, 2, 5, 10]), None).unwrap();
+    let (_, f) = render(&v, &m, cam, 180, 180, false);
+    let (q, _) = f.pick(0.5, 0.5).unwrap();
+    assert!((1.0..5.).contains(&q[0]) && (2.0..10.).contains(&q[1]));
+}
+#[test]
+fn interrupted_engine_and_replay() {
+    let p = example(3);
+    let ticket: crate::runtime::Ticket = Arc::default();
+    crate::runtime::begin(ticket.clone(), 1);
+    let mut e = Engine::default();
+    assert!(e.run(&p, 6).is_err());
+    crate::runtime::begin(ticket, 0);
+    assert_eq!(e.run(&p, 6).unwrap().height(), 72);
+}
+#[test]
+fn hierarchical_path_array_gds() {
+    let mut data = vec![];
+    let mut record = |tag: u8, b: &[u8]| {
+        data.extend_from_slice(&((b.len() + 4) as u16).to_be_bytes());
+        data.extend([tag, 0]);
+        data.extend_from_slice(b);
+    };
+    let mut units = [0; 16];
+    units[8] = 57;
+    // Encode a database unit of exactly 0.25 nm to the nearest GDS real.
+    let mantissa = (0.25e-9_f64 * 16_f64.powi(21)).round() as u64;
+    units[9..].copy_from_slice(&mantissa.to_be_bytes()[1..]);
+    record(3, &units);
+    let xy = |a: &[i32]| a.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<_>>();
+    record(5, &[]);
+    record(6, b"AA");
+    record(9, &[]);
+    record(13, &[0, 7]);
+    record(15, &xy(&[8]));
+    record(16, &xy(&[0, 4, 16, 4]));
+    record(17, &[]);
+    record(7, &[]);
+    record(5, &[]);
+    record(6, b"BB");
+    record(10, &[]);
+    record(18, b"AA");
+    record(16, &xy(&[4, 0]));
+    record(17, &[]);
+    record(7, &[]);
+    record(5, &[]);
+    record(6, b"CC");
+    record(11, &[]);
+    record(18, b"BB");
+    record(19, &[0, 2, 0, 1]);
+    record(16, &xy(&[0, 0, 48, 0, 0, 16]));
+    record(17, &[]);
+    record(7, &[]);
+    record(4, &[]);
+    let (_, m, _) = crate::gds::decode(&data, &sample().die).unwrap();
+    assert_eq!(m[0].rects.len(), 2);
+    assert_eq!(m[0].rects, vec![[1, 0, 5, 2], [7, 0, 11, 2]]);
+}
+
+#[test]
+fn bundled_inspection_reports_only_the_joined_pair() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Inspection.json")).unwrap();
+    let rows = crate::audit::holes(&run(&p), &p.masks[0], 65.).unwrap();
+    assert_eq!(rows.len(), 15);
+    assert_eq!(rows.iter().filter(|r| r.bad).count(), 2);
+    assert!(rows[..2].iter().all(|r| r.label == "홀 합병"));
+    assert_eq!(rows[0].hole.as_ref().unwrap().cd, [120., 130., 120.]);
+    assert_eq!(rows[2].hole.as_ref().unwrap().cd, [65., 75., 65.]);
+}

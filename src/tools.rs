@@ -78,7 +78,7 @@ impl Studio {
                 if ui
                     .add(
                         DragValue::new(&mut d.max_z)
-                            .range(100.0..=10000.)
+                            .range(1.0..=30000.)
                             .suffix(" nm"),
                     )
                     .changed()
@@ -100,6 +100,7 @@ impl Studio {
                         1 => self.p.die.d / 2,
                         _ => 0,
                     };
+                    self.review.dimensions_changed();
                     self.view = None;
                 }
                 Err(e) => self.message(Err(e)),
@@ -117,7 +118,10 @@ impl Studio {
             ui.label("계산 중");
             return;
         }
-        ui.label(sub(if self.anchor.is_none() {
+        self.view_tools(ui, &v);
+        ui.label(sub(if self.review.box_mode {
+            "영역의 두 모서리를 찍으세요"
+        } else if self.anchor.is_none() {
             "평면도에서 시작점 A를 찍으세요"
         } else {
             "끝점 B를 찍으세요"
@@ -171,6 +175,17 @@ impl Studio {
                 txt(p, pt, Align2::CENTER_CENTER, label, 10., true, WHITE);
             }
         }
+        if let Some([x, y, x1, y1]) = self.review.box_xy {
+            p.rect_stroke(
+                Rect::from_two_pos(at(x, y), at(x1, y1)),
+                0,
+                Stroke::new(2., BLUE),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some([a, b]) = self.review.start {
+            p.circle_filled(at(a, b), 4., BLUE);
+        }
         if let Some([a, b]) = self.anchor {
             p.circle_filled(at(a, b), 4., WHITE);
         }
@@ -180,7 +195,16 @@ impl Studio {
         {
             let x = (((pos.x - map.left()) / scale).floor() as usize).min(v.w - 1);
             let y = (((map.bottom() - pos.y) / scale).floor() as usize).min(v.d - 1);
-            if let Some([a, b]) = self.anchor {
+            if self.review.box_mode {
+                if let Some([a, b]) = self.review.start.take() {
+                    self.review.box_xy = Some([a.min(x), b.min(y), a.max(x) + 1, b.max(y) + 1]);
+                    self.cam = Camera::default();
+                    self.review.box_mode = false;
+                    self.slice.cut = false;
+                } else {
+                    self.review.start = Some([x, y]);
+                }
+            } else if let Some([a, b]) = self.anchor {
                 if [a, b] != [x, y] {
                     self.set_line(Some([a, b, x, y]))
                 }
@@ -200,6 +224,9 @@ impl Studio {
             });
             if line[..2] != line[2..] && Some(line) != self.ab {
                 self.set_line(Some(line))
+            }
+            if ui.link("A와 B 바꾸기 · 반대쪽 절단").clicked() {
+                self.set_line(Some([line[2], line[3], line[0], line[1]]));
             }
             if ui.link("직교 단면 복원").clicked() {
                 self.set_line(None)
@@ -233,6 +260,7 @@ impl Studio {
                     }
                 });
             if prev != self.inspection_mask {
+                self.review.clear();
                 self.report.clear()
             }
             ui.horizontal(|ui| {
@@ -246,59 +274,22 @@ impl Studio {
                     )
                     .changed()
                 {
+                    self.review.clear();
                     self.report.clear()
                 }
             });
             if button(ui, "마스크 중심 검사", true).clicked() {
                 self.report.clear();
                 let mask = &self.p.masks[self.inspection_mask];
-                let sites = mask
-                    .circles
-                    .iter()
-                    .map(|&[x, y, _]| (x, y))
-                    .chain(
-                        mask.rects
-                            .iter()
-                            .map(|&[x, y, a, b]| ((x + a) as f32 / 2., (y + b) as f32 / 2.)),
-                    )
-                    .chain(mask.paths.iter().filter(|a| a.width == 0.).map(|path| {
-                        let [l, b, r, t] = path.bounds();
-                        ((l + r) * 0.5, (b + t) * 0.5)
-                    }));
-                let (mut blocked, mut over, mut total) = (0, 0, 0);
-                for (x, y) in sites {
-                    if x < 0. || y < 0. || x >= v.w as f32 || y >= v.d as f32 {
-                        continue;
-                    }
-                    total += 1;
-                    let (x, y) = (x as usize, y as usize);
-                    if let Some(h) = inspect::opening(&v, x, y) {
-                        if h.floor > self.target + 0.001 {
-                            blocked += 1
-                        } else if h.floor < self.target - 0.001 {
-                            over += 1
-                        }
-                        if total == 1 {
-                            let [a, b, c] = h.cd;
-                            self.report.push(format!(
-                                "첫 위치 X {} · Y {} nm",
-                                x as f32 * v.unit,
-                                y as f32 * v.unit
-                            ));
-                            self.report.push(format!("상·중·하 CD  {a} / {b} / {c} nm"));
-                            self.report
-                                .push(format!("깊이 {} nm · 측벽 {:.1}°", h.depth, h.angle));
-                        }
-                    } else {
-                        blocked += 1
-                    }
+                self.review.clear();
+                match crate::audit::holes(&v, mask, self.target) {
+                    Ok(rows) => self.review.findings = rows,
+                    Err(e) => self.report.push(e),
                 }
-                self.report.insert(
-                    0,
-                    format!("{total}곳 · 미개구/미달 {blocked} · 과식각 {over}"),
-                );
             }
         }
+        self.finding_ui(ui, &v);
+        self.electrical(ui, &v);
         if button(ui, "3D 공극 · Seam 검사", false).clicked() {
             self.report = vec![match crate::compressed::voids(&v) {
                 Ok((n, thin)) => format!(

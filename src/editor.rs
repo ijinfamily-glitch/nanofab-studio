@@ -1,4 +1,6 @@
 use super::*;
+#[path = "mask_ops.rs"]
+mod ops;
 use crate::outline::Outline;
 use std::collections::BTreeSet;
 
@@ -101,6 +103,7 @@ fn die_rect(d: &Die) -> Rect {
 }
 #[derive(Default, Clone, PartialEq)]
 struct Drawing {
+    repeat: Option<ops::Repeat>,
     items: Vec<Item>,
     selected: BTreeSet<usize>,
 }
@@ -119,6 +122,7 @@ impl Drawing {
                 .map(|&[x, y, r]| Item::Circle(pos2(x, y), r)),
         );
         a.items.extend(m.paths.iter().cloned().map(Item::Path));
+        a.read_array(m);
         a
     }
     fn write(&self, m: &mut Mask) {
@@ -137,6 +141,7 @@ impl Drawing {
                 Item::Path(p) => m.paths.push(p.clone()),
             }
         }
+        self.store_array(m);
     }
     fn bounds(&self) -> Option<Rect> {
         self.selected
@@ -220,6 +225,7 @@ impl Drawing {
             }
         }
         self.insert(copies, d)?;
+        self.record(&original, cols, rows, pitch);
         self.selected.extend(original);
         Ok(())
     }
@@ -249,6 +255,7 @@ enum Gesture {
     Marquee(Pos2, bool),
 }
 pub(super) struct Editor {
+    options: ops::Options,
     masks: Vec<Mask>,
     index: usize,
     drawing: Drawing,
@@ -296,6 +303,7 @@ impl Editor {
         };
         let pitch = vec2((p.die.w / 6).max(1) as f32, (p.die.d / 5).max(1) as f32);
         Self {
+            options: Default::default(),
             masks,
             index,
             drawing,
@@ -323,8 +331,20 @@ impl Editor {
     }
     fn switch(&mut self, i: usize) {
         self.drawing.write(&mut self.masks[self.index]);
+        self.options.saved.insert(
+            self.index,
+            (
+                std::mem::take(&mut self.drawing),
+                std::mem::take(&mut self.undo),
+                std::mem::take(&mut self.redo),
+            ),
+        );
         self.index = i;
-        self.drawing = Drawing::read(&self.masks[i]);
+        (self.drawing, self.undo, self.redo) = self
+            .options
+            .saved
+            .remove(&i)
+            .unwrap_or_else(|| (Drawing::read(&self.masks[i]), vec![], vec![]));
         self.tool = if self.drawing.items.is_empty() {
             Tool::Box
         } else {
@@ -333,8 +353,7 @@ impl Editor {
         if self.ghost == Some(i) {
             self.ghost = None;
         }
-        self.undo.clear();
-        self.redo.clear();
+
         self.vertices.clear();
         self.gesture = None;
         self.numeric = None;
@@ -781,7 +800,30 @@ impl Editor {
             .or_else(|| ui.input(|i| i.pointer.latest_pos()))
             .unwrap_or(area.center());
         let raw = map.model(pos);
-        let mut q = snapped(raw);
+        let mut q = self.snap_edges(raw, snapped(raw), scale, d);
+        if !shift && self.options.diagonal && matches!(self.tool, Tool::Wire | Tool::Polygon) {
+            if let Some(&a) = self.vertices.last() {
+                let delta = q - a;
+                let (x, y) = (delta.x.abs(), delta.y.abs());
+                if x.min(y) < 0.414214 * x.max(y) {
+                    if x > y {
+                        q.y = a.y
+                    } else {
+                        q.x = a.x
+                    }
+                } else {
+                    let dir = vec2(delta.x.signum(), delta.y.signum());
+                    let limit = |k: usize| {
+                        if dir[k] > 0. {
+                            world.max[k] - a[k]
+                        } else {
+                            a[k]
+                        }
+                    };
+                    q = a + dir * ((x + y) * 0.5).round().min(limit(0)).min(limit(1));
+                }
+            }
+        }
         if shift && matches!(self.tool, Tool::Wire | Tool::Polygon) {
             if let Some(last) = self.vertices.last() {
                 let diff = (q - *last).abs();
@@ -796,7 +838,16 @@ impl Editor {
             if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                 let a = map.model(origin);
                 if world.contains(a) || self.tool == Tool::Select {
-                    self.start_drag(a, snapped(a), scale, shift);
+                    self.start_drag(
+                        a,
+                        if self.tool == Tool::Select {
+                            snapped(a)
+                        } else {
+                            self.snap_edges(a, snapped(a), scale, d)
+                        },
+                        scale,
+                        shift,
+                    );
                 }
             }
         }
@@ -1118,6 +1169,7 @@ impl Editor {
                     ..Default::default()
                 };
                 Drawing {
+                    repeat: None,
                     items: self.clipboard.clone(),
                     selected: BTreeSet::new(),
                 }
@@ -1141,6 +1193,7 @@ impl Editor {
     }
     fn properties(&mut self, ui: &mut Ui, d: &Die) {
         let u = d.unit;
+        self.ops_panel(ui, d);
         let selected = self.drawing.selected.len();
         ui.label(title(format!(
             "선택 {selected}   /   전체 {}",

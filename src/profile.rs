@@ -1,0 +1,347 @@
+// Optional geometry models, in grid cells. Disabled defaults preserve v1 recipes.
+use super::*;
+pub(super) fn enabled(s: &Step) -> bool {
+    [
+        "bow",
+        "notch",
+        "arde",
+        "lateralNm",
+        "erosion",
+        "densityDish",
+        "wallLoss",
+        "clearPct",
+        "topPct",
+        "bottomPct",
+    ]
+    .iter()
+    .any(|k| s.params.contains_key(*k))
+}
+impl Volume {
+    fn rewrite(
+        &mut self,
+        max: usize,
+        keys: impl Fn(usize, &[u8]) -> (usize, usize),
+        apply: impl Fn(&mut Vec<u8>, usize, usize),
+    ) -> Result<(), String> {
+        let mut table = HashMap::new();
+        let mut lookup = HashMap::new();
+        let mut bytes = 0;
+        for (i, id) in self.ids.iter_mut().enumerate() {
+            if i % 65536 == 0 {
+                crate::runtime::check()?;
+            }
+            let src = &self.stacks[*id as usize];
+            let (a, b) = keys(i, src);
+            let key = (*id, a, b);
+            if let Some(&k) = table.get(&key) {
+                *id = k;
+                continue;
+            }
+            let mut col = src.clone();
+            apply(&mut col, a, b);
+            trim(&mut col);
+            if col.len() > max {
+                return Err("공정 높이 한도 초과".into());
+            }
+            *id = intern(&mut lookup, &col, &mut bytes)?;
+            if table.len() > 1_000_000 {
+                table.clear();
+            }
+            table.insert(key, *id);
+        }
+        self.stacks = unpack(lookup);
+        Ok(())
+    }
+    pub(super) fn profile(
+        &mut self,
+        s: &Step,
+        n: usize,
+        side: usize,
+        mask: &[bool],
+        max: usize,
+    ) -> Result<(), String> {
+        let (w, h, u) = (self.w, self.height(), self.unit);
+        let count = self.ids.len();
+        let active = |i: usize| mask.is_empty() || mask[i];
+        let nm = |k: &str| (s.param(k, 0.) / u).round() as usize;
+        let pct = |k: &str| (n as f32 * s.param(k, 100.) / 100.).round() as usize;
+        match s.op.as_str() {
+            "cvd" | "pvd" => {
+                let (top, bottom) = (pct("topPct"), pct("bottomPct"));
+                let targets: Vec<_> = self
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| {
+                        let z = self.stacks[id as usize].len();
+                        if !active(i) {
+                            z
+                        } else if z == h {
+                            z + top
+                        } else {
+                            z + bottom
+                        }
+                    })
+                    .collect();
+                if side > 0 {
+                    crate::compressed::apply(self, s, side, mask, max)?;
+                }
+                self.rewrite(
+                    max,
+                    |i, _| (targets[i], 0),
+                    |c, z, _| c.resize(z.max(c.len()), s.mat),
+                )
+            }
+            "spacer" => {
+                self.surface(s, n, mask, max)?;
+                let clear = pct("clearPct");
+                self.rewrite(
+                    max,
+                    |i, _| (usize::from(active(i)), 0),
+                    |c, on, _| {
+                        if on > 0 {
+                            modify(c, s, clear, 0, h, u)
+                        }
+                    },
+                )?;
+                let mut lateral = s.clone();
+                lateral.op = "lateral".into();
+                let loss = nm("wallLoss");
+                if loss > 0 {
+                    self.surface(&lateral, loss, mask, max)?;
+                }
+                Ok(())
+            }
+            "cmp" => {
+                let target = |i: usize| {
+                    self.stacks[self.ids[i] as usize]
+                        .get(n.saturating_sub(1))
+                        .copied()
+                        == Some(s.mat)
+                };
+                let r = nm("windowNm").max(1);
+                let mut totals = vec![0usize; w];
+                let mut density = vec![0u8; count];
+                for y in 0..self.d {
+                    crate::runtime::check()?;
+                    let (start, end) = (y.saturating_sub(r), (y + r + 1).min(self.d));
+                    if y == 0 {
+                        for j in 0..end {
+                            for (x, t) in totals.iter_mut().enumerate() {
+                                *t += usize::from(target(j * w + x));
+                            }
+                        }
+                    } else {
+                        for (x, t) in totals.iter_mut().enumerate() {
+                            if y + r < self.d {
+                                *t += usize::from(target((y + r) * w + x));
+                            }
+                            if y > r {
+                                *t -= usize::from(target((start - 1) * w + x));
+                            }
+                        }
+                    }
+                    let mut sum: usize = totals[..(r + 1).min(w)].iter().sum();
+                    for x in 0..w {
+                        if x > 0 && x + r < w {
+                            sum += totals[x + r];
+                        }
+                        if x > r {
+                            sum -= totals[x - r - 1];
+                        }
+                        let area = ((x + r + 1).min(w) - x.saturating_sub(r)) * (end - start);
+                        density[y * w + x] = ((100 * sum + area / 2) / area) as u8;
+                    }
+                }
+                self.rewrite(
+                    max,
+                    |i, _| {
+                        let f = density[i] as f32 / 100.;
+                        (
+                            (nm("erosion") as f32 * f).round() as usize,
+                            nm("dish") + (nm("densityDish") as f32 * (1. - f)).round() as usize,
+                        )
+                    },
+                    |c, loss, dish| {
+                        c.truncate(n.saturating_sub(loss));
+                        trim(c);
+                        for _ in 0..dish {
+                            if c.last() != Some(&s.mat) {
+                                break;
+                            }
+                            c.pop();
+                        }
+                    },
+                )
+            }
+            "epi" => {
+                let seed = s.param("seedMat", 1.) as u8;
+                let slope = s.param("facet", 54.7).to_radians().tan();
+                let mut heights: Vec<_> = self
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| {
+                        let c = &self.stacks[id as usize];
+                        if active(i) && c.last() == Some(&seed) {
+                            (c.len() + n) as f32
+                        } else {
+                            0.
+                        }
+                    })
+                    .collect();
+                let mut next = heights.clone();
+                for _ in 0..nm("lateralNm") {
+                    crate::runtime::check()?;
+                    let mut changed = false;
+                    for (i, a) in next.iter_mut().enumerate() {
+                        *a = heights[i];
+                        if !active(i) {
+                            continue;
+                        }
+                        let z = self.stacks[self.ids[i] as usize].len() as f32;
+                        for j in neighbors(i, w, count).into_iter().flatten() {
+                            let v = heights[j] - slope;
+                            if v > z && v > *a {
+                                *a = v;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    std::mem::swap(&mut next, &mut heights);
+                }
+                self.rewrite(
+                    max,
+                    |i, _| (heights[i].round() as usize, 0),
+                    |c, z, _| c.resize(z.max(c.len()), s.mat),
+                )
+            }
+            "etch" | "hole" => {
+                // Use the narrower X/Y aperture at the exposed surface for ARDE.
+                let mut width: Vec<u16> = self
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| {
+                        if active(i) && self.stacks[id as usize].last() == Some(&s.mat) {
+                            u16::MAX
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                for (lines, len, stride, base) in [(self.d, w, 1, w), (w, self.d, w, 1)] {
+                    for j in 0..lines {
+                        if j % 64 == 0 {
+                            crate::runtime::check()?;
+                        }
+                        let idx = |k| j * base + k * stride;
+                        let mut k = 0;
+                        while k < len {
+                            if width[idx(k)] == 0 {
+                                k += 1;
+                                continue;
+                            }
+                            let start = k;
+                            while k < len && width[idx(k)] != 0 {
+                                k += 1;
+                            }
+                            for l in start..k {
+                                width[idx(l)] = width[idx(l)].min((k - start) as u16);
+                            }
+                        }
+                    }
+                }
+                let arde = s.param("arde", 0.);
+                let original: Vec<_> = self
+                    .ids
+                    .iter()
+                    .map(|&id| self.stacks[id as usize].len() as u16)
+                    .collect();
+                if s.param("angle", 90.) < 90. {
+                    self.tapered(s, n, mask, Some(&width))?
+                } else {
+                    self.rewrite(
+                        max,
+                        |i, _| {
+                            let cd = width[i] as f32;
+                            let depth = if cd > 0. {
+                                (n as f32 / (1. + arde * n as f32 / cd)).round() as usize
+                            } else {
+                                n
+                            };
+                            (depth, usize::from(active(i)))
+                        },
+                        |c, k, on| {
+                            if on > 0 {
+                                modify(c, s, k, 0, h, u)
+                            }
+                        },
+                    )?;
+                }
+                let (bow, notch) = (nm("bow"), nm("notch"));
+                if bow.max(notch) == 0 {
+                    return Ok(());
+                }
+                // Propagate the nearest exposed column to buried sidewalls.
+                let mut dist = vec![u16::MAX; count];
+                let mut src = vec![0u32; count];
+                for i in 0..count {
+                    if width[i] > 0 {
+                        dist[i] = 0;
+                        src[i] = i as u32;
+                    }
+                }
+                for reverse in [false, true] {
+                    for k in 0..count {
+                        if k % 65536 == 0 {
+                            crate::runtime::check()?;
+                        }
+                        let i = if reverse { count - 1 - k } else { k };
+                        for j in neighbors(i, w, count).into_iter().flatten() {
+                            if dist[j].saturating_add(1) < dist[i] {
+                                dist[i] = dist[j] + 1;
+                                src[i] = src[j];
+                            }
+                        }
+                    }
+                }
+                let floors: Vec<_> = self
+                    .ids
+                    .iter()
+                    .map(|&id| self.stacks[id as usize].len() as u16)
+                    .collect();
+                self.rewrite(
+                    max,
+                    |i, _| {
+                        let j = src[i] as usize;
+                        let r = dist[i] as usize;
+                        if r == 0 || r > bow.max(notch) {
+                            (0, 0)
+                        } else {
+                            (original[j] as usize, (floors[j] as usize) * 65536 + r)
+                        }
+                    },
+                    |c, top, code| {
+                        let (floor, r) = (code / 65536, code % 65536);
+                        if floor >= top {
+                            return;
+                        }
+                        for (z, m) in c.iter_mut().enumerate().take(top).skip(floor) {
+                            let t = (z - floor) as f32 / (top - floor) as f32;
+                            let reach = (4. * t * (1. - t) * bow as f32)
+                                .max((1. - t * 6.).max(0.) * notch as f32);
+                            if *m == s.mat && r as f32 <= reach + 0.49 {
+                                *m = 0;
+                            }
+                        }
+                    },
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+}
