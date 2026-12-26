@@ -381,10 +381,13 @@ impl Studio {
             ui.label(sub(format!("기준 · {name}")));
             ui.label(sub("녹색 추가   빨강 제거   주황 재료 변경"));
             if button(ui, "비교 종료", false).clicked() {
+                if self.sequence.mode == 2 {
+                    self.sequence.mode = 0;
+                }
                 self.reference = None;
             }
         } else if button(ui, "현재 단계를 기준으로 고정", false).clicked() {
-            self.reference = Some((v.clone(), self.p.steps[self.index].name.clone()));
+            self.reference = Some((v.clone(), self.p.steps[self.end()].name.clone()));
             if self.mode == 1 {
                 self.mode = 0
             }

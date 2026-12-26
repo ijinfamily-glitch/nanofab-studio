@@ -5,6 +5,8 @@ pub(super) struct Composer {
     query: String,
     focus: bool,
     draft: Step,
+    saved: std::collections::HashMap<String, Step>,
+    live: live::Preview,
     error: String,
     // Keep the inserted step outside the live project until the mask editor applies.
     drawing: Option<Box<(Project, editor::Editor)>>,
@@ -80,6 +82,19 @@ fn insert(p: &mut Project, after: usize, step: Step) -> Result<(), String> {
     Ok(())
 }
 
+impl Composer {
+    fn select(&mut self, op: &str, masks: bool) {
+        if self.draft.op != op {
+            let next = self.saved.remove(op).unwrap_or_else(|| preset(op, masks));
+            self.saved.insert(
+                self.draft.op.clone(),
+                std::mem::replace(&mut self.draft, next),
+            );
+            self.error.clear();
+        }
+    }
+}
+
 impl Studio {
     pub(super) fn insert_after(&mut self, after: usize, step: Step) -> Result<(), String> {
         insert(&mut self.p, after, step)?;
@@ -103,6 +118,8 @@ impl Studio {
             query: String::new(),
             focus: true,
             draft: preset("deposit", !self.p.masks.is_empty()),
+            saved: Default::default(),
+            live: Default::default(),
             error: String::new(),
             drawing: None,
         });
@@ -193,10 +210,7 @@ impl Studio {
                     if down {
                         pos = (pos + 1) % hits.len();
                     }
-                    if hits[pos] != c.draft.op {
-                        c.draft = preset(hits[pos], !p.masks.is_empty());
-                        c.error.clear();
-                    }
+                    c.select(hits[pos], !p.masks.is_empty());
                     if enter {
                         add = true;
                     }
@@ -233,8 +247,7 @@ impl Studio {
                                             response.scroll_to_me(None);
                                         }
                                         if response.clicked() && !on {
-                                            c.draft = preset(op, !p.masks.is_empty());
-                                            c.error.clear();
+                                            c.select(op, !p.masks.is_empty());
                                         }
                                         if response.double_clicked() {
                                             add = true;
@@ -254,10 +267,36 @@ impl Studio {
                     }
                     ScrollArea::vertical()
                         .id_salt(("draft", &c.draft.op))
-                        .max_height(h)
+                        .max_height(h - 157.)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.label(title("공정 설정"));
+                            let prior = p.steps[..=c.after]
+                                .iter()
+                                .rev()
+                                .find(|s| s.op == c.draft.op);
+                            if let Some(last) = prior {
+                                let text = format!("이전 조건 불러오기  ·  {}", last.name);
+                                if ui
+                                    .add(
+                                        Button::new(RichText::new(text).size(12.).color(BLUE))
+                                            .truncate()
+                                            .fill(PALE),
+                                    )
+                                    .on_hover_text(
+                                        "같은 공정의 최근 재료, 치수, 마스크와 세부 조건 사용",
+                                    )
+                                    .clicked()
+                                {
+                                    let name = c.draft.name.clone();
+                                    c.draft = Step {
+                                        name,
+                                        off: false,
+                                        extra: c.draft.extra.clone(),
+                                        ..last.clone()
+                                    };
+                                }
+                            }
                             let s = &mut c.draft;
                             ui.add(
                                 TextEdit::singleline(&mut s.name)
@@ -273,10 +312,10 @@ impl Studio {
                                 conditions::mask_picker(ui, s, &p.masks, &p.die, &counts);
                                 if let Some(m) = p.masks.get(s.mask as usize) {
                                     let (r, _) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 110.),
+                                        vec2(ui.available_width(), 82.),
                                         Sense::hover(),
                                     );
-                                    paint_mask(ui, r, m, &p.die.layout());
+                                    conditions::applied_mask(ui, r, m, &p.die, s);
                                 }
                                 if p.masks.len() < 320
                                     && ui
@@ -300,6 +339,11 @@ impl Studio {
                             }
                             conditions::advanced(ui, s);
                         });
+                    c.live.ui(ui, c.after + 1, || {
+                        let mut draft = p.clone();
+                        insert(&mut draft, c.after, c.draft.clone())?;
+                        Ok(draft)
+                    });
                 });
             });
             ui.separator();
@@ -362,6 +406,31 @@ impl Studio {
 mod tests {
     use super::*;
 
+    #[test]
+    fn switching_and_filtering_preserve_uncommitted_parameters() {
+        let mut c = Composer {
+            after: 0,
+            query: String::new(),
+            focus: false,
+            draft: preset("ald", true),
+            saved: Default::default(),
+            live: Default::default(),
+            error: String::new(),
+            drawing: None,
+        };
+        c.draft.mat = 5;
+        c.draft.nm = 5.;
+        c.draft.mask = 1;
+        c.draft.invert = true;
+        c.draft.params.insert("bias".into(), 5.);
+        let expected = c.draft.clone();
+        c.select("cvd", true);
+        c.draft.nm = 50.;
+        c.select("ald", true);
+        assert_eq!(c.draft, expected);
+        c.select("cvd", true);
+        assert_eq!(c.draft.nm, 50.);
+    }
     #[test]
     fn operation_search_and_defaults_cover_all_insertable_ops() {
         let all = operations("");

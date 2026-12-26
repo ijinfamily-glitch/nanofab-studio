@@ -289,6 +289,7 @@ pub(super) struct Editor {
     error: String,
     discard: bool,
     preview: bool,
+    live: live::Preview,
     nodes: bool,
     numeric: Option<Drawing>,
 }
@@ -340,6 +341,7 @@ impl Editor {
             error,
             discard: false,
             preview: false,
+            live: Default::default(),
             nodes: false,
             numeric: None,
         }
@@ -1055,6 +1057,18 @@ impl Editor {
                 }
             }
         }
+        if self.options.align && resp.hovered() && self.tool != Tool::Pan {
+            let cursor = map.screen(q);
+            let guide = Stroke::new(1., Color32::from_rgb(26, 174, 156));
+            dp.line_segment(
+                [pos2(cursor.x, clip.top()), pos2(cursor.x, clip.bottom())],
+                guide,
+            );
+            dp.line_segment(
+                [pos2(clip.left(), cursor.y), pos2(clip.right(), cursor.y)],
+                guide,
+            );
+        }
         if let Some(g) = self.ghost {
             let original = Drawing::read(&self.masks[g]);
             for item in &self.draft(g).unwrap_or(&original).items {
@@ -1569,6 +1583,21 @@ impl Editor {
                     }
                 }
             });
+        if let Some(i) = self.ghost {
+            if ui
+                .button("겹친 도형 가져오기")
+                .on_hover_text("현재 마스크에 같은 위치로 복사")
+                .clicked()
+            {
+                let items = self
+                    .draft(i)
+                    .cloned()
+                    .unwrap_or_else(|| Drawing::read(&self.masks[i]))
+                    .items;
+                self.edit(|a| a.insert(items, d));
+                self.tool = Tool::Select;
+            }
+        }
         ui.collapsing("도형 목록", |ui| {
             for (i, item) in self.drawing.items.iter().enumerate() {
                 let label = match item {
@@ -1815,7 +1844,8 @@ impl Editor {
                 .max_rect(sidebar),
             |ui| {
                 ui.set_clip_rect(sidebar);
-                ScrollArea::vertical()
+                panel_scroll(ui);
+                ScrollArea::vertical().max_height(sidebar.height()-154.)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.tool == Tool::Wire {
@@ -1859,6 +1889,9 @@ impl Editor {
                         }
                         self.properties(ui, d);
                     });
+                let mut live=std::mem::take(&mut self.live);
+                live.ui(ui,step,||self.commit(p,step));
+                self.live=live;
             },
         );
         let hint=match self.tool {

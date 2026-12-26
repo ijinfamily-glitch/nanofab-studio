@@ -113,18 +113,35 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             let width = (ui.available_width() + 3.) / 5. - 3.;
-            for n in [5., 10., 20., 50., 100.] {
+            let target = matches!(s.op.as_str(), "fill" | "cmp");
+            let numbers = if target {
+                [-20., -5., 5., 10., 20.]
+            } else {
+                [5., 10., 20., 50., 100.]
+            };
+            ui.spacing_mut().button_padding.x = 2.;
+            for n in numbers {
+                let text = if target {
+                    format!("{n:+}")
+                } else {
+                    format!("{n}")
+                };
+                let value = if target {
+                    crate::grid::snap((s.nm + n).clamp(lo, 10000.), u)
+                } else {
+                    n
+                };
                 if ui
                     .add_sized(
                         [width, 23.],
-                        Button::new(RichText::new(format!("{n}")).size(12.))
-                            .selected(s.nm == n)
+                        Button::new(RichText::new(text).size(12.))
+                            .selected(!target && s.nm == n)
                             .corner_radius(6),
                     )
-                    .on_hover_text(format!("{n} nm"))
+                    .on_hover_text(format!("{value} nm"))
                     .clicked()
                 {
-                    s.nm = n;
+                    s.nm = value;
                 }
             }
         });
@@ -426,4 +443,69 @@ pub(super) fn mask_picker(ui: &mut Ui, s: &mut Step, masks: &[Mask], die: &Die, 
             }
         },
     );
+}
+
+#[derive(Clone)]
+struct Tile {
+    mask: Mask,
+    die: Die,
+    settings: (bool, [f32; 4]),
+    tex: TextureHandle,
+}
+pub(super) fn applied_mask(ui: &Ui, wrap: Rect, mask: &Mask, die: &Die, s: &Step) -> Rect {
+    let settings = (
+        s.invert,
+        ["dx", "dy", "bias", "corner"].map(|k| s.param(k, 0.)),
+    );
+    if settings == (false, [0.; 4]) {
+        return paint_mask(ui, wrap, mask, &die.layout());
+    }
+    let key = ui.id().with("effective-mask");
+    let texture = ui
+        .data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<Option<Tile>>(key);
+            cache
+                .as_ref()
+                .filter(|t| t.mask == *mask && t.die == *die && t.settings == settings)
+                .map(|t| t.tex.clone())
+        })
+        .unwrap_or_else(|| {
+            let [w, h] = [die.w.min(512), die.d.min(320)];
+            let bits = crate::engine::raster(die, mask, s, [w, h]);
+            let mut img = ColorImage::new([w, h], Color32::from_rgb(228, 233, 241));
+            for (k, &on) in bits.iter().enumerate() {
+                if on {
+                    img.pixels[(h - 1 - k / w) * w + k % w] = BLUE;
+                }
+            }
+            let tex = ui
+                .ctx()
+                .load_texture("mask-area", img, TextureOptions::NEAREST);
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    key,
+                    Some(Tile {
+                        mask: mask.clone(),
+                        die: die.clone(),
+                        settings,
+                        tex: tex.clone(),
+                    }),
+                )
+            });
+            tex
+        });
+    let d = die.layout();
+    let extent = vec2(d.w as f32, d.d as f32);
+    let r = Rect::from_center_size(
+        wrap.center(),
+        extent * ((wrap.size() - vec2(8., 6.)) / extent).min_elem(),
+    );
+    ui.painter().rect_filled(wrap, 8, SOFT);
+    ui.painter().image(
+        texture.id(),
+        r,
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        WHITE,
+    );
+    r
 }

@@ -14,6 +14,7 @@ pub(super) struct Options {
     pub align: bool,
     pub diagonal: bool,
     pub rounding: f32,
+    pub bias: f32,
     pub reverse: bool,
 }
 impl Drawing {
@@ -107,8 +108,11 @@ impl Drawing {
     // Raster booleans use exactly the process grid. Merge consecutive spans
     // vertically to retain the existing editable rectangle representation.
     pub(super) fn combine(&mut self, d: &Die, mode: u8, reverse: bool) -> Result<(), String> {
+        self.rasterize(d, mode, reverse, 0.)
+    }
+    fn rasterize(&mut self, d: &Die, mode: u8, reverse: bool, bias: f32) -> Result<(), String> {
         let mut group = self.chosen();
-        if group.len() < 2 {
+        if group.is_empty() || group.len() < 2 && bias == 0. {
             return Err("두 도형 이상을 선택하세요".into());
         }
         if reverse {
@@ -118,7 +122,12 @@ impl Drawing {
         let mut raster = d.clone();
         let mut shift = Vec2::ZERO;
         if d.auto {
-            let r = group.iter().map(Item::bounds).reduce(Rect::union).unwrap();
+            let r = group
+                .iter()
+                .map(Item::bounds)
+                .reduce(Rect::union)
+                .unwrap()
+                .expand(bias.max(0.));
             shift = -r.min.floor().to_vec2();
             raster.w = (r.max.x.ceil() - r.min.x.floor()) as usize;
             raster.d = (r.max.y.ceil() - r.min.y.floor()) as usize;
@@ -135,7 +144,10 @@ impl Drawing {
         let mark = |x: f32| (x - 0.5).ceil().clamp(0., d.w as f32) as usize;
         let mut spans = vec![];
         for (index, item) in group.iter().enumerate() {
-            let b = item.bounds();
+            let b = item.bounds().expand(bias);
+            if !b.is_positive() {
+                return Err("축소 후 도형이 사라집니다".into());
+            }
             for (y, row) in rows
                 .iter_mut()
                 .enumerate()
@@ -147,10 +159,10 @@ impl Drawing {
                 match item {
                     Item::Box(_) => spans.push((b.min.x, b.max.x)),
                     Item::Circle(q, r) => {
-                        let h = (r * r - (j - q.y).powi(2)).max(0.).sqrt();
+                        let h = ((r + bias).powi(2) - (j - q.y).powi(2)).max(0.).sqrt();
                         spans.push((q.x - h, q.x + h));
                     }
-                    Item::Path(path) => path.spans(j, 0., &mut spans),
+                    Item::Path(path) => path.spans(j, bias, &mut spans),
                 }
                 spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                 let mut last = 0;
@@ -276,21 +288,70 @@ impl Editor {
                 offsets = vec![r.min - *a, r.center() - *a, r.max - *a];
             }
         }
+        let mut consider = |key: Pos2| {
+            for &off in &offsets {
+                for k in 0..2 {
+                    let v = key[k] - off[k];
+                    let error = (v - raw[k]).abs();
+                    if error < dist[k] {
+                        dist[k] = error;
+                        q[k] = v.round();
+                    }
+                }
+            }
+        };
         for (i, item) in self.drawing.items.iter().enumerate() {
             if (moving || self.tool == Tool::Select) && self.drawing.selected.contains(&i) {
                 continue;
             }
             let r = item.bounds();
             for key in [r.min, r.center(), r.max] {
-                for &off in &offsets {
-                    for k in 0..2 {
-                        let v = key[k] - off[k];
-                        let error = (v - raw[k]).abs();
-                        if error < dist[k] {
-                            dist[k] = error;
-                            q[k] = v.round();
-                        }
-                    }
+                consider(key);
+            }
+        }
+        if let Some(i) = self.ghost {
+            let ghost = Drawing::read(&self.masks[i]);
+            for item in &self.draft(i).unwrap_or(&ghost).items {
+                let r = item.bounds();
+                for key in [r.min, r.center(), r.max] {
+                    consider(key);
+                }
+            }
+        }
+        if let Some(v) = &self.live.before {
+            let stride = vec2(v.pitch[0], v.pitch[1]) / d.unit;
+            let origin = vec2(
+                (v.origin[0] - d.origin[0]) as f32,
+                (v.origin[1] - d.origin[1]) as f32,
+            ) / (10. * d.unit);
+            let cell = (raw.to_vec2() - origin) / stride;
+            if cell.x >= 0. && cell.y >= 0. && cell.x < v.w as f32 && cell.y < v.d as f32 {
+                let (x, y) = (cell.x as usize, cell.y as usize);
+                let top = |x, y| {
+                    let c = v.col(x, y);
+                    (c.len(), c.last().copied())
+                };
+                let here = top(x, y);
+                let mut l = x;
+                let mut r = x + 1;
+                let mut b = y;
+                let mut t = y + 1;
+                while l > 0 && top(l - 1, y) == here {
+                    l -= 1;
+                }
+                while r < v.w && top(r, y) == here {
+                    r += 1;
+                }
+                while b > 0 && top(x, b - 1) == here {
+                    b -= 1;
+                }
+                while t < v.d && top(x, t) == here {
+                    t += 1;
+                }
+                let min = origin + vec2(l as f32, b as f32) * stride;
+                let max = origin + vec2(r as f32, t as f32) * stride;
+                for key in [min, (min + max) * 0.5, max] {
+                    consider(key.to_pos2());
                 }
             }
         }
@@ -299,9 +360,72 @@ impl Editor {
     pub(super) fn ops_panel(&mut self, ui: &mut Ui, d: &Die) {
         let n = self.drawing.selected.len();
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.options.align, "중심·모서리 스냅");
+            ui.checkbox(&mut self.options.align, "경계·중심 스냅")
+                .on_hover_text(
+                    "현재 도형, 겹친 마스크 및 미리보기 직전 표면의 재료·높이 경계에 맞춤",
+                );
             ui.checkbox(&mut self.options.diagonal, "45°");
         });
+        if n > 0 {
+            if let Some(i) = self.ghost {
+                let original = Drawing::read(&self.masks[i]);
+                let ghost = self.draft(i).unwrap_or(&original);
+                let size = |a: &Item| {
+                    if let Item::Path(p) = a {
+                        p.points.len()
+                    } else {
+                        4
+                    }
+                };
+                let cost = ghost.items.iter().map(size).sum::<usize>()
+                    * self
+                        .drawing
+                        .selected
+                        .iter()
+                        .map(|&i| size(&self.drawing.items[i]))
+                        .sum::<usize>();
+                if cost > 0 && cost <= 250_000 {
+                    let mut dist = f32::INFINITY;
+                    for &k in &self.drawing.selected {
+                        for other in &ghost.items {
+                            dist = dist.min(gap(&self.drawing.items[k], other));
+                        }
+                    }
+                    ui.label(sub(format!("겹친 마스크와 간격  {:.2} nm", dist * d.unit)));
+                } else if cost > 250_000 {
+                    ui.label(sub("간격 측정 · 선택 범위를 줄이세요"));
+                }
+            }
+            ui.collapsing("확대 · 축소", |ui| {
+                self.options.bias = self.options.bias.max(1.);
+                nm(
+                    ui,
+                    "한쪽 nm",
+                    &mut self.options.bias,
+                    d.unit,
+                    1.,
+                    1000. / d.unit,
+                );
+                let amount = self.options.bias.round();
+                ui.horizontal(|ui| {
+                    for (name, delta) in [("확대", amount), ("축소", -amount)] {
+                        if ui.button(name).clicked() {
+                            self.edit(|a| a.offset(d, delta));
+                        }
+                    }
+                });
+                ui.label(sub("다각형 포함 시 격자 사각형으로 변환"));
+            });
+        }
+        if n >= 3 {
+            ui.horizontal(|ui| {
+                for (k, label) in ["가로 등간격", "세로 등간격"].iter().enumerate() {
+                    if ui.button(*label).clicked() {
+                        self.edit(|a| a.distribute(k, d));
+                    }
+                }
+            });
+        }
         if n > 1 {
             if n == 2 {
                 let mut pair = self
@@ -399,9 +523,98 @@ impl Editor {
     }
 }
 
+impl Drawing {
+    fn offset(&mut self, d: &Die, amount: f32) -> Result<(), String> {
+        if self
+            .selected
+            .iter()
+            .any(|&i| matches!(&self.items[i],Item::Path(p) if p.width==0.))
+        {
+            return self.rasterize(d, 0, false, amount);
+        }
+        for &i in &self.selected {
+            let item = &mut self.items[i];
+            match item {
+                Item::Box(r) => *r = r.expand(amount),
+                Item::Circle(_, r) => *r += amount,
+                Item::Path(path) => {
+                    path.width += 2. * amount;
+                    if path.width <= 0. {
+                        return Err("축소 후 배선 폭이 사라집니다".into());
+                    }
+                }
+            }
+            if !item.valid(d) {
+                return Err("도형 크기 또는 경계를 확인하세요".into());
+            }
+        }
+        Ok(())
+    }
+    fn distribute(&mut self, k: usize, d: &Die) -> Result<(), String> {
+        let mut ids: Vec<_> = self.selected.iter().copied().collect();
+        if ids.len() < 3 {
+            return Err("도형을 3개 이상 선택하세요".into());
+        }
+        ids.sort_by(|&a, &b| {
+            self.items[a].bounds().min[k].total_cmp(&self.items[b].bounds().min[k])
+        });
+        let start = self.items[ids[0]].bounds().min[k];
+        let end = self.items[*ids.last().unwrap()].bounds().max[k];
+        let total = ids
+            .iter()
+            .map(|&i| self.items[i].bounds().size()[k])
+            .sum::<f32>();
+        let space = (end - start - total) / (ids.len() - 1) as f32;
+        if space < 0. {
+            return Err("도형이 겹칩니다. 양 끝 간격을 넓히세요".into());
+        }
+        let mut pos = start;
+        for &i in &ids {
+            let item = &mut self.items[i];
+            let r = item.bounds();
+            let mut delta = Vec2::ZERO;
+            delta[k] = (pos - r.min[k]).round();
+            item.translate(delta);
+            if !item.valid(d) {
+                return Err("도면 경계를 확인하세요".into());
+            }
+            pos += r.size()[k] + space;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn align_offset_and_gap_use_layout_grid() {
+        let p = example(0);
+        let mut e = Editor::new(&p, 0);
+        e.drawing.items = [10., 16., 40.]
+            .into_iter()
+            .map(|x| Item::Box(Rect::from_min_size(pos2(x, 10.), vec2(4., 8.))))
+            .collect();
+        e.drawing.selected = (0..3).collect();
+        e.edit(|a| a.distribute(0, &p.die));
+        assert_eq!(e.drawing.items[1].bounds().min.x, 25.);
+        e.edit(|a| a.offset(&p.die, 1.));
+        assert_eq!(gap(&e.drawing.items[0], &e.drawing.items[1]), 9.);
+        e.edit(|a| a.offset(&p.die, -4.));
+        assert!(!e.error.is_empty());
+        assert_eq!(e.drawing.items[0].bounds().width(), 6.);
+        e.history(false);
+        assert_eq!(e.drawing.items[0].bounds().width(), 4.);
+        e.options.align = true;
+        e.ghost = Some(1);
+        let q = pos2(33., 74.);
+        assert_eq!(e.snap_edges(q, q, 3., &p.die).x, 34.);
+        e.ghost = None;
+        let mut engine = Engine::default();
+        e.live.before = Some(engine.run(&p, 3).unwrap());
+        let q = pos2(51., 12.);
+        assert_eq!(e.snap_edges(q, q, 3., &p.die).y, 13.);
+    }
     #[test]
     fn grid_logic() {
         let d = Die::default();

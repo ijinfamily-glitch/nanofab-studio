@@ -63,6 +63,28 @@ impl Volume {
         }
         a
     }
+    // The last material transition at this coordinate, including replacements.
+    pub(crate) fn last_change(
+        p: &Project,
+        end: usize,
+        [x, y, z]: [usize; 3],
+    ) -> Result<usize, String> {
+        p.validate()?;
+        if x >= p.die.w || y >= p.die.d || end >= p.steps.len() {
+            return Err("좌표 범위 초과".into());
+        }
+        let mut v = Self::new(&p.die);
+        let mut change = None;
+        for (i, s) in p.steps[..=end].iter().enumerate() {
+            crate::runtime::check()?;
+            let before = v.at(x, y, z);
+            v.apply(p, s)?;
+            if before != v.at(x, y, z) {
+                change = Some(i);
+            }
+        }
+        change.ok_or("이 위치에 재료 변화가 없습니다".into())
+    }
     fn new(d: &Die) -> Self {
         Self {
             w: d.w,
@@ -536,26 +558,33 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
     }
     let d = &p.die;
     let mask = &p.masks[s.mask as usize];
-    let mut a = vec![s.invert; d.w * d.d];
+    raster(d, mask, s, [d.w, d.d])
+}
+
+// The inspector uses the same scan conversion at a bounded thumbnail resolution.
+pub(crate) fn raster(d: &Die, mask: &Mask, s: &Step, [w, h]: [usize; 2]) -> Vec<bool> {
+    let mut a = vec![s.invert; w * h];
     let (dx, dy, r) = (
         s.param("dx", 0.) / d.unit,
         s.param("dy", 0.) / d.unit,
         s.param("bias", 0.) / d.unit / 2.,
     );
-    let [sx, sy] = d.strides().map(|n| n as f32);
+    let [sx, sy] = d.strides();
+    let sx = (d.w * sx) as f32 / w as f32;
+    let sy = (d.d * sy) as f32 / h as f32;
     let mark = |v: f32, n: usize| (v - 0.5).ceil().clamp(0., n as f32) as usize;
     let mut row = |y: usize, l: f32, b: f32| {
-        let start = mark((l + dx) / sx, d.w);
-        let end = mark((b + dx) / sx, d.w);
+        let start = mark((l + dx) / sx, w);
+        let end = mark((b + dx) / sx, w);
         if end > start {
-            a[y * d.w + start..y * d.w + end].fill(!s.invert)
+            a[y * w + start..y * w + end].fill(!s.invert)
         }
     };
     for &[l, t, b, e] in &mask.rects {
         if crate::runtime::check().is_err() {
             break;
         }
-        for y in mark((t as f32 + dy - r) / sy, d.d)..mark((e as f32 + dy + r) / sy, d.d) {
+        for y in mark((t as f32 + dy - r) / sy, h)..mark((e as f32 + dy + r) / sy, h) {
             let radius = (s.param("corner", 0.) / d.unit)
                 .min((b - l).min(e - t) as f32 / 2. + r)
                 .max(0.);
@@ -572,7 +601,7 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
             break;
         }
         let rad = rad + r;
-        for j in mark((y + dy - rad) / sy, d.d)..mark((y + dy + rad) / sy, d.d) {
+        for j in mark((y + dy - rad) / sy, h)..mark((y + dy + rad) / sy, h) {
             let hw = (rad * rad - ((j as f32 + 0.5) * sy - y - dy).powi(2))
                 .max(0.)
                 .sqrt();
@@ -585,7 +614,7 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
             break;
         }
         let [_, b, _, t] = path.bounds();
-        for j in mark((b + dy - r.max(0.)) / sy, d.d)..mark((t + dy + r.max(0.)) / sy, d.d) {
+        for j in mark((b + dy - r.max(0.)) / sy, h)..mark((t + dy + r.max(0.)) / sy, h) {
             path.spans((j as f32 + 0.5) * sy - dy, r, &mut spans);
             for &(x0, x1) in &spans {
                 row(j, x0, x1);

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Bookmark {
     cam: Camera,
+    #[serde(default)]
+    opacity: Option<[u8; 20]>,
     s: Slice,
     ab: Option<[usize; 4]>,
     zoom: f32,
@@ -250,6 +252,7 @@ impl Studio {
             {
                 marks.push(Bookmark {
                     cam: self.cam,
+                    opacity: Some(self.opacity),
                     s: self.slice,
                     ab: self.ab,
                     zoom: self.section_zoom,
@@ -289,6 +292,13 @@ impl Studio {
                     {
                         self.set_line(m.ab);
                         self.cam = m.cam;
+                        if let Some(opacity) = m.opacity {
+                            self.opacity = opacity.map(|n| n.clamp(1, 100));
+                            if let Some(ws) = &mut self.view {
+                                ws.mesh = None;
+                                ws.frame = None;
+                            }
+                        }
                         self.slice = m.s;
                         self.slice.pos = self.slice.pos.min(self.slice.dims(v)[m.s.axis] - 1);
                         self.section_pan = m.pan.into();

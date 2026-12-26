@@ -1064,3 +1064,30 @@ fn expansion_respects_trillion_cell_limit_and_memory_warning() {
     }
     assert!(p.estimate().risk_16gb);
 }
+
+#[test]
+fn dram_example_replays_intermediate_edits_and_mask_inversion() {
+    let mut p: Project = serde_json::from_str(include_str!("../examples/DRAM-1T1C.json")).unwrap();
+    assert_eq!((p.steps.len(), p.masks.len()), (23, 10));
+    let mut e = Engine::default();
+    let last = e.run(&p, 22).unwrap();
+    assert_eq!(last.at(100, 48, 121), 5);
+    assert_eq!(last.at(100, 48, 122), 4);
+    assert_eq!(last.at(100, 48, 125), 7);
+    assert_eq!(
+        crate::engine::Volume::last_change(&p, 22, [100, 48, 125]).unwrap(),
+        22
+    );
+    p.steps[20].nm = 307.5;
+    let edited = e.run(&p, 22).unwrap();
+    assert_eq!(edited.at(100, 48, 122), 5);
+    assert_eq!(edited.at(100, 48, 125), 7);
+    p.steps[22].invert = true;
+    let inverted = e.run(&p, 22).unwrap();
+    assert_eq!(inverted.at(100, 48, 125), 0);
+    assert_eq!(inverted.at(0, 0, 125), 7);
+    assert_eq!(
+        inverted.stats(),
+        Engine::default().run(&p, 22).unwrap().stats()
+    );
+}

@@ -237,10 +237,13 @@ impl Studio {
             Go::Batch => self.batch.open = true,
             Go::View(n) => self.mode = n,
             Go::Compare => {
+                if self.sequence.mode == 2 {
+                    self.sequence.mode = 0;
+                }
                 if self.reference.take().is_some() {
                     self.message(Ok("단면 비교 해제".into()));
                 } else if let Some(w) = self.view.as_ref().filter(|_| !self.pending) {
-                    let name = self.p.steps[self.index].name.clone();
+                    let name = self.p.steps[self.end()].name.clone();
                     self.reference = Some((w.v.clone(), name.clone()));
                     if self.mode == 1 {
                         self.mode = 0;
