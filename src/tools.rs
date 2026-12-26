@@ -14,55 +14,158 @@ impl Studio {
         }
     }
     pub(super) fn grid_panel(&mut self, ui: &mut Ui) {
-        ui.set_width(432.);
+        ui.set_width(554.);
         ui.label(title("격자와 관심 영역"));
-        ui.label(sub(
-            "해상도를 바꿀 때 도면과 마스크의 실제 크기를 유지합니다.",
-        ));
         let d = &self.p.die;
+        let [px, py, _] = d.axes();
+        ui.label(sub(format!(
+            "현재 {:.1} × {:.1} nm    ·    {} nm 격자    ·    최대 1조 칸",
+            d.w as f32 * px,
+            d.d as f32 * py,
+            d.label()
+        )));
         ui.horizontal(|ui| {
-            for unit in [0.5, 1., 2.5, 5.] {
-                ui.selectable_value(&mut self.detail, unit, format!("{unit} nm"));
+            for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                ui.label(name);
+                ComboBox::from_id_salt(("pitch", i))
+                    .width(79.)
+                    .selected_text(format!("{} nm", self.detail[i]))
+                    .show_ui(ui, |ui| {
+                        for u in crate::grid::UNITS {
+                            ui.selectable_value(&mut self.detail[i], u, format!("{u} nm"));
+                        }
+                    });
+            }
+            if ui.button("XYZ 동일").clicked() {
+                self.detail = [self.detail[0]; 3];
+            }
+            if ui.button("Z 0.1 nm").clicked() {
+                self.detail[2] = 0.1;
             }
         });
-        ui.label(format!(
-            "현재 {} × {} nm   ·   {} nm / 칸",
-            d.w as f32 * d.unit,
-            d.d as f32 * d.unit,
-            d.unit
-        ));
+        ui.horizontal(|ui| {
+            ui.label(sub("빠른 설정"));
+            for u in crate::grid::UNITS {
+                if ui
+                    .selectable_label(self.detail == [u; 3], format!("{u} nm"))
+                    .clicked()
+                {
+                    self.detail = [u; 3];
+                }
+            }
+        });
         ui.separator();
-        ui.label(title("ROI · 현재 격자 칸 단위"));
+        ui.label(title("ROI · 현재 도면의 칸 번호"));
         ui.horizontal(|ui| {
             for (k, name) in ["X ", "Y ", "폭 ", "깊이 "].into_iter().enumerate() {
-                let min = if k < 2 { 0 } else { 2 };
-                let max = if k % 2 == 0 { d.w } else { d.d };
-                ui.add(
-                    DragValue::new(&mut self.roi[k])
-                        .prefix(name)
-                        .range(min..=max),
-                );
+                let dim = if k % 2 == 0 { d.w } else { d.d };
+                let range = if k < 2 {
+                    0..=dim - 2
+                } else {
+                    2..=dim - self.roi[k - 2]
+                };
+                ui.add(DragValue::new(&mut self.roi[k]).prefix(name).range(range));
+            }
+            if ui.button("중앙 ¼").clicked() {
+                let (w, h) = ((d.w / 4).max(2), (d.d / 4).max(2));
+                self.roi = [(d.w - w) / 2, (d.d - h) / 2, w, h];
+            }
+            if ui.button("전체").clicked() {
+                self.roi = [0, 0, d.w, d.d];
             }
         });
         let [x, y, w, h] = self.roi;
         ui.label(sub(format!(
-            "{} × {} nm  ·  바깥쪽 형상의 영향을 제외하고 다시 계산합니다.",
-            w as f32 * d.unit,
-            h as f32 * d.unit
+            "{:.1} × {:.1} nm    ·    구조 분석에서 3D 영역을 지정하면 이곳에 반영됩니다.",
+            w as f32 * px,
+            h as f32 * py
         )));
+        ui.separator();
+        ui.label(title("적용 전 예상 사용량"));
+        let [a, b, c] = self.detail;
+        let full = if a == b && b == c {
+            self.p.resampled(a)
+        } else {
+            self.p.regrid(self.detail)
+        };
+        let local = if a == b && b == c {
+            self.p.region(self.roi, a)
+        } else {
+            self.p.region_xyz(self.roi, self.detail)
+        };
+        let mut show = |name: &str, r: &Result<Project, String>| match r {
+            Ok(p) => {
+                let est = p.estimate();
+                let n = est.cells;
+                let count = if n == crate::grid::MAX_CELLS {
+                    "1조".to_owned()
+                } else if n >= 100_000_000 {
+                    format!("{:.2}억", n as f64 / 1e8)
+                } else if n >= 10000 {
+                    format!("{:.1}만", n as f64 / 1e4)
+                } else {
+                    n.to_string()
+                };
+                let text = format!(
+                    "{name}   {} × {} × {}칸   ·   {count}   ·   약 {:.0} MiB   ·   약 {:.0} ms",
+                    p.die.w,
+                    p.die.d,
+                    crate::grid::ticks(p.die.max_z) / crate::grid::ticks(c),
+                    est.mib,
+                    est.ms.ceil()
+                );
+                ui.label(RichText::new(text).size(13.).color(if est.pressure {
+                    Color32::DARK_RED
+                } else {
+                    INK
+                }));
+                if est.pressure {
+                    ui.colored_label(
+                        Color32::DARK_RED,
+                        "적층 조합이 많아 한도를 넘을 수 있습니다. ROI 축소를 권장합니다.",
+                    );
+                }
+            }
+            Err(e) => {
+                ui.colored_label(Color32::DARK_RED, format!("{name}   {e}"));
+            }
+        };
+        show("전체", &full);
+        show("ROI", &local);
         ui.label(sub(
-            "ROI 적용은 현재 편집본에 반영되며 Ctrl+Z로 복원할 수 있습니다.",
+            "4스레드 기준 단독 계산 추정치입니다. 렌더링과 기존 캐시는 제외합니다.",
+        ));
+        ui.label(sub(
+            "정밀 비교는 전체 도면을 유지합니다. ROI 계산은 경계 밖 구조의 영향을 제외합니다.",
         ));
         let mut next = None;
         ui.horizontal(|ui| {
-            if button(ui, "전체 해상도 적용", true).clicked() {
-                next = Some(self.p.resampled(self.detail))
+            if ui
+                .add_enabled(
+                    local.is_ok(),
+                    Button::new(RichText::new("정밀 ROI 비교").color(WHITE)).fill(BLUE),
+                )
+                .clicked()
+            {
+                self.focus.start(&self.p, [x, y, w, h], self.detail);
+                self.grid = false;
+                self.run();
             }
-            if button(ui, "ROI만 계산", false).clicked() {
-                next = Some(self.p.region([x, y, w, h], self.detail))
+            if ui
+                .add_enabled(full.is_ok(), Button::new("전체 해상도 적용"))
+                .clicked()
+            {
+                next = full.ok();
             }
-            if button(ui, "닫기", false).clicked() {
-                self.grid = false
+            if ui
+                .add_enabled(local.is_ok(), Button::new("ROI로 자르기"))
+                .on_hover_text("현재 프로젝트를 선택 영역으로 교체합니다. Ctrl+Z로 복원")
+                .clicked()
+            {
+                next = local.ok();
+            }
+            if ui.button("닫기").clicked() {
+                self.grid = false;
             }
         });
         ui.collapsing("도면 크기 직접 편집", |ui| {
@@ -83,27 +186,26 @@ impl Studio {
                     )
                     .changed()
                 {
-                    d.max_z = (d.max_z / d.unit).round() * d.unit
+                    let z = d.axes()[2];
+                    d.max_z = crate::grid::snap(d.max_z, z).max(z)
                 }
             });
         });
-        if let Some(result) = next {
-            match result {
-                Ok(p) => {
-                    self.p = p;
-                    self.grid = false;
-                    self.cam = Camera::default();
-                    self.set_line(None);
-                    self.reference = None;
-                    self.slice.pos = match self.slice.axis {
-                        0 => self.p.die.w / 2,
-                        1 => self.p.die.d / 2,
-                        _ => 0,
-                    };
-                    self.review.dimensions_changed();
-                    self.view = None;
-                }
-                Err(e) => self.message(Err(e)),
+        if let Some(p) = next {
+            self.grid = false;
+            if self.p != p {
+                self.p = p;
+                self.focus = Default::default();
+                self.cam = Camera::default();
+                self.set_line(None);
+                self.reference = None;
+                self.slice.pos = match self.slice.axis {
+                    0 => self.p.die.w / 2,
+                    1 => self.p.die.d / 2,
+                    _ => 0,
+                };
+                self.review.dimensions_changed();
+                self.view = None;
             }
         }
     }
@@ -128,7 +230,9 @@ impl Studio {
         }));
         let (r, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 138.), Sense::click());
-        let scale = (r.width() / v.w as f32).min(r.height() / v.d as f32);
+        let pitch = vec2(v.pitch[0], v.pitch[1]);
+        let bounds = vec2(v.w as f32, v.d as f32) * pitch;
+        let scale = pitch * (r.size() / bounds).min_elem();
         let map = Rect::from_center_size(r.center(), vec2(v.w as f32, v.d as f32) * scale);
         let p = ui.painter();
         p.rect_filled(r, 6, SOFT);
@@ -175,6 +279,14 @@ impl Studio {
                 txt(p, pt, Align2::CENTER_CENTER, label, 10., true, WHITE);
             }
         }
+        if let Some(([x, y, w, h], _)) = self.focus.target {
+            p.rect_stroke(
+                Rect::from_two_pos(at(x, y), at(x + w, y + h)),
+                0,
+                Stroke::new(2., BLUE),
+                StrokeKind::Inside,
+            );
+        }
         if let Some([x, y, x1, y1]) = self.review.box_xy {
             p.rect_stroke(
                 Rect::from_two_pos(at(x, y), at(x1, y1)),
@@ -193,8 +305,8 @@ impl Studio {
             .interact_pointer_pos()
             .filter(|p| map.contains(*p) && response.clicked())
         {
-            let x = (((pos.x - map.left()) / scale).floor() as usize).min(v.w - 1);
-            let y = (((map.bottom() - pos.y) / scale).floor() as usize).min(v.d - 1);
+            let x = (((pos.x - map.left()) / scale.x).floor() as usize).min(v.w - 1);
+            let y = (((map.bottom() - pos.y) / scale.y).floor() as usize).min(v.d - 1);
             if self.review.box_mode {
                 if let Some([a, b]) = self.review.start.take() {
                     self.review.box_xy = Some([a.min(x), b.min(y), a.max(x) + 1, b.max(y) + 1]);
@@ -294,7 +406,7 @@ impl Studio {
             self.report = vec![match crate::compressed::voids(&v) {
                 Ok((n, thin)) => format!(
                     "밀폐 공극 {:.2} nm³ · 1칸 틈 {thin}셀",
-                    n as f64 * (v.unit as f64).powi(3)
+                    n as f64 * v.pitch.map(f64::from).iter().product::<f64>()
                 ),
                 Err(e) => e,
             }];

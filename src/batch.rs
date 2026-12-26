@@ -52,7 +52,7 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
             })
             .ok_or_else(err)?;
         let nm = if !has_nm(op) && cells[3].is_empty() {
-            p.die.unit
+            p.die.axes()[2]
         } else {
             cells[3].parse().map_err(|_| err())?
         };

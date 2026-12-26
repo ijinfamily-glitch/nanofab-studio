@@ -12,8 +12,8 @@ pub struct Finding {
     pub hole: Option<Opening>,
 }
 impl Finding {
-    pub fn text(&self, u: f32) -> String {
-        let [x, y, z] = self.xyz.map(|n| n as f32 * u);
+    pub fn text(&self, v: &Volume) -> String {
+        let [x, y, z] = v.position_nm(self.xyz);
         let mut s = format!("{}  ·  {x}, {y}, {z} nm", self.label);
         if let Some(o) = &self.hole {
             let [a, b, c] = o.cd;
@@ -60,7 +60,12 @@ pub fn holes(v: &Volume, m: &Mask, target: f32) -> Result<Vec<Finding>, String> 
             centers.push(((l + r) / 2., y))
         }
     }
+    let pitch = crate::grid::mask_pitch(v.pitch);
     for (x, y) in centers {
+        let (x, y) = (
+            x / (v.pitch[0] / pitch).round(),
+            y / (v.pitch[1] / pitch).round(),
+        );
         if x < 0. || y < 0. || x >= v.w as f32 || y >= v.d as f32 {
             continue;
         }

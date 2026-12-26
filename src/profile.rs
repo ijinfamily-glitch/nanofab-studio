@@ -62,6 +62,7 @@ impl Volume {
     ) -> Result<(), String> {
         let (w, h, u) = (self.w, self.height(), self.unit);
         let count = self.ids.len();
+        let [sx, sy, sz] = self.pitch.map(crate::grid::ticks);
         let active = |i: usize| mask.is_empty() || mask[i];
         let nm = |k: &str| (s.param(k, 0.) / u).round() as usize;
         let pct = |k: &str| (n as f32 * s.param(k, 100.) / 100.).round() as usize;
@@ -119,12 +120,14 @@ impl Volume {
                         .copied()
                         == Some(s.mat)
                 };
-                let r = nm("windowNm").max(1);
+                let radius = crate::grid::ticks(s.param("windowNm", 0.));
+                let r = ((radius + sx / 2) / sx).max(1);
+                let ry = ((radius + sy / 2) / sy).max(1);
                 let mut totals = vec![0usize; w];
                 let mut density = vec![0u8; count];
                 for y in 0..self.d {
                     crate::runtime::check()?;
-                    let (start, end) = (y.saturating_sub(r), (y + r + 1).min(self.d));
+                    let (start, end) = (y.saturating_sub(ry), (y + ry + 1).min(self.d));
                     if y == 0 {
                         for j in 0..end {
                             for (x, t) in totals.iter_mut().enumerate() {
@@ -133,10 +136,10 @@ impl Volume {
                         }
                     } else {
                         for (x, t) in totals.iter_mut().enumerate() {
-                            if y + r < self.d {
-                                *t += usize::from(target((y + r) * w + x));
+                            if y + ry < self.d {
+                                *t += usize::from(target((y + ry) * w + x));
                             }
-                            if y > r {
+                            if y > ry {
                                 *t -= usize::from(target((start - 1) * w + x));
                             }
                         }
@@ -191,7 +194,7 @@ impl Volume {
                     })
                     .collect();
                 let mut next = heights.clone();
-                for _ in 0..nm("lateralNm") {
+                for axes in self.layers(nm("lateralNm")) {
                     crate::runtime::check()?;
                     let mut changed = false;
                     for (i, a) in next.iter_mut().enumerate() {
@@ -201,14 +204,18 @@ impl Volume {
                         }
                         let z = self.stacks[self.ids[i] as usize].len() as f32;
                         for j in neighbors(i, w, count).into_iter().flatten() {
-                            let v = heights[j] - slope;
+                            let axis = usize::from(i.abs_diff(j) == w);
+                            if !axes[axis] {
+                                continue;
+                            }
+                            let v = heights[j] - slope * self.pitch[axis] / u;
                             if v > z && v > *a {
                                 *a = v;
                                 changed = true;
                             }
                         }
                     }
-                    if !changed {
+                    if !changed && self.pitch == [u; 3] {
                         break;
                     }
                     std::mem::swap(&mut next, &mut heights);
@@ -221,19 +228,21 @@ impl Volume {
             }
             "etch" | "hole" => {
                 // Use the narrower X/Y aperture at the exposed surface for ARDE.
-                let mut width: Vec<u16> = self
+                let mut width: Vec<u32> = self
                     .ids
                     .iter()
                     .enumerate()
                     .map(|(i, &id)| {
                         if active(i) && self.stacks[id as usize].last() == Some(&s.mat) {
-                            u16::MAX
+                            u32::MAX
                         } else {
                             0
                         }
                     })
                     .collect();
-                for (lines, len, stride, base) in [(self.d, w, 1, w), (w, self.d, w, 1)] {
+                for (lines, len, stride, base, step) in
+                    [(self.d, w, 1, w, sx), (w, self.d, w, 1, sy)]
+                {
                     for j in 0..lines {
                         if j % 64 == 0 {
                             crate::runtime::check()?;
@@ -250,7 +259,7 @@ impl Volume {
                                 k += 1;
                             }
                             for l in start..k {
-                                width[idx(l)] = width[idx(l)].min((k - start) as u16);
+                                width[idx(l)] = width[idx(l)].min(((k - start) * step) as u32);
                             }
                         }
                     }
@@ -259,7 +268,7 @@ impl Volume {
                 let original: Vec<_> = self
                     .ids
                     .iter()
-                    .map(|&id| self.stacks[id as usize].len() as u16)
+                    .map(|&id| self.stacks[id as usize].len() as u32)
                     .collect();
                 if s.param("angle", 90.) < 90. {
                     self.tapered(s, n, mask, Some(&width))?
@@ -267,7 +276,7 @@ impl Volume {
                     self.rewrite(
                         max,
                         |i, _| {
-                            let cd = width[i] as f32;
+                            let cd = width[i] as f32 / sz as f32;
                             let depth = if cd > 0. {
                                 (n as f32 / (1. + arde * n as f32 / cd)).round() as usize
                             } else {
@@ -282,12 +291,12 @@ impl Volume {
                         },
                     )?;
                 }
-                let (bow, notch) = (nm("bow"), nm("notch"));
+                let [bow, notch] = ["bow", "notch"].map(|k| crate::grid::ticks(s.param(k, 0.)));
                 if bow.max(notch) == 0 {
                     return Ok(());
                 }
                 // Propagate the nearest exposed column to buried sidewalls.
-                let mut dist = vec![u16::MAX; count];
+                let mut dist = vec![u32::MAX; count];
                 let mut src = vec![0u32; count];
                 for i in 0..count {
                     if width[i] > 0 {
@@ -302,8 +311,9 @@ impl Volume {
                         }
                         let i = if reverse { count - 1 - k } else { k };
                         for j in neighbors(i, w, count).into_iter().flatten() {
-                            if dist[j].saturating_add(1) < dist[i] {
-                                dist[i] = dist[j] + 1;
+                            let step = if i.abs_diff(j) == w { sy } else { sx } as u32;
+                            if dist[j].saturating_add(step) < dist[i] {
+                                dist[i] = dist[j] + step;
                                 src[i] = src[j];
                             }
                         }
@@ -312,7 +322,7 @@ impl Volume {
                 let floors: Vec<_> = self
                     .ids
                     .iter()
-                    .map(|&id| self.stacks[id as usize].len() as u16)
+                    .map(|&id| self.stacks[id as usize].len() as u32)
                     .collect();
                 self.rewrite(
                     max,
@@ -334,7 +344,7 @@ impl Volume {
                             let t = (z - floor) as f32 / (top - floor) as f32;
                             let reach = (4. * t * (1. - t) * bow as f32)
                                 .max((1. - t * 6.).max(0.) * notch as f32);
-                            if *m == s.mat && r as f32 <= reach + 0.49 {
+                            if *m == s.mat && r as f32 <= reach + 0.49 * sx.min(sy) as f32 {
                                 *m = 0;
                             }
                         }

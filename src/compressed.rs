@@ -150,7 +150,13 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
         s.op.as_str(),
         "ald" | "coat" | "metal" | "spacer" | "cvd" | "pvd"
     );
-    for _ in 0..if strip { 1 } else { n } {
+    let steps = if strip {
+        vec![[true; 3]]
+    } else {
+        v.layers(n).collect::<Vec<_>>()
+    };
+    let cubic = v.pitch == [v.unit; 3];
+    for axes in steps {
         let (pool, ids) = exterior(v, strip.then_some(s.mat), mask)?;
         let mut dest = Pool::default();
         let mut lookup = HashMap::new();
@@ -168,7 +174,9 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
                     .iter()
                     .enumerate()
                 {
-                    key[k + 1] = j.map_or(center, |j| ids[j]);
+                    if axes[k / 2] {
+                        key[k + 1] = j.map_or(center, |j| ids[j]);
+                    }
                 }
                 key[1..].sort_unstable();
             }
@@ -198,7 +206,8 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
                         }
                         let touches = |x: u8| if grow { !air(x) } else { x == OPEN };
                         let at = |a: &[u8], i| a.get(i).copied().unwrap_or(OPEN);
-                        if (!horizontal
+                        if (axes[2]
+                            && !horizontal
                             && s.op != "lateral"
                             && (touches(at(src, z + 1)) || z > 0 && touches(at(src, z - 1))))
                             || near.clone().any(|other| touches(at(other, z)))
@@ -230,7 +239,7 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
             last = Some((k, *out));
         }
         v.stacks = dest.cols;
-        if !changed {
+        if !changed && cubic {
             break;
         }
     }

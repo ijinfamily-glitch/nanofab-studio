@@ -17,11 +17,17 @@ impl Plane {
         let [a, b, x, y] = self.ab.unwrap();
         (a.abs_diff(x) as f32).hypot(b.abs_diff(y) as f32)
     }
-    pub fn pitch(&self) -> f32 {
-        if self.ab.is_some() {
-            self.length().max(1.) / self.length().ceil().max(1.)
+    pub fn spacing(&self, v: &Volume) -> [f32; 2] {
+        let [x, y, z] = v.pitch;
+        if let Some([a, b, c, d]) = self.ab {
+            let length = (a.abs_diff(c) as f32 * x).hypot(b.abs_diff(d) as f32 * y);
+            [length.max(x.min(y)) / self.length().ceil().max(1.), z]
         } else {
-            1.
+            match self.s.axis {
+                0 => [y, z],
+                1 => [x, z],
+                _ => [x, y],
+            }
         }
     }
     pub fn xyz(&self, x: usize, z: usize) -> [usize; 3] {
@@ -59,8 +65,8 @@ impl Plane {
         }
         (
             m,
-            (r - l) as f32 * v.unit * self.pitch(),
-            (t - b) as f32 * v.unit,
+            (r - l) as f32 * self.spacing(v)[0],
+            (t - b) as f32 * self.spacing(v)[1],
         )
     }
 }
@@ -96,7 +102,7 @@ pub fn opening(v: &Volume, x: usize, y: usize) -> Option<Opening> {
         if l == 0 || r == v.w {
             None
         } else {
-            Some((r - l) as f32 * v.unit)
+            Some((r - l) as f32 * v.pitch[0])
         }
     };
     let top = (bottom..height).rev().find(|&z| width(z).is_some())?;

@@ -813,3 +813,185 @@ fn bundled_inspection_reports_only_the_joined_pair() {
     assert_eq!(rows[0].hole.as_ref().unwrap().cd, [120., 130., 120.]);
     assert_eq!(rows[2].hole.as_ref().unwrap().cd, [65., 75., 65.]);
 }
+
+#[test]
+fn physical_pitch_preserves_masks_and_dimensions() {
+    let p = example(3);
+    let q = p.regrid([1., 0.5, 0.1]).unwrap();
+    assert_eq!(q.version, 2);
+    assert_eq!((q.die.w, q.die.d, q.die.unit), (500, 780, 0.5));
+    let restored: Project = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    assert_eq!(restored.resampled(2.5).unwrap(), p);
+    let v = run(&q);
+    assert_eq!((v.height(), v.col(50, 150).len()), (1800, 650));
+    let a = crate::audit::holes(&v, &q.masks[0], 65.).unwrap();
+    assert_eq!(a.len(), 15);
+    assert!(a.iter().all(|f| !f.bad));
+    assert_eq!(v.position_nm(a[0].xyz), [50., 75., 65.]);
+    let cd = a[0].hole.as_ref().unwrap().cd;
+    assert!(cd.iter().all(|c| (c - 65.).abs() <= 1.));
+    let local = q.region_xyz([10, 60, 80, 180], [0.1, 0.1, 0.1]).unwrap();
+    let l = run(&local);
+    assert_eq!(l.col(400, 450).len(), 650);
+    assert_eq!(l.height(), 1800);
+    assert_eq!(
+        crate::audit::holes(&l, &local.masks[0], 65.).unwrap()[0]
+            .hole
+            .as_ref()
+            .unwrap()
+            .cd,
+        [65.; 3]
+    );
+}
+#[test]
+fn anisotropic_slices_and_both_renderers() {
+    let v = run(&sample().regrid([0.5, 1., 0.1]).unwrap());
+    for axis in 0..3 {
+        let s = Slice {
+            axis,
+            pos: 3,
+            hidden: 0,
+            cut: false,
+        };
+        let plane = crate::inspect::Plane { s, ab: None };
+        let (_, a, b) = plane.span(&v, 2, 2);
+        assert_eq!([a, b], if axis == 2 { [20., 20.] } else { [20., 10.] });
+        let diag = crate::inspect::Plane {
+            s,
+            ab: Some([0, 0, 32, 12]),
+        };
+        assert!((diag.span(&v, 1, 1).1 - 20.).abs() < 0.01);
+        for alpha in [100, 80] {
+            let m = Mesh::with_opacity(&v, s, [alpha; 20]).unwrap();
+            let (_, f) = render(
+                &v,
+                &m,
+                Camera {
+                    el: std::f32::consts::FRAC_PI_2,
+                    az: 0.,
+                    ..Default::default()
+                },
+                320,
+                320,
+                false,
+            );
+            let a = f.proj.project([0., 0., 100.]);
+            let b = f.proj.project([40., 20., 100.]);
+            assert!(((b[0] - a[0]).abs() - (b[1] - a[1]).abs()).abs() < 0.1);
+            let (p, k) = f.pick(0.5, 0.485).unwrap();
+            assert_eq!(k, 1);
+            assert!(
+                (p[0] - 20.).abs() < 0.25 && (p[1] - 10.).abs() < 0.25 && (p[2] - 100.).abs() < 0.5,
+                "{p:?}"
+            );
+        }
+    }
+}
+#[test]
+fn trillion_and_high_z_boundaries() {
+    let mut p = example(8);
+    assert_eq!(p.estimate().cells, 1_000_000_000_000);
+    assert!(p.validate().is_ok());
+    p.die.max_z += 0.1;
+    assert!(p.validate().is_err());
+    let mut p = sample().regrid([1., 0.5, 0.1]).unwrap();
+    p.die.max_z = 30000.;
+    p.steps[0].nm = 9999.9;
+    p.steps.push(Step::new("ald", 2, 0.3, -1));
+    let v = run(&p);
+    assert_eq!(v.height(), 100002);
+    p.steps[1].nm = 0.15;
+    assert!(p.validate().is_err());
+    p.steps[1].nm = 0.3;
+    p.die.pitch = Some([0., 0.5, 0.1]);
+    assert!(p.validate().is_err());
+}
+#[test]
+fn physical_etch_and_lateral_deposition() {
+    let mut p = sample().regrid([0.5, 1., 0.1]).unwrap();
+    p.steps.push(Step::new("deposit", 2, 10., -1));
+    let mut s = Step::new("etch", 2, 10., 0);
+    s.params.insert("arde".into(), 1.);
+    p.steps.push(s);
+    assert_eq!(run(&p).col(20, 10).len(), 150);
+    p.steps[2].params.clear();
+    p.steps[2].params.insert("bow".into(), 2.);
+    let v = run(&p);
+    assert_eq!(
+        (
+            v.at(6, 10, 150),
+            v.at(5, 10, 150),
+            v.at(20, 3, 150),
+            v.at(20, 2, 150)
+        ),
+        (0, 2, 0, 2)
+    );
+    p.steps.pop();
+    p.steps[1].mask = 0;
+    p.steps.push(Step::new("ald", 4, 1., -1));
+    let v = run(&p);
+    assert_eq!((v.col(20, 10).len(), v.col(0, 0).len()), (210, 110));
+    assert_eq!(
+        (
+            v.at(8, 9, 150),
+            v.at(7, 9, 150),
+            v.at(18, 4, 150),
+            v.at(18, 3, 150)
+        ),
+        (4, 0, 4, 0)
+    );
+}
+#[test]
+fn irregular_checkpoint_replay_and_local_patch() {
+    let mut p = example(9);
+    let mut e = Engine::default();
+    let v = e.run(&p, 16).unwrap();
+    assert!(v.stacks.len() > 3000);
+    for i in [15, 9, 7, 16] {
+        let cached = e.run(&p, i).unwrap();
+        let plain = Engine::default().run(&p, i).unwrap();
+        assert_eq!(cached.ids, plain.ids);
+        assert_eq!(cached.stacks, plain.stacks);
+    }
+    p.masks[15].circles[0][0] += 1.;
+    let patch = e.run(&p, 16).unwrap();
+    let plain = run(&p);
+    assert_eq!(patch.stats(), plain.stats());
+    for j in 0..plain.w * plain.d {
+        assert_eq!(
+            patch.stacks[patch.ids[j] as usize],
+            plain.stacks[plain.ids[j] as usize]
+        );
+    }
+}
+
+#[test]
+fn weighted_growth_matches_distance_in_nm() {
+    for pitch in [
+        [1., 0.5, 0.1],
+        [0.2, 0.5, 0.1],
+        [1., 1., 0.1],
+        [0.5, 1., 0.5],
+    ] {
+        let mut p = sample();
+        p.masks[0].rects = vec![[6, 6, 14, 14]];
+        p.steps.push(Step::new("deposit", 2, 5., 0));
+        p.steps.push(Step::new("ald", 4, 2., -1));
+        let v = run(&p.regrid(pitch).unwrap());
+        let [sx, sy, sz] = pitch.map(crate::grid::ticks);
+        for y in 0..v.d {
+            for x in 0..v.w {
+                let dx = (60 / sx)
+                    .saturating_sub(x)
+                    .max((x + 1).saturating_sub(140 / sx))
+                    * sx;
+                let dy = (60 / sy)
+                    .saturating_sub(y)
+                    .max((y + 1).saturating_sub(140 / sy))
+                    * sy;
+                let expected = if dx + dy <= 20 { 170 - dx - dy } else { 120 };
+                assert_eq!(v.col(x, y).len() * sz, expected, "{pitch:?} at {x} {y}");
+            }
+        }
+    }
+}

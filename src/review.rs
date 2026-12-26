@@ -10,10 +10,12 @@ struct Bookmark {
     pan: [f32; 2],
     dims: [usize; 2],
     unit: f32,
+    #[serde(default)]
+    pitch: Option<[f32; 3]>,
 }
 #[derive(Default)]
 pub(super) struct Review {
-    pub dims: Option<(usize, usize, f32)>,
+    pub dims: Option<(usize, usize, [f32; 3])>,
     pub findings: Vec<Finding>,
     pub marker: Option<[usize; 3]>,
     pub nets: Vec<Net>,
@@ -76,7 +78,7 @@ impl Studio {
                     if ui
                         .add_sized(
                             [ui.available_width() - 4., 66.],
-                            Button::new(RichText::new(f.text(v.unit)).size(12.).color(color))
+                            Button::new(RichText::new(f.text(v)).size(12.).color(color))
                                 .corner_radius(6),
                         )
                         .clicked()
@@ -92,7 +94,7 @@ impl Studio {
                     "\u{feff}X_nm,Y_nm,Z_nm,status,top_nm,mid_nm,bottom_nm,depth_nm,angle_deg\n",
                 );
                 for f in rows {
-                    let [x, y, z] = f.xyz.map(|n| n as f32 * v.unit);
+                    let [x, y, z] = v.position_nm(f.xyz);
                     let _ = write!(out, "{x},{y},{z},{}", f.label);
                     if let Some(h) = &f.hole {
                         let [a, b, c] = h.cd;
@@ -208,6 +210,7 @@ impl Studio {
                     pan: self.section_pan.into(),
                     dims: [v.w, v.d],
                     unit: v.unit,
+                    pitch: Some(v.pitch),
                 });
                 changed = true;
             }
@@ -215,7 +218,7 @@ impl Studio {
             for (i, m) in marks.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let valid = m.dims == [v.w, v.d]
-                        && m.unit == v.unit
+                        && m.pitch.unwrap_or([m.unit; 3]) == v.pitch
                         && m.s.axis < 3
                         && m.ab.is_none_or(|[x, y, a, b]| {
                             (x, y) != (a, b) && x.max(a) < v.w && y.max(b) < v.d
@@ -307,7 +310,7 @@ impl Studio {
                 format!(
                     "{}  {} nm",
                     ["YZ", "XZ", "XY"][s.s.axis],
-                    s.s.pos as f32 * v.unit
+                    s.s.pos as f32 * v.pitch[s.s.axis]
                 )
             };
             Window::new(format!("단면 {}  ·  {name}", i + 1))
@@ -324,7 +327,8 @@ impl Studio {
                         ui.available_size().max(vec2(100., 70.)),
                         Sense::hover(),
                     );
-                    let extent = vec2(nx as f32 * s.pitch(), ny as f32);
+                    let [a, b] = s.spacing(v);
+                    let extent = vec2(nx as f32 * a, ny as f32 * b);
                     let r = Rect::from_center_size(
                         space.center(),
                         extent * (space.size() / extent).min_elem(),

@@ -12,10 +12,23 @@ pub struct Volume {
     pub w: usize,
     pub d: usize,
     pub unit: f32,
+    pub pitch: [f32; 3],
     pub ids: Vec<u32>,
     pub stacks: Vec<Vec<u8>>,
 }
 impl Volume {
+    pub fn position_nm(&self, p: [usize; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| (p[i] * crate::grid::ticks(self.pitch[i])) as f32 / 10.)
+    }
+    // A depth increment advances each face only when its axis has accumulated
+    // a cell. All directions share an iteration for a cubic grid.
+    pub fn layers(&self, n: usize) -> impl Iterator<Item = [bool; 3]> {
+        let t = self.pitch.map(crate::grid::ticks);
+        let count = t.map(|a| (n * t[2] + a / 2) / a);
+        let total = *count.iter().max().unwrap();
+        (1..=total).map(move |i| count.map(|c| i * c / total != (i - 1) * c / total))
+    }
+
     pub fn height(&self) -> usize {
         self.stacks.iter().map(Vec::len).max().unwrap_or(0)
     }
@@ -47,7 +60,8 @@ impl Volume {
         Self {
             w: d.w,
             d: d.d,
-            unit: d.unit,
+            unit: d.axes()[2],
+            pitch: d.axes(),
             ids: vec![0; d.w * d.d],
             stacks: vec![vec![]],
         }
@@ -57,10 +71,10 @@ impl Volume {
             return Ok(());
         }
         let op = s.op.as_str();
-        let n = (s.nm / self.unit) as usize;
+        let n = (s.nm / self.unit).round() as usize;
         let mask = pattern(p, s);
         crate::runtime::check()?;
-        let max = (p.die.max_z / self.unit) as usize;
+        let max = (p.die.max_z / self.unit).round() as usize;
         let side = match op {
             "ald" | "coat" | "metal" | "spacer" | "wet" | "release" | "strip" | "lateral" => n,
             "cvd" | "pvd" => (n as f32 * s.param("side", if op == "cvd" { 60. } else { 10. })
@@ -139,36 +153,44 @@ impl Volume {
         s: &Step,
         n: usize,
         mask: &[bool],
-        width: Option<&[u16]>,
+        width: Option<&[u32]>,
     ) -> Result<(), String> {
         let w = self.w;
-        let mut dist: Vec<u16> = self
+        let [sx, sy, sz] = self.pitch.map(crate::grid::ticks).map(|n| n as u32);
+        let mut dist: Vec<u32> = self
             .ids
             .iter()
             .enumerate()
             .map(|(i, &k)| {
                 let top = self.stacks[k as usize].last().copied().unwrap_or(0);
                 if (mask.is_empty() || mask[i]) && top == s.mat {
-                    u16::MAX
+                    u32::MAX
                 } else {
                     0
                 }
             })
             .collect();
+        let advance = |a: u32, step: u32| {
+            if a == 0 {
+                step
+            } else {
+                a.saturating_add(2 * step)
+            }
+        };
         for i in 0..dist.len() {
             if i >= w {
-                dist[i] = dist[i].min(dist[i - w].saturating_add(1))
+                dist[i] = dist[i].min(advance(dist[i - w], sy))
             }
             if i % w > 0 {
-                dist[i] = dist[i].min(dist[i - 1].saturating_add(1))
+                dist[i] = dist[i].min(advance(dist[i - 1], sx))
             }
         }
         for i in (0..dist.len()).rev() {
             if i + w < dist.len() {
-                dist[i] = dist[i].min(dist[i + w].saturating_add(1))
+                dist[i] = dist[i].min(advance(dist[i + w], sy))
             }
             if i % w + 1 < w {
-                dist[i] = dist[i].min(dist[i + 1].saturating_add(1))
+                dist[i] = dist[i].min(advance(dist[i + 1], sx))
             }
         }
         let slope = s.param("angle", 90.).to_radians().tan();
@@ -182,11 +204,12 @@ impl Volume {
             let depth = if dist[i] == 0 {
                 n
             } else {
-                n.min(((dist[i] as f32 - 0.5) * slope).round() as usize)
+                n.min((dist[i] as f32 / (2 * sz) as f32 * slope).round() as usize)
             };
             let depth = if let Some(cd) = width.map(|a| a[i]).filter(|&v| v > 0) {
                 depth.min(
-                    (n as f32 / (1. + s.param("arde", 0.) * n as f32 / cd as f32)).round() as usize,
+                    (n as f32 / (1. + s.param("arde", 0.) * n as f32 * sz as f32 / cd as f32))
+                        .round() as usize,
                 )
             } else {
                 depth
@@ -211,45 +234,78 @@ impl Volume {
         self.stacks = unpack(lookup);
         Ok(())
     }
-    // On continuous stacks a six-neighbour dilation grows exactly to the
-    // highest adjacent column or one cell above the old top, whichever is higher.
+    // Weighted six-neighbour growth on continuous columns. At distance t,
+    // the best wall can arrive vertically or from a neighbour at t - pitch.
+    // Store only the layers still needed. Heights are in tenths of a nm.
     fn grow(&mut self, m: u8, n: usize, mask: &[bool], max: usize) -> Result<(), String> {
-        let mut heights: Vec<u16> = self
+        let [x, y, z] = self.pitch.map(crate::grid::ticks);
+        let distance = n * z;
+        let quantum = crate::grid::ticks(crate::grid::mask_pitch(self.pitch));
+        let rounds = distance / quantum;
+        let [dx, dy] = [x, y].map(|d| d / quantum);
+        let span = [dx, dy]
+            .into_iter()
+            .filter(|&s| s <= rounds)
+            .max()
+            .unwrap_or(1);
+        if (span + 1) * self.ids.len() * 4 > 4_000_000_000 {
+            return Err("등각 성장의 작업 메모리 한도 초과 · XY 피치 차이나 ROI를 줄이세요".into());
+        }
+        let top: Vec<u32> = self
             .ids
             .par_iter()
-            .map(|&id| self.stacks[id as usize].len() as u16)
+            .map(|&id| (self.stacks[id as usize].len() * z) as u32)
             .collect();
-        let mut tmp = heights.clone();
-        for _ in 0..n {
+        let mut history = std::collections::VecDeque::from([top]);
+        let mut tmp = vec![0; self.ids.len()];
+        for k in 1..=rounds {
             crate::runtime::check()?;
-            tmp.par_iter_mut().enumerate().for_each(|(i, z)| {
-                let current = heights[i];
+            let current = history.back().unwrap();
+            let from_x = (k >= dx).then(|| &history[history.len() - dx]);
+            let from_y = (k >= dy).then(|| &history[history.len() - dy]);
+            tmp.par_iter_mut().enumerate().for_each(|(i, out)| {
+                let here = current[i];
                 if !mask.is_empty() && !mask[i] {
-                    *z = current;
+                    *out = here;
                     return;
                 }
-                let mut hi = if current == 0 {
-                    0
-                } else {
-                    current.saturating_add(1)
-                };
-                if i >= self.w {
-                    hi = hi.max(heights[i - self.w])
+                let mut best = if here == 0 { 0 } else { here + quantum as u32 };
+                if let Some(a) = from_y {
+                    if i >= self.w {
+                        best = best.max(a[i - self.w]);
+                    }
+                    if i + self.w < a.len() {
+                        best = best.max(a[i + self.w]);
+                    }
                 }
-                if i + self.w < heights.len() {
-                    hi = hi.max(heights[i + self.w])
+                if let Some(a) = from_x {
+                    if !i.is_multiple_of(self.w) {
+                        best = best.max(a[i - 1]);
+                    }
+                    if i % self.w + 1 < self.w {
+                        best = best.max(a[i + 1]);
+                    }
                 }
-                if i % self.w > 0 {
-                    hi = hi.max(heights[i - 1])
-                }
-                if i % self.w + 1 < self.w {
-                    hi = hi.max(heights[i + 1])
-                }
-                *z = hi;
+                *out = best;
             });
-            std::mem::swap(&mut tmp, &mut heights);
+            history.push_back(tmp);
+            tmp = if history.len() > span {
+                history.pop_front().unwrap()
+            } else {
+                vec![0; self.ids.len()]
+            };
         }
         drop(tmp);
+        let mut heights = history.pop_back().unwrap();
+        drop(history);
+        for (i, h) in heights.iter_mut().enumerate() {
+            let rem = if *h > 0 && (mask.is_empty() || mask[i]) {
+                distance % quantum
+            } else {
+                0
+            };
+            *h = ((*h as usize + rem + z / 2) / z) as u32;
+        }
         let mut table = HashMap::new();
         let mut lookup = HashMap::new();
         let mut bytes = 0;
@@ -289,7 +345,7 @@ impl Volume {
             return self.grow(s.mat, n, mask, max);
         }
         let h = self.height() + if grow { n } else { 0 } + 1;
-        if op == "strip" || h * self.ids.len() > MAX_SURFACE_CELLS {
+        if self.pitch != [self.unit; 3] || op == "strip" || h * self.ids.len() > MAX_SURFACE_CELLS {
             return crate::compressed::apply(self, s, n, mask, max);
         }
         let mut a = vec![0u8; h * self.ids.len()];
@@ -469,10 +525,11 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
         s.param("dy", 0.) / d.unit,
         s.param("bias", 0.) / d.unit / 2.,
     );
+    let [sx, sy] = d.strides().map(|n| n as f32);
     let mark = |v: f32, n: usize| (v - 0.5).ceil().clamp(0., n as f32) as usize;
     let mut row = |y: usize, l: f32, b: f32| {
-        let start = mark(l + dx, d.w);
-        let end = mark(b + dx, d.w);
+        let start = mark((l + dx) / sx, d.w);
+        let end = mark((b + dx) / sx, d.w);
         if end > start {
             a[y * d.w + start..y * d.w + end].fill(!s.invert)
         }
@@ -481,11 +538,11 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
         if crate::runtime::check().is_err() {
             break;
         }
-        for y in mark(t as f32 + dy - r, d.d)..mark(e as f32 + dy + r, d.d) {
+        for y in mark((t as f32 + dy - r) / sy, d.d)..mark((e as f32 + dy + r) / sy, d.d) {
             let radius = (s.param("corner", 0.) / d.unit)
                 .min((b - l).min(e - t) as f32 / 2. + r)
                 .max(0.);
-            let local = y as f32 + 0.5 - dy;
+            let local = (y as f32 + 0.5) * sy - dy;
             let q = (t as f32 - r + radius - local)
                 .max(local - (e as f32 + r - radius))
                 .max(0.);
@@ -498,8 +555,8 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
             break;
         }
         let rad = rad + r;
-        for j in mark(y + dy - rad, d.d)..mark(y + dy + rad, d.d) {
-            let hw = (rad * rad - (j as f32 + 0.5 - y - dy).powi(2))
+        for j in mark((y + dy - rad) / sy, d.d)..mark((y + dy + rad) / sy, d.d) {
+            let hw = (rad * rad - ((j as f32 + 0.5) * sy - y - dy).powi(2))
                 .max(0.)
                 .sqrt();
             row(j, x - hw, x + hw)
@@ -511,8 +568,8 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
             break;
         }
         let [_, b, _, t] = path.bounds();
-        for j in mark(b + dy - r.max(0.), d.d)..mark(t + dy + r.max(0.), d.d) {
-            path.spans(j as f32 + 0.5 - dy, r, &mut spans);
+        for j in mark((b + dy - r.max(0.)) / sy, d.d)..mark((t + dy + r.max(0.)) / sy, d.d) {
+            path.spans((j as f32 + 0.5) * sy - dy, r, &mut spans);
             for &(x0, x1) in &spans {
                 row(j, x0, x1);
             }
@@ -528,7 +585,7 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
     match op {
         "stack" => {
             let b = s.param("secondMat", 7.) as u8;
-            let thick = (s.param("secondNm", 10.) / u) as usize;
+            let thick = (s.param("secondNm", 10.) / u).round() as usize;
             for _ in 0..s.param("cycles", 2.) as usize {
                 c.resize(c.len() + n, m);
                 c.resize(c.len() + thick, b)
@@ -643,12 +700,121 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
         _ => unreachable!(),
     }
 }
+// The active workspace needs O(1) indexed reads. Intermediate checkpoints can
+// instead use a constant, runs, or narrow dictionary keys depending on entropy.
+enum Keys {
+    Direct,
+    Solid(u32),
+    Runs(Vec<(u32, u32)>),
+    Byte(Vec<u8>),
+    Short(Vec<u16>),
+}
+struct Checkpoint {
+    v: Arc<Volume>,
+    keys: Keys,
+}
+impl Checkpoint {
+    fn live(v: Arc<Volume>) -> Self {
+        Self {
+            v,
+            keys: Keys::Direct,
+        }
+    }
+    fn save(v: &Volume) -> Self {
+        if v.ids.len() < 65536 {
+            return Self::live(Arc::new(v.clone()));
+        }
+        let keys = if v.stacks.len() == 1 {
+            Keys::Solid(0)
+        } else {
+            let mut runs = Vec::new();
+            // Stop early on irregular patterns; prefer a predictable byte map.
+            let max_runs = (v.ids.len() / 16).min(500_000);
+            let mut id = v.ids[0];
+            let mut len = 0;
+            for &x in &v.ids {
+                if id != x {
+                    runs.push((id, len));
+                    if runs.len() >= max_runs {
+                        break;
+                    }
+                    id = x;
+                    len = 0;
+                }
+                len += 1;
+            }
+            if runs.len() < max_runs {
+                runs.push((id, len));
+                Keys::Runs(runs)
+            } else if v.stacks.len() <= 256 {
+                Keys::Byte(v.ids.iter().map(|&x| x as u8).collect())
+            } else if v.stacks.len() <= 65536 {
+                Keys::Short(v.ids.iter().map(|&x| x as u16).collect())
+            } else {
+                return Self::live(Arc::new(v.clone()));
+            }
+        };
+        Self {
+            v: Arc::new(Volume {
+                ids: Vec::new(),
+                stacks: v.stacks.clone(),
+                w: v.w,
+                d: v.d,
+                unit: v.unit,
+                pitch: v.pitch,
+            }),
+            keys,
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.v.bytes()
+            + match &self.keys {
+                Keys::Direct | Keys::Solid(_) => 0,
+                Keys::Runs(a) => 8 * a.capacity(),
+                Keys::Byte(a) => a.capacity(),
+                Keys::Short(a) => 2 * a.capacity(),
+            }
+    }
+    fn restore(&self) -> Arc<Volume> {
+        let n = self.v.w * self.v.d;
+        let ids = match &self.keys {
+            Keys::Direct => return self.v.clone(),
+            Keys::Solid(id) => vec![*id; n],
+            Keys::Runs(runs) => {
+                let mut ids = Vec::with_capacity(n);
+                for &(id, count) in runs {
+                    ids.resize(ids.len() + count as usize, id);
+                }
+                ids
+            }
+            Keys::Byte(a) => a.iter().map(|&x| u32::from(x)).collect(),
+            Keys::Short(a) => a.iter().map(|&x| u32::from(x)).collect(),
+        };
+        debug_assert_eq!(ids.len(), n);
+        Arc::new(Volume {
+            ids,
+            ..(*self.v).clone()
+        })
+    }
+}
 #[derive(Default)]
 pub struct Engine {
     prev: Option<Project>,
-    cache: Vec<(usize, Arc<Volume>)>,
+    cache: Vec<(usize, Checkpoint)>,
 }
 impl Engine {
+    fn cache(&mut self, i: usize, entry: Checkpoint) {
+        let cost = entry.bytes();
+        while !self.cache.is_empty()
+            && (self.cache.len() >= 16
+                || self.cache.iter().map(|(_, v)| v.bytes()).sum::<usize>() + cost
+                    > 512 * 1024 * 1024)
+        {
+            self.cache.remove(0);
+        }
+        self.cache.push((i, entry));
+    }
+
     pub fn run(&mut self, p: &Project, end: usize) -> Result<Arc<Volume>, String> {
         crate::runtime::check()?;
         p.validate()?;
@@ -675,10 +841,10 @@ impl Engine {
                 self.cache
                     .iter()
                     .find(|(i, _)| *i == index)
-                    .map(|(_, v)| v.as_ref())
+                    .map(|(_, v)| v.restore())
             };
             get(same - 1).zip(get(end)).and_then(|(base, prior)| {
-                patch_columns(self.prev.as_ref()?, p, same, end, base, prior)
+                patch_columns(self.prev.as_ref()?, p, same, end, &base, &prior)
             })
         } else {
             None
@@ -688,15 +854,7 @@ impl Engine {
         self.prev = Some(p.clone());
         if let Some(v) = patched {
             let v = Arc::new(v);
-            self.cache
-                .retain(|(_, c)| c.bytes() + v.bytes() <= 512 * 1024 * 1024);
-            while !self.cache.is_empty()
-                && self.cache.iter().map(|(_, c)| c.bytes()).sum::<usize>() + v.bytes()
-                    > 512 * 1024 * 1024
-            {
-                self.cache.remove(0);
-            }
-            self.cache.push((end, v.clone()));
+            self.cache(end, Checkpoint::live(v.clone()));
             return Ok(v);
         }
         let (start, mut v) = match self
@@ -705,8 +863,8 @@ impl Engine {
             .filter(|(i, _)| *i <= end)
             .max_by_key(|(i, _)| i)
         {
-            Some((i, a)) if *i == end => return Ok(a.clone()),
-            Some((i, a)) => (*i + 1, (**a).clone()),
+            Some((i, a)) if *i == end => return Ok(a.restore()),
+            Some((i, a)) => (*i + 1, Arc::unwrap_or_clone(a.restore())),
             None => (0, Volume::new(&p.die)),
         };
         for i in start..=end {
@@ -717,19 +875,12 @@ impl Engine {
                 || (i + 1 == end && v.bytes() <= 64 * 1024 * 1024)
                 || v.bytes() <= 4_000_000 && end - i < 12
             {
-                while !self.cache.is_empty()
-                    && (self.cache.len() >= 16
-                        || self.cache.iter().map(|(_, v)| v.bytes()).sum::<usize>() + v.bytes()
-                            > 512 * 1024 * 1024)
-                {
-                    self.cache.remove(0);
-                }
                 if i == end {
                     let v = Arc::new(v);
-                    self.cache.push((i, v.clone()));
+                    self.cache(i, Checkpoint::live(v.clone()));
                     return Ok(v);
                 }
-                self.cache.push((i, Arc::new(v.clone())));
+                self.cache(i, Checkpoint::save(&v));
             }
         }
         unreachable!()
@@ -836,10 +987,17 @@ fn patch_columns(
             }
             let mut col = cols[*id].clone();
             if key.1 {
-                modify(&mut col, s, (s.nm / input.unit) as usize, 0, 0, input.unit);
+                modify(
+                    &mut col,
+                    s,
+                    (s.nm / input.unit).round() as usize,
+                    0,
+                    0,
+                    input.unit,
+                );
                 trim(&mut col)
             }
-            if col.len() > (p.die.max_z / input.unit) as usize {
+            if col.len() > (p.die.max_z / input.unit).round() as usize {
                 return None;
             }
             *id = intern(&mut lookup, &col, &mut bytes).ok()? as usize;
@@ -866,4 +1024,24 @@ fn patch_columns(
     }
     v.stacks = unpack(lookup);
     Some(v)
+}
+
+#[test]
+fn checkpoint_formats_restore_exactly() {
+    let mut v = Volume::new(&Die {
+        w: 400,
+        d: 200,
+        ..Default::default()
+    });
+    for (n, period) in [(1, 1), (2, 200), (64, 1), (300, 1)] {
+        v.stacks = (0..n).map(|i| vec![1; i + 1]).collect();
+        for (i, id) in v.ids.iter_mut().enumerate() {
+            *id = ((i / period) % n) as u32;
+        }
+        let saved = Checkpoint::save(&v);
+        assert!(saved.bytes() < v.bytes());
+        let restored = saved.restore();
+        assert_eq!(restored.ids, v.ids);
+        assert_eq!(restored.stacks, v.stacks);
+    }
 }

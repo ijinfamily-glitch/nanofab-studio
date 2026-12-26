@@ -301,7 +301,8 @@ impl Editor {
         } else {
             Tool::Select
         };
-        let pitch = vec2((p.die.w / 6).max(1) as f32, (p.die.d / 5).max(1) as f32);
+        let layout = p.die.layout();
+        let pitch = vec2((layout.w / 6).max(1) as f32, (layout.d / 5).max(1) as f32);
         Self {
             options: Default::default(),
             masks,
@@ -316,7 +317,7 @@ impl Editor {
             pitch,
             cols: 3,
             rows: 2,
-            wire: (p.die.w.min(p.die.d) / 24).max(1) as f32,
+            wire: (layout.w.min(layout.d) / 24).max(1) as f32,
             zoom: 1.,
             pan: Vec2::ZERO,
             grid: true,
@@ -1416,7 +1417,7 @@ impl Editor {
         });
     }
     pub(super) fn show(&mut self, ctx: &Context, p: &Project, step: usize) -> Outcome {
-        let d = &p.die;
+        let d = &p.die.layout();
         let mut action = Outcome::Editing;
         let size = (ctx.screen_rect().size() - vec2(64., 68.)).min(vec2(1280., 850.));
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));

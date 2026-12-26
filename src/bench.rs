@@ -11,20 +11,29 @@ pub fn run() -> String {
         std::env::consts::ARCH,
         rayon::current_num_threads()
     );
-    for index in 0..7 {
+    for index in 0..9 {
         let p = example(if index >= 4 { index + 1 } else { index });
         let start = Instant::now();
         let mut engine = Engine::default();
         let v = engine.run(&p, p.steps.len() - 1).unwrap();
         let calc = start.elapsed().as_secs_f64() * 1000.;
-        if index >= 4 {
+        if index == 7 {
+            assert_eq!(v.w * v.d * v.height(), 1_000_000_000_000);
+            for &[x, y, _] in &p.masks[0].circles {
+                assert_eq!(v.col(x as usize, y as usize).len(), 1000);
+            }
+        } else if (4..7).contains(&index) {
             assert_eq!(v.col(128, 128).len(), 100);
             assert_eq!(v.height(), 100 + p.steps[2].nm as usize);
         }
         let start = Instant::now();
         let s = Slice {
             axis: 1,
-            pos: if index >= 4 { 896 } else { v.d / 2 },
+            pos: match index {
+                4..=6 => 896,
+                7 => 7 * v.d / 16,
+                _ => v.d / 2,
+            },
             cut: true,
             hidden: 0,
         };
@@ -44,7 +53,7 @@ pub fn run() -> String {
             }
         }
         times.sort_by(f64::total_cmp);
-        report.push_str(&format!("{} | {} cells | {:.3} MiB stacks+IDs | {:.2} ms process | {} faces, {:.2} ms mesh | 900x450 CPU raster p50 {:.2} ms, p95 {:.2} ms\n",p.name,v.w*v.d*v.height(),v.bytes()as f64/1048576.,calc,mesh.len(),build,times[15],times[28]));
+        report.push_str(&format!("{} | {} stacks | {} cells | {:.3} MiB stacks+IDs | {:.2} ms process | {} faces, {:.2} ms mesh | 900x450 CPU raster p50 {:.2} ms, p95 {:.2} ms\n",p.name,v.stacks.len(),v.w*v.d*v.height(),v.bytes()as f64/1048576.,calc,mesh.len(),build,times[15],times[28]));
     }
     report
 }

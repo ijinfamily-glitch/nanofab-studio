@@ -136,7 +136,10 @@ pub struct Die {
     pub w: usize,
     #[serde(rename = "D")]
     pub d: usize,
+    // Masks use a square drawing grid. Simulation cells can have different pitches.
     pub unit: f32,
+    #[serde(rename = "pitchXYZ", skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<[f32; 3]>,
     #[serde(rename = "maxZ")]
     pub max_z: f32,
     #[serde(flatten)]
@@ -148,6 +151,7 @@ impl Default for Die {
             w: 160,
             d: 120,
             unit: 5.,
+            pitch: None,
             max_z: 900.,
             extra: Extra::new(),
         }
@@ -167,23 +171,28 @@ pub struct Project {
 impl Project {
     pub fn validate(&self) -> Result<(), String> {
         let d = &self.die;
+        let axes = d.axes();
+        let z = axes[2];
         if self.name.trim().is_empty() {
             return Err("프로젝트 이름을 입력하세요".into());
         }
-        if self.version != 1
+        if self.version != if d.pitch.is_some() { 2 } else { 1 }
             || self.steps.is_empty()
             || self.steps.len() > 1024
             || self.masks.len() > 320
             || !(2..=10000).contains(&d.w)
             || !(2..=10000).contains(&d.d)
-            || ![0.5, 1., 2.5, 5.].contains(&d.unit)
+            || !axes.iter().all(|u| crate::grid::UNITS.contains(u))
+            || d.unit != crate::grid::mask_pitch(axes)
             || !(1.0..=30000.).contains(&d.max_z)
-            || d.max_z % d.unit != 0.
-            || d.w * d.d * (d.max_z / d.unit) as usize > 200_000_000_000
+            || !crate::grid::aligned(d.max_z, z)
+            || d.cells() > crate::grid::MAX_CELLS
         {
             return Err("격자·공정 개수 또는 프로젝트 버전을 확인하세요".into());
         }
+        let layout = d.layout();
         for m in &self.masks {
+            let d = &layout;
             if m.name.trim().is_empty()
                 || m.rects.len() + m.circles.len() + m.paths.len() > 4096
                 || m.paths.iter().map(|a| a.points.len()).sum::<usize>() > 65536
@@ -235,7 +244,7 @@ impl Project {
                 || (!has_mask(op) && s.mask >= 0)
                 || s.nm < 0.
                 || s.nm > if op == "multi" { 30000. } else { 10000. }
-                || s.nm % d.unit != 0.
+                || !crate::grid::aligned(s.nm, z)
                 || (has_nm(op) && s.nm == 0. && op != "cmp")
                 || fixed_mat(op).is_some_and(|m| m != s.mat)
             {
@@ -270,7 +279,7 @@ impl Project {
                         op == "stack" && (1.0..=19.).contains(v) && v.fract() == 0. && *v != 14.
                     }
                     "secondNm" => {
-                        op == "stack" && (d.unit..=10000.).contains(v) && v % d.unit == 0.
+                        op == "stack" && (z..=10000.).contains(v) && crate::grid::aligned(*v, z)
                     }
                     "cycles" => op == "stack" && (1.0..=4096.).contains(v) && v.fract() == 0.,
                     "seconds" => op == "multi" && (0.01..=36000.).contains(v),
@@ -306,6 +315,8 @@ pub const EXAMPLES: &[&str] = &[
     "3D NAND · 256단",
     "3D NAND · 512단",
     "3D NAND · 1024단",
+    "1조 복셀 · 정밀 적층",
+    "비반복 · 16 masks",
 ];
 pub fn example(index: usize) -> Project {
     let mut p = Project {
@@ -430,6 +441,23 @@ pub fn example(index: usize) -> Project {
                 p.steps[5].params.insert("prRatio".into(), 5.);
             }
         }
+        9 => return irregular(),
+        8 => {
+            p = example(5);
+            p.name = EXAMPLES[8].into();
+            p.version = 2;
+            p.die.w = 4000;
+            p.die.d = 2500;
+            p.die.max_z = 10000.;
+            p.die.pitch = Some([1., 1., 0.1]);
+            p.steps[1].params.insert("cycles".into(), 495.);
+            p.steps[2].nm = 9900.;
+            p.steps[2].rates = BTreeMap::from([("2".into(), 9900.), ("7".into(), 9900.)]);
+            for (i, c) in p.masks[0].circles.iter_mut().enumerate() {
+                c[0] = ((2 * (i % 8) + 1) * p.die.w / 16) as f32;
+                c[1] = ((2 * (i / 8) + 1) * p.die.d / 16) as f32;
+            }
+        }
         5..=7 => {
             let cycles = [256., 512., 1024.][index - 5];
             let depth = cycles * 20.;
@@ -465,6 +493,40 @@ pub fn example(index: usize) -> Project {
             p.steps.push(multi);
         }
         _ => {}
+    }
+    p
+}
+// A reproducible nonperiodic load with overlapping resist-free patterns.
+// Keep this separate from the repeated-stack benchmark in reported results.
+fn irregular() -> Project {
+    let mut p = example(4);
+    p.name = "비반복 · 16 masks".into();
+    p.die.w = 768;
+    p.die.d = 640;
+    p.die.unit = 1.;
+    p.die.max_z = 512.;
+    let mut seed = 14u32;
+    let mut rand = |m| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) % m
+    };
+    for i in 0..16 {
+        let mut mask = Mask {
+            name: format!("M{i}"),
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            let r = (8 + rand(38)) as f32;
+            mask.circles
+                .push([46. + rand(676) as f32, 46. + rand(548) as f32, r]);
+        }
+        p.masks.push(mask);
+        p.steps.push(Step::new(
+            "deposit",
+            if i % 2 == 0 { 2 } else { 7 },
+            (5 + i) as f32,
+            i,
+        ));
     }
     p
 }

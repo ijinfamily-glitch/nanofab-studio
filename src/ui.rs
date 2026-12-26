@@ -3,6 +3,8 @@ use crate::inspect::Plane;
 mod batch;
 #[path = "editor.rs"]
 mod editor;
+#[path = "focus.rs"]
+mod focus;
 #[path = "review.rs"]
 mod review;
 #[path = "tools.rs"]
@@ -159,7 +161,8 @@ fn style(ctx: &Context) {
     }
     ctx.set_style(s)
 }
-type Reply = (u64, Result<Arc<Volume>, String>, f32);
+type Computed = Result<Arc<Volume>, String>;
+type Reply = (u64, Computed, f32, Option<Computed>);
 type Snapshot = (Project, usize);
 enum Action {
     Restore(Project),
@@ -167,7 +170,8 @@ enum Action {
     Exit,
 }
 type SectionKey = (Plane, bool, Vec2, Vec2, f32, [usize; 2]);
-type Inbox = Arc<Mutex<Option<(u64, Project, usize)>>>;
+type Job = (u64, Project, usize, Option<focus::Target>);
+type Inbox = Arc<Mutex<Option<Job>>>;
 struct Workspace {
     v: Arc<Volume>,
     stats: [u64; 20],
@@ -188,7 +192,8 @@ pub struct Studio {
     inspection_mask: usize,
     target: f32,
     roi: [usize; 4],
-    detail: f32,
+    detail: [f32; 3],
+    focus: focus::Focus,
     backup: Option<Instant>,
     recovered: bool,
     p: Project,
@@ -241,6 +246,7 @@ impl Studio {
         let wake = ctx.clone();
         std::thread::spawn(move || {
             let mut engine = Engine::default();
+            let mut local = Engine::default();
             while jobs.recv().is_ok() {
                 let Some(job) = next.lock().unwrap().take() else {
                     continue;
@@ -248,8 +254,18 @@ impl Studio {
                 let start = Instant::now();
                 crate::runtime::begin(signal.clone(), job.0);
                 let result = engine.run(&job.1, job.2);
+                let detail = if let Some((roi, axes)) = job.3 {
+                    result.as_ref().ok().map(|_| {
+                        job.1
+                            .region_xyz(roi, axes)
+                            .and_then(|q| local.run(&q, job.2))
+                    })
+                } else {
+                    local = Engine::default();
+                    None
+                };
                 if out
-                    .send((job.0, result, start.elapsed().as_secs_f32() * 1000.))
+                    .send((job.0, result, start.elapsed().as_secs_f32() * 1000., detail))
                     .is_err()
                 {
                     break;
@@ -272,7 +288,8 @@ impl Studio {
             inspection_mask: 0,
             target: p.steps[0].nm,
             roi: [0, 0, p.die.w, p.die.d],
-            detail: p.die.unit,
+            detail: p.die.axes(),
+            focus: Default::default(),
             backup: None,
             recovered: false,
             saved: p.clone(),
@@ -327,7 +344,7 @@ impl Studio {
         self.report.clear();
         self.review.clear();
         if self.reference.as_ref().is_some_and(|(v, _)| {
-            v.w != self.p.die.w || v.d != self.p.die.d || v.unit != self.p.die.unit
+            v.w != self.p.die.w || v.d != self.p.die.d || v.pitch != self.p.die.axes()
         }) {
             self.reference = None;
         }
@@ -343,7 +360,9 @@ impl Studio {
         self.pending = true;
         self.error.clear();
         self.points.clear();
-        *self.inbox.lock().unwrap() = Some((self.gen, self.p.clone(), self.index));
+        self.focus.refresh(&self.p);
+        *self.inbox.lock().unwrap() =
+            Some((self.gen, self.p.clone(), self.index, self.focus.target));
         if let Err(mpsc::TrySendError::Disconnected(())) = self.tx.try_send(()) {
             self.error = "계산 스레드 종료".into();
             self.pending = false
@@ -367,12 +386,15 @@ impl Studio {
                 self.recovered = true;
             }
             Action::Load(mut p) => {
+                self.focus = Default::default();
                 crate::recovery::identify(&mut p);
                 self.batch = Default::default();
                 self.index = p.steps.len() - 1;
                 self.slice = Slice {
                     axis: 1,
-                    pos: if p.name.starts_with("NAND ")
+                    pos: if p.name == EXAMPLES[8] {
+                        7 * p.die.d / 16
+                    } else if p.name.starts_with("NAND ")
                         && p.name.ends_with(" · 2048² XY")
                         && p.die.d > 896
                     {
@@ -561,16 +583,19 @@ impl Studio {
             self.last_size = ctx.screen_rect().size();
             self.scroll_to = true;
         }
-        while let Ok((id, result, ms)) = self.rx.try_recv() {
+        while let Ok((id, result, ms, detail)) = self.rx.try_recv() {
             if id != self.gen {
                 continue;
             }
             self.pending = false;
             self.ms = ms;
+            if self.focus.target.is_some() {
+                self.focus.data = detail;
+            }
             match result {
                 Ok(v) => {
                     self.slice.pos = self.slice.pos.min(self.slice.dims(&v)[self.slice.axis] - 1);
-                    let dims = (v.w, v.d, v.unit);
+                    let dims = (v.w, v.d, v.pitch);
                     if self.review.dims.is_some_and(|old| old != dims) {
                         self.review.dimensions_changed();
                     }
@@ -664,6 +689,7 @@ impl Studio {
             .show(ctx, |ui| self.center(ui));
         self.batch_dialog(ctx);
         self.comparisons(ctx);
+        self.focus_window(ctx);
         self.dialogs(ctx);
         if generation == self.gen && (before.0 != self.p || before.1 != self.index) {
             if before.0 != self.p {
@@ -818,8 +844,14 @@ impl Studio {
                         }
                     });
                     if button(ui, "격자", false).clicked() {
-                        self.roi = [0, 0, self.p.die.w, self.p.die.d];
-                        self.detail = self.p.die.unit;
+                        self.roi = if let Some([x, y, r, t]) = self.review.box_xy {
+                            [x, y, r - x, t - y]
+                        } else if let Some((roi, _)) = self.focus.target {
+                            roi
+                        } else {
+                            [0, 0, self.p.die.w, self.p.die.d]
+                        };
+                        self.detail = self.focus.target.map_or(self.p.die.axes(), |(_, a)| a);
                         self.grid = true
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -921,14 +953,14 @@ impl Studio {
                         } else {
                             "OS 제한 미적용"
                         },
-                        d.unit,
-                        d.w as f32 * d.unit,
-                        d.d as f32 * d.unit
+                        d.label(),
+                        d.w as f32 * d.axes()[0],
+                        d.d as f32 * d.axes()[1]
                     )));
                     if let Some(v) = &self.view {
                         ui.label(sub(format!(
                             "   /     높이 {} nm     /     구조 {:.2} MiB",
-                            v.v.height() as f32 * d.unit,
+                            (v.v.height() * crate::grid::ticks(v.v.unit)) as f32 / 10.,
                             v.v.bytes() as f32 / 1048576.
                         )))
                         .on_hover_text(
@@ -939,9 +971,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.3"
+                            "1.4"
                         } else {
-                            "NanoFab Studio    1.3"
+                            "NanoFab Studio    1.4"
                         }));
                     });
                 });
@@ -1153,7 +1185,7 @@ impl Studio {
                         let w = ui.available_width();
                         let idx = self.index;
                         let total = self.p.steps.len();
-                        let u = self.p.die.unit;
+                        let u = self.p.die.axes()[2];
                         let s = &mut self.p.steps[idx];
                         ui.horizontal(|ui| {
                             ui.label(sub(format!("단계 {:02}", idx + 1)));
@@ -1228,7 +1260,7 @@ impl Studio {
                                         )
                                         .changed()
                                     {
-                                        s.nm = (s.nm / u).round() * u
+                                        s.nm = crate::grid::snap(s.nm, u)
                                     }
                                 });
                             });
@@ -1265,7 +1297,8 @@ impl Studio {
                                     )
                                     .changed()
                                 {
-                                    s.params.insert("secondNm".into(), (thick / u).round() * u);
+                                    s.params
+                                        .insert("secondNm".into(), crate::grid::snap(thick, u));
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -1310,7 +1343,7 @@ impl Studio {
                                 });
                             if s.mask >= 0 {
                                 let m = &self.p.masks[s.mask as usize];
-                                let r = mask_canvas(ui, m, &self.p.die, 95.);
+                                let r = mask_canvas(ui, m, &self.p.die.layout(), 95.);
                                 if r.clicked() {
                                     self.mask = Some(s.mask as usize)
                                 }
@@ -1747,17 +1780,17 @@ impl Studio {
             ui.spacing_mut().slider_width = (ui.available_width() - 178.).clamp(43., 240.);
         }
         ui.add(Slider::new(&mut self.slice.pos, 0..=limit).show_value(false));
-        let mut val = self.slice.pos as f32 * v.unit;
+        let mut val = self.slice.pos as f32 * v.pitch[axis];
         if ui
             .add(
                 DragValue::new(&mut val)
-                    .speed(v.unit)
+                    .speed(v.pitch[axis])
                     .suffix(" nm")
-                    .range(0.0..=limit as f32 * v.unit),
+                    .range(0.0..=limit as f32 * v.pitch[axis]),
             )
             .changed()
         {
-            self.slice.pos = (val / v.unit).round() as usize
+            self.slice.pos = (val / v.pitch[axis]).round() as usize
         }
     }
     fn scene(&mut self, ui: &mut Ui, r: Rect, ws: &mut Workspace) {
@@ -1950,7 +1983,7 @@ impl Studio {
                     self.review.marker = Some(xyz);
                     self.slice.pos = xyz[self.slice.axis]
                 }
-                let [x, y, z] = xyz.map(|v| v as f32 * ws.v.unit);
+                let [x, y, z] = ws.v.position_nm(xyz);
                 txt(
                     &p,
                     r.left_top() + vec2(14., if self.mode == 1 { 52. } else { 9. }),
@@ -1972,7 +2005,8 @@ impl Studio {
             s: self.slice,
             ab: self.ab,
         };
-        let pitch = s.pitch();
+        let [du, dv] = s.spacing(v);
+        let pitch = du / dv;
         let (nx, mut ny) = s.size(v);
         if let Some((old, _)) = &self.reference {
             ny = ny.max(s.size(old).1)
@@ -2013,8 +2047,8 @@ impl Studio {
         let p = ui.painter();
         let plot = plot.intersect(img.expand(12.));
         let clipped = p.with_clip_rect(plot);
-        let step = nice(80. * v.unit / scale);
-        let interval = step / v.unit * scale;
+        let step = nice(80. * dv / scale);
+        let interval = step / dv * scale;
         let xmin = ((plot.left() - img.left()) / interval).ceil().max(0.) as usize;
         let xmax = ((plot.right().min(img.right()) - img.left()) / interval).round() as usize;
         let ymin = ((img.bottom() - plot.bottom()) / interval).ceil().max(0.) as usize;
@@ -2159,6 +2193,27 @@ impl Studio {
             }
         }
         let at = |a: [f32; 2]| img.left_bottom() + vec2(a[0] * pitch, -a[1]) * scale;
+        if let Some(([x, y, w, h], _)) = self.focus.target.filter(|_| s.ab.is_none()) {
+            let bounds = match s.s.axis {
+                0 if (x..x + w).contains(&s.s.pos) => Some([y, 0, y + h, ny]),
+                1 if (y..y + h).contains(&s.s.pos) => Some([x, 0, x + w, ny]),
+                2 => Some([x, y, x + w, y + h]),
+                _ => None,
+            };
+            if let Some([a, b, c, d]) = bounds {
+                let roi = Rect::from_two_pos(at([a as f32, b as f32]), at([c as f32, d as f32]));
+                clipped.rect_stroke(roi, 0, Stroke::new(1.6, BLUE), StrokeKind::Inside);
+                txt(
+                    &clipped,
+                    roi.left_top() + vec2(4., 4.),
+                    Align2::LEFT_TOP,
+                    "ROI",
+                    11.,
+                    true,
+                    BLUE,
+                );
+            }
+        }
         if let Some([x, y, z]) = self
             .review
             .marker
@@ -2175,13 +2230,13 @@ impl Studio {
             clipped.circle(at(a), 4., BLUE, Stroke::new(1.5, WHITE));
         }
         if let [a, b] = self.points.as_slice() {
-            let dist = (at(*a) - at(*b)) / scale * v.unit;
+            let dist = (at(*a) - at(*b)) / scale * dv;
             clipped.line_segment([at(*a), at(*b)], Stroke::new(2., INK));
             text = format!(
                 "거리 {:.2} nm     ·     가로 {} nm     세로 {} nm     ·     우클릭 초기화",
                 dist.length(),
-                (a[0] - b[0]).abs() * v.unit * pitch,
-                (a[1] - b[1]).abs() * v.unit
+                (a[0] - b[0]).abs() * dv * pitch,
+                (a[1] - b[1]).abs() * dv
             );
             if r.width() < 500. {
                 text = format!(
@@ -2217,16 +2272,9 @@ impl Studio {
             writeln!(f, "\u{feff}X_nm,Y_nm,Z_nm,material")?;
             for y in 0..ny {
                 for x in 0..nx {
-                    let [i, j, k] = plane.xyz(x, y);
+                    let [px, py, pz] = v.position_nm(plane.xyz(x, y));
                     let m = plane.raw(v, x, y);
-                    writeln!(
-                        f,
-                        "{},{},{},{}",
-                        i as f32 * v.unit,
-                        j as f32 * v.unit,
-                        k as f32 * v.unit,
-                        MAT[m as usize].0
-                    )?
+                    writeln!(f, "{},{},{},{}", px, py, pz, MAT[m as usize].0)?
                 }
             }
             f.flush()
@@ -2304,7 +2352,10 @@ impl Studio {
         }
         if self.grid {
             let modal = Modal::new("grid".into()).show(ctx, |ui| {
-                self.grid_panel(ui);
+                ui.set_max_height(ctx.screen_rect().height() - 72.);
+                ScrollArea::vertical()
+                    .max_height(ctx.screen_rect().height() - 72.)
+                    .show(ui, |ui| self.grid_panel(ui));
             });
             if modal.should_close() {
                 self.grid = false

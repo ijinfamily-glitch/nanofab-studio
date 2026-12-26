@@ -321,10 +321,11 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
     if !done || layers.is_empty() || layers.len() > 320 {
         return Err(BAD.into());
     }
-    let mut d = die.clone();
+    let [sx, sy] = die.strides();
+    let mut d = die.layout();
     d.w = d.w.max((hi[0] - lo[0] - 1e-7).ceil() as usize);
     d.d = d.d.max((hi[1] - lo[1] - 1e-7).ceil() as usize);
-    if d.w > 10000 || d.d > 10000 {
+    if d.w.div_ceil(sx) > 10000 || d.d.div_ceil(sy) > 10000 {
         return Err("GDS가 10,000칸을 초과합니다. 영역을 잘라 주세요".into());
     }
     let mut masks = vec![];
@@ -407,5 +408,13 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
         }
         masks.push(mask);
     }
-    Ok((d, masks, lo.map(|v| -v * die.unit as f64)))
+    Ok((
+        Die {
+            w: d.w.div_ceil(sx),
+            d: d.d.div_ceil(sy),
+            ..die.clone()
+        },
+        masks,
+        lo.map(|v| -v * die.unit as f64),
+    ))
 }

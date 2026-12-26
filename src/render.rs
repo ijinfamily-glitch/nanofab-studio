@@ -63,6 +63,7 @@ pub struct Mesh {
     slice: Slice,
     opacity: [u8; 20],
     faces: Vec<Face>,
+    stretch: V,
     lo: [f32; 3],
     hi: [f32; 3],
 }
@@ -108,6 +109,7 @@ impl Mesh {
             slice: s,
             opacity,
             faces: vec![],
+            stretch: vol.pitch.map(|a| a / vol.unit),
             lo: l.map(|x| x as f32),
             hi: h.map(|x| x as f32),
         };
@@ -337,6 +339,7 @@ fn add(a: V, b: V, t: f32) -> V {
 }
 #[derive(Clone, Copy)]
 pub struct Projection {
+    stretch: V,
     right: V,
     down: V,
     eye: V,
@@ -353,9 +356,16 @@ impl Projection {
         let eye = [sa * ce, -ca * ce, se];
         let extent = add(mesh.hi, mesh.lo, -1.);
         let center = add(mesh.lo, extent, 0.5);
-        let size = |v: V| dot(v.map(f32::abs), extent);
+        let stretch = mesh.stretch;
+        let size = |v: V| {
+            dot(
+                v.map(f32::abs),
+                std::array::from_fn(|i| extent[i] * stretch[i]),
+            )
+        };
         let scale = (w as f32 * 0.89 / size(right)).min(h as f32 * 0.88 / size(down)) * c.zoom;
         Self {
+            stretch,
             right,
             down,
             eye,
@@ -368,7 +378,7 @@ impl Projection {
         [self.right[i], self.down[i], self.eye[i]]
     }
     pub fn project(&self, p: V) -> V {
-        let a = add(p, self.center, -1.);
+        let a = std::array::from_fn(|i| (p[i] - self.center[i]) * self.stretch[i]);
         [
             self.offset[0] + dot(a, self.right) * self.scale,
             self.offset[1] + dot(a, self.down) * self.scale,
@@ -376,12 +386,13 @@ impl Projection {
         ]
     }
     fn inverse(&self, x: f32, y: f32, z: f32) -> V {
-        let a = add(self.center, self.right, (x - self.offset[0]) / self.scale);
-        add(
+        let a = add([0.; 3], self.right, (x - self.offset[0]) / self.scale);
+        let delta = add(
             add(a, self.down, (y - self.offset[1]) / self.scale),
             self.eye,
             (z - 0.01) / self.scale,
-        )
+        );
+        std::array::from_fn(|i| self.center[i] + delta[i] / self.stretch[i])
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -449,9 +460,9 @@ pub fn render(
             continue;
         }
         let a = p.project(f.p);
-        let b = add(a, p.direction(f.u), p.scale * f.a);
-        let c = add(b, p.direction(f.v), p.scale * f.b);
-        let d = add(a, p.direction(f.v), p.scale * f.b);
+        let b = add(a, p.direction(f.u), p.scale * f.a * p.stretch[f.u]);
+        let c = add(b, p.direction(f.v), p.scale * f.b * p.stretch[f.v]);
+        let d = add(a, p.direction(f.v), p.scale * f.b * p.stretch[f.v]);
         let points = [a, b, c, d];
         let min = (a[1].min(b[1]).min(c[1]).min(d[1]) - 0.5).ceil() as usize;
         let max = ((a[1].max(b[1]).max(c[1]).max(d[1]) - 0.5).ceil() as usize).min(h);
@@ -557,7 +568,7 @@ pub fn render(
         (-11, 9),
         (11, 9),
     ];
-    let footprint = add(mesh.hi, mesh.lo, -1.);
+    let footprint: V = std::array::from_fn(|i| (mesh.hi[i] - mesh.lo[i]) * mesh.stretch[i]);
     let bottom = p.project([p.center[0], p.center[1], mesh.lo[2]])[1];
     img.pixels
         .par_chunks_mut(w)

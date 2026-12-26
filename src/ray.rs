@@ -10,7 +10,13 @@ pub(super) fn trace(
 ) -> (ColorImage, Frame) {
     let mut img = ColorImage::new([w, h], Color32::from_rgb(246, 248, 252));
     let mut pixels = vec![Pixel::default(); w * h];
-    let dir = p.eye.map(|x| if x.abs() < 1e-6 { 0. } else { -x });
+    let dir: V = std::array::from_fn(|i| {
+        if p.eye[i].abs() < 1e-6 {
+            0.
+        } else {
+            -p.eye[i] / p.stretch[i]
+        }
+    });
     let inc = dir.map(|d| if d > 0. { 1isize } else { -1 });
     let step = dir.map(|d| 1. / d.abs());
     let shade = [0.84, 0.78, 0.96, 0.88, 0.65, 1.12];
