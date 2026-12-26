@@ -6,6 +6,7 @@ mod grid;
 mod inspect;
 mod limit;
 mod model;
+mod outline;
 mod platform;
 mod recovery;
 mod render;

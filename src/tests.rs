@@ -506,3 +506,101 @@ fn transparent_top_view_keeps_first_surface_pick() {
     let (_, f) = render(&v, &hidden, camera, 320, 240, false);
     assert_eq!(f.pick(0.5, 0.5).unwrap().1, 1);
 }
+
+#[test]
+fn polygon_wire_mask_roundtrip_and_crop() {
+    use crate::outline::Outline;
+    let mut p = sample();
+    p.masks[0].rects.clear();
+    p.masks[0].paths = vec![
+        Outline {
+            points: vec![[2., 2.], [10., 2.], [10., 5.], [5., 5.], [5., 9.], [2., 9.]],
+            width: 0.,
+        },
+        Outline {
+            points: vec![[12., 12.], [17., 12.], [17., 17.]],
+            width: 2.,
+        },
+    ];
+    p.steps.push(Step::new("deposit", 8, 2., 0));
+    let v = run(&p);
+    for (x, y, expected) in [
+        (3, 8, 8),
+        (9, 4, 8),
+        (6, 6, 0),
+        (11, 12, 8),
+        (14, 11, 8),
+        (15, 10, 0),
+        (17, 16, 8),
+        (17, 17, 8),
+        (16, 18, 0),
+    ] {
+        assert_eq!(v.at(x, y, 11), expected, "{x} {y}");
+    }
+    let saved = serde_json::to_vec(&p).unwrap();
+    let loaded: Project = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(loaded, p);
+    let fine = loaded.resampled(0.5).unwrap();
+    assert_eq!(fine.masks[0].paths[1].width, 4.);
+    assert_eq!(fine.resampled(1.).unwrap(), p);
+    let roi = run(&p.region([4, 4, 12, 11], 1.).unwrap());
+    for x in 0..12 {
+        for y in 0..11 {
+            assert_eq!(v.col(x + 4, y + 4), roi.col(x, y));
+        }
+    }
+    p.steps[1].params.insert("bias".into(), -2.);
+    assert_eq!(run(&p).at(14, 12, 11), 0);
+    p.steps[1].params.insert("bias".into(), 2.);
+    assert_eq!(run(&p).at(14, 10, 11), 8);
+    p.steps[1].params.insert("dx".into(), 2.);
+    assert_eq!(run(&p).at(2, 3, 11), 0);
+    p.steps[1].invert = true;
+    assert_eq!(run(&p).at(2, 3, 11), 8);
+}
+#[test]
+fn old_masks_and_invalid_paths() {
+    let mut p = sample();
+    assert!(!serde_json::to_string(&p).unwrap().contains("drawPaths"));
+    let m: Mask = serde_json::from_str(r#"{"name":"old","rects":[[0,0,8,4]]}"#).unwrap();
+    assert!(m.paths.is_empty());
+    p.masks[0].paths.push(crate::outline::Outline {
+        points: vec![[1., 2.], [4., 5.]],
+        width: 0.,
+    });
+    assert!(p.validate().is_err());
+    p.masks[0].paths[0].width = 3.;
+    assert!(p.validate().is_ok());
+    p.masks[0].paths[0].points.push([22., 8.]);
+    assert!(p.validate().is_err());
+}
+
+#[test]
+fn bundled_mask_example_has_ten_separate_copper_traces() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Cu-Array.json")).unwrap();
+    let v = run(&p);
+    assert_eq!(v.height(), 52);
+    assert_eq!(p.masks[0].circles.len(), 10);
+    assert_eq!(p.masks[0].paths.len(), 20);
+    for row in 0..2 {
+        for col in 0..5 {
+            let (x, y) = (39 * col, 78 * row);
+            let start = [15 + x, 18 + y, 48];
+            let end = [31 + x, 60 + y, 48];
+            assert_eq!(v.at(start[0], start[1], 48), 8);
+            assert_eq!(crate::inspect::connected(&v, start, end), Ok(true));
+            if col > 0 {
+                assert_eq!(
+                    crate::inspect::connected(&v, start, [15 + x - 39, 18 + y, 48]),
+                    Ok(false)
+                );
+            }
+            if row > 0 {
+                assert_eq!(
+                    crate::inspect::connected(&v, start, [15 + x, 18, 48]),
+                    Ok(false)
+                );
+            }
+        }
+    }
+}

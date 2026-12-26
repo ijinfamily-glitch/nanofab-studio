@@ -124,6 +124,8 @@ pub struct Mask {
     pub rects: Vec<[usize; 4]>,
     #[serde(default)]
     pub circles: Vec<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "drawPaths")]
+    pub paths: Vec<crate::outline::Outline>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -183,7 +185,15 @@ impl Project {
         }
         for m in &self.masks {
             if m.name.trim().is_empty()
-                || m.rects.len() + m.circles.len() > 4096
+                || m.rects.len() + m.circles.len() + m.paths.len() > 4096
+                || m.paths.iter().map(|a| a.points.len()).sum::<usize>() > 65536
+                || m.paths.iter().any(|a| {
+                    !a.valid()
+                        || (m.extra.get("clipToRegion").and_then(|v| v.as_bool()) != Some(true)
+                            && a.points.iter().any(|&[x, y]| {
+                                x < 0. || y < 0. || x > d.w as f32 || y > d.d as f32
+                            }))
+                })
                 || m.rects
                     .iter()
                     .any(|&[a, b, c, e]| a >= c || b >= e || c > d.w || e > d.d)

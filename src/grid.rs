@@ -20,6 +20,12 @@ impl Project {
             for xy in m.rects.iter_mut().flatten() {
                 *xy = scale(*xy)?;
             }
+            for path in &mut m.paths {
+                for xy in path.points.iter_mut().flatten() {
+                    *xy = (*xy as f64 * k) as f32;
+                }
+                path.width = (path.width as f64 * k) as f32;
+            }
             for xy in m.circles.iter_mut().flatten() {
                 *xy = (*xy as f64 * k) as f32;
             }
@@ -60,6 +66,14 @@ impl Project {
             }
             m.circles.retain(|&[a, b, r]| {
                 a + r > 0. && b + r > 0. && a - r < w as f32 && b - r < d as f32
+            });
+            m.paths.retain_mut(|path| {
+                for [a, b] in &mut path.points {
+                    *a -= x as f32;
+                    *b -= y as f32;
+                }
+                let [l, b, r, t] = path.bounds();
+                r > 0. && t > 0. && l < w as f32 && b < d as f32
             });
             // Retain the original centers for circles crossing the ROI boundary.
             m.extra.insert("clipToRegion".into(), true.into());

@@ -252,11 +252,19 @@ impl Studio {
             if button(ui, "마스크 중심 검사", true).clicked() {
                 self.report.clear();
                 let mask = &self.p.masks[self.inspection_mask];
-                let sites = mask.circles.iter().map(|&[x, y, _]| (x, y)).chain(
-                    mask.rects
-                        .iter()
-                        .map(|&[x, y, a, b]| ((x + a) as f32 / 2., (y + b) as f32 / 2.)),
-                );
+                let sites = mask
+                    .circles
+                    .iter()
+                    .map(|&[x, y, _]| (x, y))
+                    .chain(
+                        mask.rects
+                            .iter()
+                            .map(|&[x, y, a, b]| ((x + a) as f32 / 2., (y + b) as f32 / 2.)),
+                    )
+                    .chain(mask.paths.iter().filter(|a| a.width == 0.).map(|path| {
+                        let [l, b, r, t] = path.bounds();
+                        ((l + r) * 0.5, (b + t) * 0.5)
+                    }));
                 let (mut blocked, mut over, mut total) = (0, 0, 0);
                 for (x, y) in sites {
                     if x < 0. || y < 0. || x >= v.w as f32 || y >= v.d as f32 {

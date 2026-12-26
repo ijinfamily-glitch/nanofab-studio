@@ -1,4 +1,6 @@
 use crate::inspect::Plane;
+#[path = "editor.rs"]
+mod editor;
 #[path = "tools.rs"]
 mod tools;
 use crate::{
@@ -209,8 +211,8 @@ pub struct Studio {
     section_pan: Vec2,
     add: bool,
     mask: Option<usize>,
-    circle: bool,
-    origin: Option<[usize; 2]>,
+    editor: Option<editor::Editor>,
+    split: f32,
     grid: bool,
     confirm: Option<Action>,
     pub limited: bool,
@@ -289,8 +291,8 @@ impl Studio {
             section_pan: Vec2::ZERO,
             add: false,
             mask: None,
-            circle: false,
-            origin: None,
+            editor: None,
+            split: 0.5,
             grid: false,
             confirm: None,
             limited: false,
@@ -373,7 +375,7 @@ impl Studio {
                 self.play = None;
                 self.mask = None;
                 self.grid = false;
-                self.origin = None;
+                self.editor = None;
                 self.add = false;
                 self.scroll_to = true;
                 self.undo.clear();
@@ -384,9 +386,17 @@ impl Studio {
         }
     }
     pub fn close(&mut self) {
+        if self.mask.is_some() {
+            self.message(Err("마스크 편집을 마친 뒤 창을 닫으세요".into()));
+            return;
+        }
         self.request(Action::Exit)
     }
     pub fn open(&mut self, path: PathBuf) {
+        if self.mask.is_some() {
+            self.message(Err("먼저 마스크 편집을 마치세요".into()));
+            return;
+        }
         if path
             .extension()
             .is_some_and(|x| x.eq_ignore_ascii_case("gds"))
@@ -506,6 +516,7 @@ impl Studio {
             self.backup = Some(Instant::now());
             self.scroll_to = true;
             self.mask = None;
+            self.editor = None;
             self.play = None;
             self.run()
         }
@@ -819,7 +830,7 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else {
-                            "NanoFab Studio    1.1"
+                            "NanoFab Studio    1.2"
                         }));
                     });
                 });
@@ -1388,15 +1399,44 @@ impl Studio {
             return;
         };
         let bounds = ui.max_rect();
-        let split = if self.mode == 0 {
-            bounds.top() + bounds.height() * 0.61
-        } else if self.mode == 1 {
-            bounds.bottom()
-        } else {
-            bounds.top()
-        };
+        let (mut left, mut right) = (bounds, bounds);
+        if self.mode == 0 {
+            let min = (285. / bounds.width()).min(0.5);
+            self.split = self.split.clamp(min, 1. - min);
+            let x = bounds.left() + bounds.width() * self.split;
+            let grip =
+                Rect::from_center_size(pos2(x, bounds.center().y), vec2(10., bounds.height()));
+            let handle = ui
+                .interact(grip, ui.id().with("divider"), Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::ResizeHorizontal)
+                .on_hover_text("드래그로 폭 조절 · 더블클릭으로 반반");
+            if handle.double_clicked() {
+                self.split = 0.5;
+            } else if handle.dragged() {
+                self.split =
+                    (self.split + handle.drag_delta().x / bounds.width()).clamp(min, 1. - min);
+            }
+            let x = bounds.left() + bounds.width() * self.split;
+            left.max.x = x - 5.;
+            right.min.x = x + 5.;
+            line(
+                ui.painter(),
+                pos2(x, bounds.top()),
+                pos2(x, bounds.bottom()),
+                LINE,
+            );
+            ui.painter().rect_filled(
+                Rect::from_center_size(pos2(x, bounds.center().y), vec2(4., 43.)),
+                2,
+                if handle.hovered() || handle.dragged() {
+                    BLUE
+                } else {
+                    Color32::from_rgb(192, 203, 219)
+                },
+            );
+        }
         if self.mode != 2 {
-            let r = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
+            let r = left;
             ui.scope_builder(UiBuilder::new().id_salt("scene").max_rect(r), |ui| {
                 ui.set_clip_rect(r);
                 let bar = Rect::from_min_size(r.min, vec2(r.width(), 47.));
@@ -1405,7 +1445,7 @@ impl Studio {
                         .max_rect(bar.shrink2(vec2(15., 0.)))
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        ui.label(title("3D 구조"));
+                        ui.label(title(if r.width() < 320. { "3D" } else { "3D 구조" }));
                         ui.add_space(3.);
                         if self.mode == 1 {
                             let old_axis = self.slice.axis;
@@ -1447,10 +1487,11 @@ impl Studio {
             });
         }
         if self.mode != 1 {
-            let r = Rect::from_min_max(pos2(bounds.left(), split), bounds.max);
+            let r = right;
             ui.scope_builder(UiBuilder::new().id_salt("section").max_rect(r), |ui| {
                 ui.set_clip_rect(r);
                 line(ui.painter(), r.left_top(), r.right_top(), LINE);
+                let stacked = self.ab.is_none() && r.width() < 530.;
                 let toolbar = Rect::from_min_size(r.min, vec2(r.width(), 48.));
                 ui.scope_builder(
                     UiBuilder::new()
@@ -1469,7 +1510,12 @@ impl Studio {
                                 0 => 1,
                                 _ => 2,
                             };
-                            segment(ui, &["XZ", "YZ", "XY"], &mut axis, 40.);
+                            segment(
+                                ui,
+                                &["XZ", "YZ", "XY"],
+                                &mut axis,
+                                if r.width() < 300. { 32. } else { 40. },
+                            );
                             let dim = match axis {
                                 0 => 1,
                                 1 => 0,
@@ -1482,7 +1528,9 @@ impl Studio {
                                 self.section_zoom = 1.;
                                 self.section_pan = Vec2::ZERO;
                             }
-                            self.slice_controls(ui, &ws.v);
+                            if !stacked {
+                                self.slice_controls(ui, &ws.v);
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
@@ -1494,11 +1542,24 @@ impl Studio {
                         });
                     },
                 );
-                self.section(
-                    ui,
-                    Rect::from_min_max(toolbar.left_bottom(), r.max),
-                    &mut ws,
-                );
+                let mut top = toolbar.bottom();
+                if stacked {
+                    let row = Rect::from_min_size(
+                        toolbar.left_bottom() + vec2(14., 0.),
+                        vec2(r.width() - 28., 31.),
+                    );
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(row)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().slider_width = (row.width() - 135.).max(40.);
+                            self.slice_controls(ui, &ws.v);
+                        },
+                    );
+                    top += 41.;
+                }
+                self.section(ui, Rect::from_min_max(pos2(r.left(), top), r.max), &mut ws);
             });
         }
         if self.pending {
@@ -1521,7 +1582,9 @@ impl Studio {
         let axis = self.slice.axis;
         let limit = self.slice.dims(v)[axis] - 1;
         ui.label(sub(["X", "Y", "Z"][axis]));
-        ui.spacing_mut().slider_width = (ui.available_width() - 178.).clamp(43., 240.);
+        if self.mode == 1 || ui.available_width() > 340. {
+            ui.spacing_mut().slider_width = (ui.available_width() - 178.).clamp(43., 240.);
+        }
         ui.add(Slider::new(&mut self.slice.pos, 0..=limit).show_value(false));
         let mut val = self.slice.pos as f32 * v.unit;
         if ui
@@ -1746,6 +1809,7 @@ impl Studio {
         self.section_pan = self.section_pan.clamp(-max, max);
         let img = Rect::from_center_size(plot.center() + self.section_pan, size);
         let p = ui.painter();
+        let plot = plot.intersect(img.expand(12.));
         let clipped = p.with_clip_rect(plot);
         let step = nice(80. * v.unit / scale);
         let interval = step / v.unit * scale;
@@ -1838,7 +1902,12 @@ impl Studio {
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             WHITE,
         );
-        let mut text = "두 점 클릭으로 거리 측정    ·    우클릭 초기화    ·    단위 nm".to_owned();
+        let mut text = if r.width() < 390. {
+            "두 점 측정 · 우클릭 초기화 · nm"
+        } else {
+            "두 점 클릭으로 거리 측정    ·    우클릭 초기화    ·    단위 nm"
+        }
+        .to_owned();
         if let Some(pos) = resp.hover_pos().filter(|p| img.contains(*p)) {
             let x = ((pos.x - img.left()) / (scale * pitch))
                 .floor()
@@ -1858,6 +1927,9 @@ impl Studio {
                 width,
                 height
             );
+            if r.width() < 390. {
+                text = format!("{}  {width:.1} × {height:.1} nm", MAT[m as usize].0);
+            }
             line(
                 &clipped,
                 pos2(pos.x, plot.top()),
@@ -1895,6 +1967,14 @@ impl Studio {
                 (a[0] - b[0]).abs() * v.unit * pitch,
                 (a[1] - b[1]).abs() * v.unit
             );
+            if r.width() < 500. {
+                text = format!(
+                    "거리 {:.2} nm  ·  {:.1} × {:.1} nm",
+                    dist.length(),
+                    dist.x.abs(),
+                    dist.y.abs()
+                );
+            }
         }
         txt(
             p,
@@ -2014,147 +2094,30 @@ impl Studio {
                 self.grid = false
             }
         }
-        if let Some(mut i) = self.mask {
-            if i >= self.p.masks.len() {
-                if self.p.masks.len() >= 320 {
+        if let Some(i) = self.mask {
+            self.play = None;
+            let ed = self
+                .editor
+                .get_or_insert_with(|| editor::Editor::new(&self.p, i));
+            match ed.show(ctx, &self.p, self.index) {
+                editor::Outcome::Apply(masks, index) => {
+                    self.p.masks = masks;
+                    self.p.steps[self.index].mask = index as i32;
                     self.mask = None;
-                    self.message(Err("마스크 최대 320개".into()));
-                    return;
+                    self.editor = None;
+                    self.last_edit = Instant::now() - Duration::from_secs(1);
                 }
-                i = self.p.masks.len();
-                self.p.masks.push(Mask {
-                    name: format!("Mask {}", i + 1),
-                    ..Default::default()
-                });
-            }
-            let modal = Modal::new("mask_edit".into()).show(ctx, |ui| {
-                ui.set_width(540.);
-                ui.label(title("마스크 편집"));
-                ui.horizontal(|ui| {
-                    ComboBox::from_id_salt("active-mask")
-                        .selected_text(&self.p.masks[i].name)
-                        .show_ui(ui, |ui| {
-                            for (k, m) in self.p.masks.iter().enumerate() {
-                                ui.selectable_value(&mut i, k, &m.name);
-                            }
-                        });
-                    ui.selectable_value(&mut self.circle, false, "직사각형");
-                    ui.selectable_value(&mut self.circle, true, "원");
-                    if button(ui, "새 마스크", false).clicked() {
-                        self.mask = Some(self.p.masks.len());
-                        return;
-                    }
-                    self.mask = Some(i);
-                });
-                let m = &mut self.p.masks[i];
-                let d = &self.p.die;
-                ui.text_edit_singleline(&mut m.name);
-                let resp = mask_canvas(ui, m, d, ctx.screen_rect().height().min(900.) * 0.39);
-                let rect = resp.rect;
-                let to_cell = |pos: Pos2| {
-                    let a = (pos - rect.min) / rect.size();
-                    [
-                        (a.x.clamp(0., 1.) * d.w as f32).round() as usize,
-                        ((1. - a.y.clamp(0., 1.)) * d.d as f32).round() as usize,
-                    ]
-                };
-                if resp.drag_started() {
-                    self.origin = ctx.input(|j| j.pointer.press_origin()).map(to_cell)
+                editor::Outcome::Cancel => {
+                    self.mask = None;
+                    self.editor = None;
                 }
-                if let (Some(origin), Some(pos)) = (self.origin, resp.interact_pointer_pos()) {
-                    let [x, y] = to_cell(pos);
-                    let [l, b] = origin;
-                    let a = rect.left_bottom()
-                        + vec2(l as f32 / d.w as f32, -(b as f32) / d.d as f32) * rect.size();
-                    let rad = ((x.abs_diff(l) as f32).hypot(y.abs_diff(b) as f32).round() as usize)
-                        .min(l.min(d.w - l).min(b.min(d.d - b)));
-                    if self.circle {
-                        ui.painter().circle_stroke(
-                            a,
-                            rad as f32 * rect.width() / d.w as f32,
-                            Stroke::new(2., BLUE),
-                        );
-                    } else {
-                        ui.painter().rect_stroke(
-                            Rect::from_two_pos(a, rect.clamp(pos)),
-                            0,
-                            Stroke::new(2., BLUE),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    if resp.drag_stopped() {
-                        if self.circle && rad > 0 {
-                            m.circles.push([l as f32, b as f32, rad as f32])
-                        }
-                        if !self.circle && x != l && y != b {
-                            m.rects.push([l.min(x), b.min(y), l.max(x), b.max(y)])
-                        }
-                        self.origin = None
-                    }
-                }
-                ui.label(sub(format!(
-                    "드래그로 추가   ·   좌표는 격자 칸   ·   1칸 {} nm",
-                    d.unit
-                )));
-                ScrollArea::vertical().max_height(99.).show(ui, |ui| {
-                    let mut remove = None;
-                    for (k, r) in m.rects.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label("사각");
-                            for (j, a) in r.iter_mut().enumerate() {
-                                ui.add(
-                                    DragValue::new(a)
-                                        .prefix(["X₁ ", "Y₁ ", "X₂ ", "Y₂ "][j])
-                                        .range(0..=if j % 2 == 0 { d.w } else { d.d }),
-                                );
-                            }
-                            if ui.small_button("삭제").clicked() {
-                                remove = Some(k)
-                            }
-                        });
-                    }
-                    if let Some(k) = remove {
-                        m.rects.remove(k);
-                    }
-                    let mut remove = None;
-                    for (k, r) in m.circles.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label("원");
-                            for (j, a) in r.iter_mut().enumerate() {
-                                ui.add(
-                                    DragValue::new(a)
-                                        .prefix(["X ", "Y ", "R "][j])
-                                        .speed(1.)
-                                        .range(0.0..=10000.),
-                                );
-                            }
-                            if ui.small_button("삭제").clicked() {
-                                remove = Some(k)
-                            }
-                        });
-                    }
-                    if let Some(k) = remove {
-                        m.circles.remove(k);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if button(ui, "닫기", false).clicked() {
-                        self.mask = None
-                    }
-                    if button(ui, "이 단계에 사용", true).clicked() {
-                        self.p.steps[self.index].mask = i as i32;
-                        self.mask = None
-                    }
-                });
-            });
-            if modal.should_close() {
-                self.mask = None
+                editor::Outcome::Editing => {}
             }
         }
         if self.help {
             let modal=Modal::new("guide".into()).show(ctx,|ui|{
  ui.set_width(448.);ui.label(title("NanoFab Studio 사용법"));
- for t in ["구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 단계를 클릭하거나 ← → 키로 이동합니다. Space로 공정 순서를 재생합니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. 클릭한 위치에 단면을 맞춥니다. 더블 클릭하면 시점을 복원합니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
+ for t in ["분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 단계를 클릭하거나 ← → 키로 이동합니다. Space로 공정 순서를 재생합니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. 클릭한 위치에 단면을 맞춥니다. 더블 클릭하면 시점을 복원합니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
  if button(ui,"확인",true).clicked(){self.help=false}
  });
             if modal.should_close() {
@@ -2196,6 +2159,7 @@ fn mask_canvas(ui: &mut Ui, m: &Mask, d: &Die, height: f32) -> Response {
     for &[x, y, rad] in &m.circles {
         p.circle_filled(at(x, y), rad * scale, BLUE);
     }
+    editor::preview_paths(&p, m, r, scale);
     ui.interact(r, ui.id().with("mask_canvas"), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::Crosshair)
 }

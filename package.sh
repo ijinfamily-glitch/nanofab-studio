@@ -5,7 +5,8 @@ dest="$(realpath -m "${NANOFAB_DEST:-../.output/nanofab-studio}")"
 mkdir -p "$dest"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-cp README.md assets/Noto-LICENSE "$stage/"
+cp README.md assets/Noto-LICENSE examples/Cu-Array.json "$stage/"
+cp examples/Cu-Array.json "$dest/"
 python3 - "$stage" <<'PY'
 import json,pathlib,subprocess,sys
 stage=pathlib.Path(sys.argv[1])
@@ -23,10 +24,10 @@ with open(stage/'Third-party.txt','w') as f:
 PY
 cp target/x86_64-pc-windows-gnu/release/nanofab.exe "$stage/NanoFab.exe"
 printf '@echo off\r\ncd /d "%%~dp0"\r\nstart /wait "" "NanoFab.exe" --bench\r\nif exist NanoFab-bench.txt start "" notepad.exe NanoFab-bench.txt\r\n' > "$stage/Benchmark.cmd"
-(cd "$stage" && zip -q "$dest/NanoFab-Windows-x64.zip" NanoFab.exe Benchmark.cmd README.md Noto-LICENSE Third-party.txt)
+(cd "$stage" && zip -q "$dest/NanoFab-Windows-x64.zip" NanoFab.exe Benchmark.cmd README.md Cu-Array.json Noto-LICENSE Third-party.txt)
 cp target/release/nanofab "$stage/"
-tar -czf "$dest/NanoFab-Linux-arm64.tar.gz" -C "$stage" nanofab README.md Noto-LICENSE Third-party.txt
-zip -q "$dest/NanoFab-Source.zip" Cargo.toml Cargo.lock README.md package.sh src/*.rs assets/*
+tar -czf "$dest/NanoFab-Linux-arm64.tar.gz" -C "$stage" nanofab README.md Cu-Array.json Noto-LICENSE Third-party.txt
+zip -q "$dest/NanoFab-Source.zip" Cargo.toml Cargo.lock README.md package.sh src/*.rs assets/* examples/Cu-Array.json
 cp README.md "$dest/Guide.txt"
 cp NanoFab-bench.txt "$dest/ARM64-bench.txt"
-(cd "$dest" && sha256sum NanoFab-* > SHA256SUMS.txt)
+(cd "$dest" && sha256sum NanoFab-* Cu-Array.json > SHA256SUMS.txt)

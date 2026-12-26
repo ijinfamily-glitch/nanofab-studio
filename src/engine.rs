@@ -460,6 +460,16 @@ pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
             row(j, x - hw, x + hw)
         }
     }
+    let mut spans = Vec::new();
+    for path in &mask.paths {
+        let [_, b, _, t] = path.bounds();
+        for j in mark(b + dy - r.max(0.), d.d)..mark(t + dy + r.max(0.), d.d) {
+            path.spans(j as f32 + 0.5 - dy, r, &mut spans);
+            for &(x0, x1) in &spans {
+                row(j, x0, x1);
+            }
+        }
+    }
     a
 }
 fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
