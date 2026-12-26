@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 pub(super) enum Outcome {
     Editing,
     Cancel,
-    Apply(Box<Project>),
+    Apply(Box<Project>, Option<(usize, [usize; 2])>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -401,6 +401,16 @@ impl Editor {
         next.steps[step].mask = self.index as i32;
         next.validate()?;
         Ok(next)
+    }
+    fn through_selection(&self, old: &Die, next: &Die) -> Option<[usize; 2]> {
+        let center = self.drawing.bounds()?.center();
+        let strides = old.strides();
+        Some(std::array::from_fn(|k| {
+            let padding =
+                (old.origin[k] - next.origin[k]) as f32 / crate::grid::ticks(old.unit) as f32;
+            (((center[k] + padding) / strides[k] as f32).floor() as usize)
+                .min([next.w, next.d][k] - 1)
+        }))
     }
     fn switch(&mut self, i: usize) {
         self.options.saved.insert(
@@ -1663,13 +1673,17 @@ impl Editor {
                         self.discard = false;
                     }
                 } else {
-                    if button(ui, "이 단계에 적용", true).clicked() {
+                    if button(ui, "이 단계에 적용", true)
+                        .on_hover_text("Ctrl+Enter")
+                        .clicked()
+                        || ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
+                    {
                         if !self.vertices.is_empty() {
                             self.finish_path(d);
                         }
                         if self.vertices.is_empty() {
                             match self.commit(p, step) {
-                                Ok(next) => *action = Outcome::Apply(Box::new(next)),
+                                Ok(next) => *action = Outcome::Apply(Box::new(next), None),
                                 Err(e) => self.error = e,
                             }
                         }
@@ -1796,6 +1810,23 @@ impl Editor {
                                 }
                             });
                         }
+                        if !self.drawing.selected.is_empty() && self.vertices.is_empty() && !self.discard {
+                            ui.horizontal(|ui|{
+                                ui.label(sub("선택 중심"));
+                                for (axis,label) in [(1,"XZ 보기"),(0,"YZ 보기")] {
+                                    if ui.button(label).on_hover_text("변경 사항을 적용하고 선택 영역 중심의 단면과 층 정보를 엽니다").clicked(){
+                                        match self.commit(p,step){
+                                            Ok(next)=>{
+                                                let cut=self.through_selection(&p.die,&next.die).map(|pt|(axis,pt));
+                                                *action=Outcome::Apply(Box::new(next),cut);
+                                            }
+                                            Err(e)=>self.error=e
+                                        }
+                                    }
+                                }
+                            });
+                            ui.separator();
+                        }
                         self.properties(ui, d);
                     });
             },
@@ -1895,6 +1926,7 @@ mod tests {
         assert_eq!(ed.padding(&p), [4, 3, 2, 3]);
         let next = ed.commit(&p, step).unwrap();
         assert_eq!(next.die.origin, [-200, -75]);
+        assert_eq!(ed.through_selection(&p.die, &next.die), Some([54, 81]));
         assert_eq!(next.die.w, p.die.w + 6);
         assert_eq!(
             next.masks[0].rects[0],

@@ -223,6 +223,7 @@ impl Studio {
         if let Some(p) = next {
             self.grid = false;
             if self.p != p {
+                self.probe = None;
                 self.grid_state = p.die.clone();
                 self.p = p;
                 self.focus = Default::default();

@@ -1,10 +1,16 @@
 use crate::inspect::Plane;
 #[path = "batch.rs"]
 mod batch;
+#[path = "documents.rs"]
+mod documents;
 #[path = "editor.rs"]
 mod editor;
 #[path = "focus.rs"]
 mod focus;
+#[path = "probe.rs"]
+mod probe;
+#[path = "quick.rs"]
+mod quick;
 #[path = "review.rs"]
 mod review;
 #[path = "tools.rs"]
@@ -166,6 +172,7 @@ type Reply = (u64, Computed, f32, Option<Computed>);
 type Snapshot = (Project, usize);
 enum Action {
     Restore(Project),
+    File(Project, PathBuf, Option<Vec<u8>>),
     Load(Project),
     Exit,
 }
@@ -181,6 +188,11 @@ struct Workspace {
     comparisons: [Option<(Plane, TextureHandle)>; 4],
 }
 pub struct Studio {
+    docs: documents::Documents,
+    search: quick::Search,
+    probe: Option<[usize; 3]>,
+    reveal_layer: bool,
+    pending_cut: Option<(usize, [usize; 2])>,
     grid_state: Die,
     review: review::Review,
     batch: batch::Batch,
@@ -293,6 +305,11 @@ impl Studio {
             focus: Default::default(),
             backup: None,
             recovered: false,
+            docs: documents::Documents::load(),
+            search: Default::default(),
+            probe: None,
+            reveal_layer: false,
+            pending_cut: None,
             grid_state: p.die.clone(),
             saved: p.clone(),
             p,
@@ -348,6 +365,7 @@ impl Studio {
             || old.axes() != self.p.die.axes()
             || (old.w, old.d) != (self.p.die.w, self.p.die.d)
         {
+            self.probe = None;
             review::move_section(&mut self.slice, &mut self.ab, &old, &self.p.die);
             self.anchor = None;
             self.view = None;
@@ -404,7 +422,15 @@ impl Studio {
                 self.apply(Action::Load(p));
                 self.recovered = true;
             }
+            Action::File(p, path, original) => {
+                self.apply(Action::Load(p));
+                self.docs.opened(path, original);
+            }
             Action::Load(mut p) => {
+                self.docs.current = None;
+                self.search = Default::default();
+                self.probe = None;
+                self.pending_cut = None;
                 self.grid_state = p.die.clone();
                 self.focus = Default::default();
                 crate::recovery::identify(&mut p);
@@ -444,6 +470,7 @@ impl Studio {
                 self.mask = None;
                 self.grid = false;
                 self.editor = None;
+                self.help = false;
                 self.add = false;
                 self.scroll_to = true;
                 self.undo.clear();
@@ -482,23 +509,27 @@ impl Studio {
             }
             return;
         }
-        let read = || -> Result<Project, String> {
+        let read = || -> Result<_, String> {
             if path.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
                 return Err("16 MiB 이하 JSON만 열 수 있습니다".into());
             }
-            let mut p: Project =
-                serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let mut p: Project = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let original = p
+                .extra
+                .get("nativeId")
+                .and_then(|v| v.as_u64())
+                .map(|_| bytes);
             p.extra.remove("editorIndex");
             crate::recovery::identify_file(&mut p, &path);
             p.validate()?;
-            Ok(p)
+            Ok((p, original))
         };
         match read() {
-            Ok(p) => self.request(if crate::recovery::is_backup(&path) {
+            Ok((p, original)) => self.request(if crate::recovery::is_backup(&path) {
                 Action::Restore(p)
             } else {
-                Action::Load(p)
+                Action::File(p, path, original)
             }),
             Err(e) => self.message(Err(e)),
         }
@@ -538,47 +569,6 @@ impl Studio {
             Err(e) => self.message(Err(e)),
         }
     }
-    fn save(&mut self) -> bool {
-        if let Err(e) = self.p.validate() {
-            self.message(Err(e));
-            return false;
-        }
-        let Some(path) = dialog(Some("NanoFab.json"), "json") else {
-            return false;
-        };
-        let result = serde_json::to_vec(&self.p)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                if bytes.len() > 16 * 1024 * 1024 {
-                    return Err("프로젝트 파일 한도 16 MiB 초과".into());
-                }
-                let mut file = tempfile::NamedTempFile::new_in(
-                    path.parent().unwrap_or_else(|| std::path::Path::new(".")),
-                )
-                .map_err(|e| e.to_string())?;
-                std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())?;
-                file.as_file().sync_all().map_err(|e| e.to_string())?;
-                file.persist(&path).map_err(|e| e.to_string())?;
-                Ok(())
-            });
-        match result {
-            Ok(()) => {
-                self.saved = self.p.clone();
-                self.recovered = false;
-                self.backup = None;
-                self.message(
-                    crate::recovery::snapshot(&self.p)
-                        .map(|_| "프로젝트 저장 완료".into())
-                        .map_err(|e| format!("저장 완료 · 이전 버전 보관 실패 {e}")),
-                );
-                true
-            }
-            Err(e) => {
-                self.message(Err(e));
-                false
-            }
-        }
-    }
     pub fn message(&mut self, result: Result<String, String>) {
         self.toast = Some((
             Instant::now(),
@@ -593,6 +583,7 @@ impl Studio {
         };
         if let Some((p, i)) = a.pop() {
             b.push((std::mem::replace(&mut self.p, p), self.index));
+            self.pending_cut = None;
             self.index = i;
             self.backup = Some(Instant::now());
             self.scroll_to = true;
@@ -603,6 +594,7 @@ impl Studio {
         }
     }
     fn jump(&mut self, i: usize) {
+        self.pending_cut = None;
         self.index = i.min(self.p.steps.len() - 1);
         self.scroll_to = true;
     }
@@ -639,6 +631,14 @@ impl Studio {
                         self.review.dimensions_changed();
                     }
                     self.review.dims = Some(dims);
+                    if let Some((axis, [x, y])) = self
+                        .pending_cut
+                        .take()
+                        .filter(|(_, xy)| xy[0] < v.w && xy[1] < v.d)
+                    {
+                        self.through(axis, [x, y, v.col(x, y).len().saturating_sub(1)]);
+                        self.reveal_layer = true;
+                    }
                     if self.review.auto {
                         self.review.findings = crate::audit::wiring(&v, &self.review.nets);
                     }
@@ -667,13 +667,15 @@ impl Studio {
                     })
                 }
                 Err(e) => {
+                    self.pending_cut = None;
                     self.error = e;
                     self.view = None;
                     self.play = None
                 }
             }
         }
-        let modal = self.batch.open
+        let modal = self.search.open
+            || self.batch.open
             || self.mask.is_some()
             || self.add
             || self.grid
@@ -681,7 +683,7 @@ impl Studio {
             || self.confirm.is_some();
         if !modal {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
-                self.save();
+                self.save_as(ctx.input(|i| i.modifiers.shift));
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
                 if let Some(path) = dialog(None, "json") {
@@ -698,7 +700,14 @@ impl Studio {
         let generation = self.gen;
         self.header(ctx);
         let old_slice = self.slice;
-        if !modal && !ctx.wants_keyboard_input() {
+        if !modal && !ctx.wants_keyboard_input() && !self.search.open {
+            if ctx
+                .input(|i| i.modifiers.command && (i.key_pressed(Key::K) || i.key_pressed(Key::F)))
+            {
+                self.open_search(ctx.input(|i| i.key_pressed(Key::F)));
+            } else {
+                self.quick_keys(ctx);
+            }
             if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
                 self.jump(self.index.saturating_sub(1))
             }
@@ -729,7 +738,11 @@ impl Studio {
         self.batch_dialog(ctx);
         self.comparisons(ctx);
         self.focus_window(ctx);
-        self.dialogs(ctx);
+        if self.search.open {
+            self.search_dialog(ctx);
+        } else {
+            self.dialogs(ctx);
+        }
         if generation == self.gen && (before.0 != self.p || before.1 != self.index) {
             if before.0 != self.p {
                 if before.0.steps.len() != self.p.steps.len() {
@@ -836,6 +849,11 @@ impl Studio {
                             ui.close_menu();
                             self.save();
                         }
+                        if ui.button("다른 이름으로 저장    Ctrl+Shift+S").clicked() {
+                            ui.close_menu();
+                            self.save_as(true);
+                        }
+                        self.recent_menu(ui);
                         if let Some(path) = crate::recovery::path().filter(|p| p.is_file()) {
                             if ui.button("자동 저장본 복구").clicked() {
                                 ui.close_menu();
@@ -884,18 +902,35 @@ impl Studio {
                         }
                     });
                     if button(ui, "격자", false).clicked() {
-                        self.roi = if let Some([x, y, r, t]) = self.review.box_xy {
-                            [x, y, r - x, t - y]
-                        } else if let Some((roi, _)) = self.focus.target {
-                            roi
+                        self.open_grid()
+                    }
+                    if button(
+                        ui,
+                        if ctx.screen_rect().width() < 1200. {
+                            "검색"
                         } else {
-                            [0, 0, self.p.die.w, self.p.die.d]
-                        };
-                        self.detail = self.focus.target.map_or(self.p.die.axes(), |(_, a)| a);
-                        self.grid = true
+                            "검색    Ctrl K"
+                        },
+                        false,
+                    )
+                    .on_hover_text("Ctrl+K 빠른 실행 · Ctrl+F 단계 찾기")
+                    .clicked()
+                    {
+                        self.open_search(false);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, "저장", true).clicked() {
+                        if button(ui, "저장", true)
+                            .on_hover_text(self.docs.current.as_ref().map_or_else(
+                                || "Ctrl+S · 저장 위치 선택".to_owned(),
+                                |(path, _)| {
+                                    format!(
+                                        "Ctrl+S · {}\nCtrl+Shift+S · 다른 이름으로 저장",
+                                        path.display()
+                                    )
+                                },
+                            ))
+                            .clicked()
+                        {
                             self.save();
                         }
                         if ui
@@ -972,6 +1007,7 @@ impl Studio {
                             .store(self.gen + 1, std::sync::atomic::Ordering::Relaxed);
                         self.gen += 1;
                         self.pending = false;
+                        self.pending_cut = None;
                         self.error = "취소됨".into();
                         self.play = None;
                         self.view = None;
@@ -1012,9 +1048,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.5"
+                            "1.6"
                         } else {
-                            "NanoFab Studio    1.5"
+                            "NanoFab Studio    1.6"
                         }));
                     });
                 });
@@ -1212,8 +1248,17 @@ impl Studio {
             )
             .show_separator_line(true)
             .show(ctx, |ui| {
-                let width = (ui.available_width() - 6.) / 2.;
-                segment(ui, &["공정 설정", "구조 분석"], &mut self.tab, width);
+                let width = (ui.available_width() - 6.) / 3.;
+                segment(
+                    ui,
+                    &["공정 설정", "구조 분석", "층 정보"],
+                    &mut self.tab,
+                    width,
+                );
+                if self.tab == 2 {
+                    self.layers_panel(ui);
+                    return;
+                }
                 if self.tab == 1 {
                     ScrollArea::vertical()
                         .id_salt("analysis")
@@ -1385,7 +1430,48 @@ impl Studio {
                             if s.mask >= 0 {
                                 let m = &self.p.masks[s.mask as usize];
                                 let r = mask_canvas(ui, m, &self.p.die.layout(), 95.);
-                                if r.clicked() {
+                                let axis = if self.slice.axis == 0 { 0 } else { 1 };
+                                let dims = [self.p.die.w, self.p.die.d];
+                                let shift = ui.input(|i| i.modifiers.shift);
+                                if r.dragged() || r.clicked() && shift {
+                                    if let Some(pos) = r.interact_pointer_pos() {
+                                        let q = (pos - r.rect.min) / r.rect.size();
+                                        let xy = [q.x, 1. - q.y];
+                                        self.slice.axis = axis;
+                                        self.slice.pos = ((xy[axis] * dims[axis] as f32) as usize)
+                                            .min(dims[axis] - 1);
+                                        self.ab = None;
+                                        self.slice.cut = true;
+                                        self.review.marker = None;
+                                        self.anchor = None;
+                                        if self.mode == 1 {
+                                            self.mode = 0;
+                                        }
+                                    }
+                                }
+                                if self.ab.is_none() && self.slice.axis != 2 {
+                                    let q = (self.slice.pos as f32 + 0.5) / dims[axis] as f32;
+                                    let map = r.rect;
+                                    let (a, b) = if axis == 1 {
+                                        let y = map.bottom() - q * map.height();
+                                        (pos2(map.left() - 6., y), pos2(map.right() + 6., y))
+                                    } else {
+                                        let x = map.left() + q * map.width();
+                                        (pos2(x, map.top() - 2.), pos2(x, map.bottom() + 2.))
+                                    };
+                                    let p = ui.painter();
+                                    p.line_segment([a, b], Stroke::new(3., WHITE));
+                                    p.line_segment(
+                                        [a, b],
+                                        Stroke::new(1.4, Color32::from_rgb(232, 68, 77)),
+                                    );
+                                }
+                                if r.on_hover_text(
+                                    "클릭 편집 · 드래그 또는 Shift+클릭으로 단면 이동",
+                                )
+                                .clicked()
+                                    && !shift
+                                {
                                     self.mask = Some(s.mask as usize)
                                 }
                             }
@@ -1774,6 +1860,23 @@ impl Studio {
                             {
                                 self.export(&ws.v)
                             }
+                            if ui.available_width() > 51.
+                                && ui
+                                    .add_enabled(
+                                        !self.pending,
+                                        Button::new("비교")
+                                            .selected(self.reference.is_some())
+                                            .corner_radius(8),
+                                    )
+                                    .on_hover_text("B · 현재 단계 고정 또는 비교 종료")
+                                    .clicked()
+                            {
+                                self.reference = if self.reference.is_some() {
+                                    None
+                                } else {
+                                    Some((ws.v.clone(), self.p.steps[self.index].name.clone()))
+                                };
+                            }
                         });
                     },
                 );
@@ -1793,6 +1896,45 @@ impl Studio {
                         },
                     );
                     top += 41.;
+                }
+                if let Some((_, name)) = &self.reference {
+                    let strip =
+                        Rect::from_min_size(pos2(r.left() + 12., top), vec2(r.width() - 24., 32.));
+                    let p = ui.painter().with_clip_rect(strip);
+                    p.rect_filled(strip, 8, SOFT);
+                    let mut x = strip.left() + 10.;
+                    for (title, c) in [
+                        ("추가", Color32::from_rgb(0, 177, 123)),
+                        ("제거", Color32::from_rgb(231, 70, 97)),
+                        ("변경", Color32::from_rgb(243, 157, 38)),
+                    ] {
+                        p.circle_filled(pos2(x, strip.center().y), 4., c);
+                        txt(
+                            &p,
+                            pos2(x + 9., strip.center().y),
+                            Align2::LEFT_CENTER,
+                            title,
+                            11.,
+                            true,
+                            INK,
+                        );
+                        x += 43.;
+                    }
+                    let info = if strip.width() > 302. {
+                        format!("기준 · {name}")
+                    } else {
+                        "B로 해제".into()
+                    };
+                    txt(
+                        &p,
+                        pos2(x + 5., strip.center().y),
+                        Align2::LEFT_CENTER,
+                        info,
+                        12.,
+                        false,
+                        MUTED,
+                    );
+                    top += 36.;
                 }
                 self.section(ui, Rect::from_min_max(pos2(r.left(), top), r.max), &mut ws);
             });
@@ -2021,7 +2163,19 @@ impl Studio {
                 let xyz = std::array::from_fn::<usize, 3, _>(|i| {
                     (xyz[i].floor() as usize).min(self.slice.dims(&ws.v)[i] - 1)
                 });
-                if resp.clicked() && self.ab.is_none() {
+                if resp.clicked()
+                    && !self.pending
+                    && (self.ab.is_none() || self.tab == 2 || ui.input(|i| i.modifiers.alt))
+                {
+                    if self.tab == 2 || ui.input(|i| i.modifiers.alt) {
+                        self.tab = 2;
+                        self.reveal_layer = true;
+                        if self.ab.is_some() {
+                            self.set_line(None);
+                            self.slice.axis = 1;
+                        }
+                    }
+                    self.probe = Some(xyz);
                     self.review.marker = Some(xyz);
                     self.slice.pos = xyz[self.slice.axis]
                 }
@@ -2190,10 +2344,12 @@ impl Studio {
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             WHITE,
         );
-        let mut text = if r.width() < 390. {
+        let mut text = if self.tab == 2 {
+            "한 점을 클릭해 수직 적층 확인"
+        } else if r.width() < 390. {
             "두 점 측정 · 우클릭 초기화 · nm"
         } else {
-            "두 점 클릭으로 거리 측정    ·    우클릭 초기화    ·    단위 nm"
+            "두 점 거리 측정    ·    Alt+클릭 층 정보    ·    우클릭 초기화"
         }
         .to_owned();
         if let Some(pos) = resp.hover_pos().filter(|p| img.contains(*p)) {
@@ -2230,21 +2386,48 @@ impl Studio {
                 pos2(plot.right(), pos.y),
                 INK,
             );
-            if resp.clicked() && !resp.double_clicked() {
-                if self.points.len() == 2 {
-                    self.points.clear()
+            if resp.clicked() && !resp.double_clicked() && !self.pending {
+                let xyz = s.xyz(x, y);
+                self.probe = Some(xyz);
+                if self.tab == 2 || ui.input(|i| i.modifiers.alt) {
+                    self.tab = 2;
+                    self.reveal_layer = true;
+                    self.points.clear();
+                    self.review.marker = Some(xyz);
+                    ui.ctx().request_repaint();
+                } else {
+                    if self.points.len() == 2 {
+                        self.points.clear()
+                    }
+                    self.report.clear();
+                    self.review.marker = Some(xyz);
+                    ui.ctx().request_repaint();
+                    self.point_cells[self.points.len()] = [x, y];
+                    self.points.push([
+                        ((pos.x - img.left()) / (scale * pitch)).round(),
+                        ((img.bottom() - pos.y) / scale).round(),
+                    ])
                 }
-                self.report.clear();
-                self.review.marker = Some(s.xyz(x, y));
-                ui.ctx().request_repaint();
-                self.point_cells[self.points.len()] = [x, y];
-                self.points.push([
-                    ((pos.x - img.left()) / (scale * pitch)).round(),
-                    ((img.bottom() - pos.y) / scale).round(),
-                ])
             }
         }
         let at = |a: [f32; 2]| img.left_bottom() + vec2(a[0] * pitch, -a[1]) * scale;
+        if self.tab == 2 && s.ab.is_none() {
+            if let Some([x, y, z]) = self.probe.filter(|pt| pt[s.s.axis] == s.s.pos) {
+                if s.s.axis != 2 {
+                    let u = if s.s.axis == 1 { x } else { y } as f32 + 0.5;
+                    let a = at([u, 0.]);
+                    let b = at([u, ny as f32]);
+                    clipped.line_segment([a, b], Stroke::new(3., WHITE));
+                    clipped.line_segment([a, b], Stroke::new(1.4, BLUE));
+                } else if z == s.s.pos {
+                    clipped.circle_stroke(
+                        at([x as f32 + 0.5, y as f32 + 0.5]),
+                        7.,
+                        Stroke::new(2., BLUE),
+                    );
+                }
+            }
+        }
         if let Some(([x, y, w, h], _)) = self.focus.target.filter(|_| s.ab.is_none()) {
             let bounds = match s.s.axis {
                 0 if (x..x + w).contains(&s.s.pos) => Some([y, 0, y + h, ny]),
@@ -2364,29 +2547,12 @@ impl Studio {
                     .num_columns(3)
                     .spacing(vec2(7., 7.))
                     .show(ui, |ui| {
-                        for (i, &(op, name)) in OPS.iter().enumerate().skip(1) {
+                        for (i, &(_, name)) in OPS.iter().enumerate().skip(1) {
                             if ui
                                 .add_sized([146., 36.], Button::new(name).corner_radius(8))
                                 .clicked()
                             {
-                                if self.p.steps.len() < 1024 {
-                                    let mut s =
-                                        Step::new(op, if op == "metal" { 8 } else { 2 }, 20., -1);
-                                    if op == "multi" {
-                                        s.rates.insert("2".into(), 100.);
-                                    }
-                                    if op == "expose" && !self.p.masks.is_empty() {
-                                        s.mask = 0
-                                    }
-                                    if op == "spacer" {
-                                        s.mat = 6
-                                    }
-                                    if op == "epi" {
-                                        s.mat = 3
-                                    }
-                                    self.p.steps.insert(self.index + 1, s);
-                                    self.jump(self.index + 1);
-                                }
+                                self.add_step(i);
                                 self.add = false
                             }
                             if i % 3 == 0 {
@@ -2419,7 +2585,19 @@ impl Studio {
                 .editor
                 .get_or_insert_with(|| editor::Editor::new(&self.p, i));
             match ed.show(ctx, &self.p, self.index) {
-                editor::Outcome::Apply(next) => {
+                editor::Outcome::Apply(next, cut) => {
+                    if let Some((axis, xy)) = cut {
+                        if self.p == *next {
+                            if let Some(w) = &self.view {
+                                let [x, y] = xy;
+                                let z = w.v.col(x, y).len().saturating_sub(1);
+                                self.through(axis, [x, y, z]);
+                                self.reveal_layer = true;
+                            }
+                        } else {
+                            self.pending_cut = Some((axis, xy));
+                        }
+                    }
                     self.p = *next;
                     self.mask = None;
                     self.editor = None;
@@ -2434,10 +2612,13 @@ impl Studio {
         }
         if self.help {
             let modal=Modal::new("guide".into()).show(ctx,|ui|{
- ui.set_width(448.);ui.label(title("NanoFab Studio 사용법"));
- for t in ["마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
- if button(ui,"확인",true).clicked(){self.help=false}
- });
+                ui.set_width(485.);
+                ui.label(title("NanoFab Studio 사용법"));
+                ScrollArea::vertical().max_height(ctx.screen_rect().height()-165.).show(ui,|ui|{
+                    for t in ["Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."] {ui.label(t);ui.add_space(4.);}
+                });
+                if button(ui,"확인",true).clicked(){self.help=false;}
+            });
             if modal.should_close() {
                 self.help = false
             }
