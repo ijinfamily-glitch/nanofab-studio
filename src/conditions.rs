@@ -1,0 +1,429 @@
+use super::*;
+
+fn material(ui: &mut Ui, mat: &mut u8, base: bool) {
+    ComboBox::from_id_salt("material")
+        .width(100.)
+        .selected_text(MAT[*mat as usize].0)
+        .show_ui(ui, |ui| {
+            for (i, m) in MAT.iter().enumerate().skip(1) {
+                if i == 14 || base && !matches!(i, 1 | 3 | 12 | 13) {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
+                    ui.painter().rect_filled(r, 3, color(i as u8));
+                    ui.selectable_value(mat, i as u8, m.0);
+                });
+            }
+        });
+}
+
+pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32) {
+    let editable = fixed_mat(&s.op).is_none() && !matches!(s.op.as_str(), "multi" | "flip");
+    ui.horizontal(|ui| {
+        ui.label(sub(label(&s.op)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if editable {
+                material(ui, &mut s.mat, s.op == "base");
+            } else if fixed_mat(&s.op).is_some() {
+                ui.label(MAT[s.mat as usize].0);
+            }
+        });
+    });
+    if editable {
+        let choices: &[u8] = match s.op.as_str() {
+            "base" => &[1, 3, 12, 13],
+            "metal" | "pvd" => &[7, 8, 5, 11, 16],
+            "epi" => &[3, 19, 12, 13],
+            _ => &[2, 6, 5, 7, 8],
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().button_padding.x = 2.;
+            let width = (ui.available_width() + 3.) / choices.len() as f32 - 3.;
+            for &m in choices {
+                let on = s.mat == m;
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 31.), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(r, 6, if on { PALE } else { SOFT });
+                let name = MAT[m as usize].0;
+                txt(
+                    p,
+                    r.center() + vec2(0., -3.),
+                    Align2::CENTER_CENTER,
+                    name,
+                    11.5,
+                    true,
+                    if on { BLUE } else { INK },
+                );
+                p.rect_filled(
+                    Rect::from_center_size(r.center() + vec2(0., 9.), vec2(width * 0.6, 4.)),
+                    2,
+                    color(m),
+                );
+                if resp.hovered() || on {
+                    p.rect_stroke(r, 6, Stroke::new(1., BLUE), StrokeKind::Inside);
+                }
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    s.mat = m;
+                }
+            }
+        });
+    }
+    if has_nm(&s.op) {
+        let text = match s.op.as_str() {
+            "fill" | "cmp" => "목표 높이",
+            "etch" | "hole" | "recess" | "wet" | "lateral" | "release" => "식각 깊이",
+            "base" => "기판 두께",
+            _ => "막 두께",
+        };
+        let lo = if s.op == "cmp" { 0. } else { u };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().button_padding.x = 4.;
+            ui.label(text);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_sized([24., 25.], Button::new("+").corner_radius(6))
+                    .on_hover_text(format!("+{u} nm"))
+                    .clicked()
+                {
+                    s.nm = crate::grid::snap((s.nm + u).min(10000.), u)
+                }
+                if ui
+                    .add(
+                        DragValue::new(&mut s.nm)
+                            .range(lo..=10000.)
+                            .speed(u / 2.)
+                            .suffix(" nm"),
+                    )
+                    .changed()
+                {
+                    s.nm = crate::grid::snap(s.nm, u);
+                }
+                if ui
+                    .add_sized([24., 25.], Button::new("−").corner_radius(6))
+                    .on_hover_text(format!("-{u} nm"))
+                    .clicked()
+                {
+                    s.nm = crate::grid::snap((s.nm - u).max(lo), u)
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            let width = (ui.available_width() + 3.) / 5. - 3.;
+            for n in [5., 10., 20., 50., 100.] {
+                if ui
+                    .add_sized(
+                        [width, 23.],
+                        Button::new(RichText::new(format!("{n}")).size(12.))
+                            .selected(s.nm == n)
+                            .corner_radius(6),
+                    )
+                    .on_hover_text(format!("{n} nm"))
+                    .clicked()
+                {
+                    s.nm = n;
+                }
+            }
+        });
+    }
+    if s.op == "stack" {
+        let original = s.param("secondMat", 7.) as u8;
+        let mut mat = original;
+        ui.horizontal(|ui| {
+            ui.label("두 번째 막");
+            ui.push_id("second", |ui| material(ui, &mut mat, false));
+        });
+        if mat != original {
+            s.params.insert("secondMat".into(), mat as f32);
+        }
+        let mut thick = s.param("secondNm", 10.);
+        let mut count = s.param("cycles", 2.) as usize;
+        ui.horizontal(|ui| {
+            ui.label("두께");
+            if ui
+                .add(
+                    DragValue::new(&mut thick)
+                        .range(u..=10000.)
+                        .speed(u)
+                        .suffix(" nm"),
+                )
+                .changed()
+            {
+                s.params
+                    .insert("secondNm".into(), crate::grid::snap(thick, u));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("반복");
+            if ui
+                .add(DragValue::new(&mut count).range(1..=4096).suffix("회"))
+                .changed()
+            {
+                s.params.insert("cycles".into(), count as f32);
+            }
+        });
+        ui.label(sub(format!("총 {} nm", (s.nm + thick) * count as f32)));
+    }
+    if s.op == "develop" {
+        ui.checkbox(&mut s.negative, "음성 PR");
+    }
+}
+pub(super) fn advanced(ui: &mut Ui, s: &mut Step) {
+    if s.mask >= 0
+        || matches!(
+            s.op.as_str(),
+            "multi" | "etch" | "hole" | "pvd" | "cvd" | "selective" | "epi" | "spacer" | "cmp"
+        )
+    {
+        ui.collapsing("세부 조건", |ui| {
+            let mut param = |k: &str, name: &str, def: f32, lo: f32, hi: f32| {
+                let mut val = *s.params.get(k).unwrap_or(&def);
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    if ui
+                        .add(
+                            DragValue::new(&mut val)
+                                .range(lo..=hi)
+                                .speed(if k == "arde" { 0.005 } else { 0.5 })
+                                .max_decimals(2),
+                        )
+                        .changed()
+                    {
+                        s.params.insert(k.into(), val);
+                    }
+                });
+            };
+            if s.mask >= 0 {
+                for (k, name) in [
+                    ("dx", "X 이동 nm"),
+                    ("dy", "Y 이동 nm"),
+                    ("bias", "CD 보정 nm"),
+                ] {
+                    param(k, name, 0., -500., 500.)
+                }
+                param("corner", "사각 모서리 nm", 0., 0., 1000.);
+            }
+            match s.op.as_str() {
+                "etch" | "hole" => {
+                    param("bow", "Bowing nm", 0., 0., 500.);
+                    param("notch", "Notch nm", 0., 0., 500.);
+                    param("arde", "ARDE 계수", 0., 0., 2.);
+                    param("angle", "측벽각 °", 90., 45., 90.);
+                    param("selectivity", "하부 선택비", 0., 0., 1000.);
+                    param("prRatio", "PR 선택비", 0., 0., 1000.);
+                    ui.label(sub("0은 해당 막에서 식각 정지"));
+                }
+                "selective" | "epi" => {
+                    if s.op == "epi" {
+                        param("lateralNm", "측방 성장 nm", 0., 0., 500.);
+                        param("facet", "경사면 각도 °", 54.7, 1., 89.);
+                    }
+                    let original = s.param("seedMat", 1.) as u8;
+                    let mut seed = original;
+                    ui.horizontal(|ui| {
+                        ui.label("시드 재료");
+                        ui.push_id("seed", |ui| material(ui, &mut seed, false));
+                    });
+                    if seed != original {
+                        s.params.insert("seedMat".into(), seed as f32);
+                    }
+                }
+                "spacer" => {
+                    param("wallLoss", "측벽 손실 nm", 0., 0., 500.);
+                    param("clearPct", "바닥 제거 %", 100., 0., 300.);
+                }
+                "cvd" | "pvd" => {
+                    param("topPct", "상면 비율 %", 100., 0., 200.);
+                    param("bottomPct", "바닥 비율 %", 100., 0., 200.);
+                    param(
+                        "side",
+                        "측벽 비율 %",
+                        if s.op == "cvd" { 60. } else { 10. },
+                        0.,
+                        100.,
+                    )
+                }
+                "cmp" => {
+                    param("dish", "추가 연마 nm", 0., 0., 500.);
+                    param("windowNm", "밀도 반경 nm", 0., 0., 1000.);
+                    param("densityDish", "밀도 디싱 nm", 0., 0., 1000.);
+                    param("erosion", "침식 nm", 0., 0., 1000.);
+                }
+                "multi" => {
+                    param("seconds", "시간 (초)", 60., 0.01, 36000.);
+                    ui.label(sub("재료별 속도 · nm/min"));
+                    for (i, m) in MAT.iter().enumerate().skip(1) {
+                        ui.horizontal(|ui| {
+                            ui.label(m.0);
+                            let mut rate = s.rates.get(&i.to_string()).copied().unwrap_or(0.);
+                            if ui
+                                .add(DragValue::new(&mut rate).range(0.0..=10000.))
+                                .changed()
+                            {
+                                s.rates.insert(i.to_string(), rate);
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
+pub(super) fn usage(steps: &[Step], len: usize) -> Vec<usize> {
+    let mut counts = vec![0; len];
+    for s in steps {
+        if let Some(c) = counts.get_mut(s.mask as usize) {
+            *c += 1;
+        }
+    }
+    counts
+}
+
+pub(super) fn choose_mask(s: &mut Step, id: i32) {
+    s.mask = id;
+    if id < 0 {
+        s.invert = false;
+        for k in ["bias", "dx", "dy", "corner"] {
+            s.params.remove(k);
+        }
+    }
+}
+
+pub(super) fn mask_picker(ui: &mut Ui, s: &mut Step, masks: &[Mask], die: &Die, usage: &[usize]) {
+    ui.horizontal(|ui| {
+        ui.label(sub("마스크"));
+        if s.mask >= 0 {
+            ui.checkbox(&mut s.invert, "반전");
+            let count = usage[s.mask as usize];
+            if count > 0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(sub(format!("{count}단계 사용")));
+                });
+            }
+        }
+    });
+    let id = ui.make_persistent_id("mask-choice");
+    let name = masks
+        .get(s.mask as usize)
+        .map_or("전체 영역", |m| m.name.as_str());
+    let (r, button) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, 7, if button.hovered() { PALE } else { SOFT });
+    txt(
+        &p.with_clip_rect(
+            ui.clip_rect()
+                .intersect(r.shrink2(vec2(22., 0.)).translate(vec2(-12., 0.))),
+        ),
+        r.left_center() + vec2(10., 0.),
+        Align2::LEFT_CENTER,
+        name,
+        13.,
+        true,
+        INK,
+    );
+    let a = r.right_center() - vec2(15., 2.);
+    p.add(Shape::line(
+        vec![a - vec2(4., 0.), a + vec2(0., 4.), a + vec2(4., 0.)],
+        Stroke::new(1.6, INK),
+    ));
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    let above = r.center().y > ui.ctx().screen_rect().center().y;
+    let side = if above {
+        AboveOrBelow::Above
+    } else {
+        AboveOrBelow::Below
+    };
+    popup::popup_above_or_below_widget(
+        ui,
+        id,
+        &button,
+        side,
+        PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            let old = ui.data(|d| d.get_temp::<String>(id));
+            let fresh = old.is_none();
+            let mut query = old.unwrap_or_default();
+            let search = ui.add(
+                TextEdit::singleline(&mut query)
+                    .hint_text("마스크 이름 검색")
+                    .desired_width(f32::INFINITY),
+            );
+            if fresh {
+                search.request_focus();
+            }
+            let q = quick::normalize(&query);
+            ui.data_mut(|d| d.insert_temp(id, query));
+            let mut chosen = None;
+            if ui.selectable_label(s.mask < 0, "전체 영역").clicked() {
+                chosen = Some(-1);
+            }
+            let matches: Vec<_> = masks
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| q.is_empty() || quick::normalize(&m.name).contains(&q))
+                .collect();
+            if matches.is_empty() {
+                ui.label(sub("일치하는 마스크 없음"));
+            }
+            if search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                chosen = matches.first().map(|(i, _)| *i as i32);
+            }
+            let layout = die.layout();
+            let mut scroll = ScrollArea::vertical().max_height(206.);
+            if search.changed() || fresh {
+                scroll = scroll.vertical_scroll_offset(0.);
+            }
+            scroll.show_rows(ui, 46., matches.len(), |ui, rows| {
+                for &(i, m) in &matches[rows] {
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 46.), Sense::click());
+                    if s.mask == i as i32 || resp.hovered() {
+                        ui.painter().rect_filled(r, 6, PALE);
+                    }
+                    paint_mask(
+                        ui,
+                        Rect::from_min_size(r.min + vec2(4., 3.), vec2(58., 40.)),
+                        m,
+                        &layout,
+                    );
+                    let p = ui
+                        .painter()
+                        .with_clip_rect(ui.clip_rect().intersect(r.shrink(3.)));
+                    txt(
+                        &p,
+                        r.left_center() + vec2(69., -9.),
+                        Align2::LEFT_CENTER,
+                        &m.name,
+                        12.,
+                        true,
+                        INK,
+                    );
+                    txt(
+                        &p,
+                        r.left_center() + vec2(69., 10.),
+                        Align2::LEFT_CENTER,
+                        format!("{}단계 사용", usage[i]),
+                        11.,
+                        false,
+                        MUTED,
+                    );
+                    if resp.on_hover_text(&m.name).clicked() {
+                        chosen = Some(i as i32);
+                    }
+                }
+            });
+            if let Some(i) = chosen {
+                choose_mask(s, i);
+                ui.memory_mut(|m| m.close_popup());
+            }
+        },
+    );
+}

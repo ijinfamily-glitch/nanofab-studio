@@ -412,6 +412,23 @@ impl Editor {
                 .min([next.w, next.d][k] - 1)
         }))
     }
+    pub(super) fn copy_mask(&mut self) {
+        if self.masks.len() >= 320 {
+            return;
+        }
+        let mut m = self.masks[self.index].clone();
+        let copy = self.drawing.clone();
+        let base = format!("{} 사본", m.name);
+        m.name = base.clone();
+        let mut n = 2;
+        while self.masks.iter().any(|other| other.name == m.name) {
+            m.name = format!("{base} {n}");
+            n += 1;
+        }
+        self.masks.push(m);
+        self.switch(self.masks.len() - 1);
+        self.drawing = copy;
+    }
     fn switch(&mut self, i: usize) {
         self.options.saved.insert(
             self.index,
@@ -1657,12 +1674,7 @@ impl Editor {
                 .on_hover_text("공유 마스크를 복사해 이 단계만 편집")
                 .clicked()
             {
-                let mut m = self.masks[self.index].clone();
-                let copy = self.drawing.clone();
-                m.name.push_str(" 사본");
-                self.masks.push(m);
-                self.switch(self.masks.len() - 1);
-                self.drawing = copy;
+                self.copy_mask();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.discard {
@@ -1673,9 +1685,27 @@ impl Editor {
                         self.discard = false;
                     }
                 } else {
-                    if button(ui, "이 단계에 적용", true)
-                        .on_hover_text("Ctrl+Enter")
-                        .clicked()
+                    let shared = p
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .any(|(i, s)| i != step && s.mask == self.index as i32);
+                    if button(
+                        ui,
+                        if shared {
+                            "공유 적용"
+                        } else {
+                            "이 단계에 적용"
+                        },
+                        true,
+                    )
+                    .on_hover_text(if shared {
+                        "같은 마스크를 사용하는 모든 단계에 반영합니다"
+                    } else {
+                        "현재 단계에 적용합니다"
+                    })
+                    .on_hover_text("Ctrl+Enter")
+                    .clicked()
                         || ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
                     {
                         if !self.vertices.is_empty() {
@@ -1862,6 +1892,11 @@ impl Editor {
                 Color32::DARK_RED
             },
         );
+        let sharing = match uses {
+            0 => "새 마스크".to_string(),
+            1 => "1단계 사용".to_string(),
+            _ => format!("{uses}단계 공유"),
+        };
         let (summary, color) = if self.auto {
             let mut die = p.die.clone();
             die.auto = true;
@@ -1873,14 +1908,17 @@ impl Editor {
                     if est.risk_16gb {
                         (format!("{size}  ·  16 GB 초과 가능"), Color32::DARK_RED)
                     } else {
-                        (format!("적용 시 {size}  ·  약 {:.0} MiB", est.mib), MUTED)
+                        (
+                            format!("{sharing}  ·  {size}  ·  약 {:.0} MiB", est.mib),
+                            MUTED,
+                        )
                     }
                 }
                 Err(e) => (e, Color32::DARK_RED),
             }
         } else {
             (
-                format!("공유 {uses}단계   ·   휠 확대   ·   우클릭 드래그 이동"),
+                format!("{sharing}   ·   휠 확대   ·   우클릭 드래그 이동"),
                 MUTED,
             )
         };
@@ -1899,6 +1937,24 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mask_copy_only_rebinds_the_edited_step_on_apply() {
+        let p = Project::automatic_example(0);
+        let last = p.steps.len() - 1;
+        let shared = p.steps[last].mask as usize;
+        let mut ed = Editor::new(&p, shared);
+        ed.copy_mask();
+        ed.drawing.items.pop();
+        let next = ed.commit(&p, last).unwrap();
+        assert_eq!(&next.masks[..p.masks.len()], p.masks);
+        assert_eq!(&next.steps[..last], &p.steps[..last]);
+        assert_eq!(next.steps[last].mask as usize, p.masks.len());
+        assert_eq!(
+            next.masks.last().unwrap().rects.len() + 1,
+            p.masks[shared].rects.len()
+        );
+    }
+
     #[test]
     fn grow_all_sides_in_signed_layout_across_masks() {
         let mut p = Project::automatic_example(0)

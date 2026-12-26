@@ -31,7 +31,7 @@ struct Hit {
     tag: String,
     mat: Option<u8>,
 }
-fn normalize(s: &str) -> String {
+pub(super) fn normalize(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -190,29 +190,6 @@ impl Studio {
         self.detail = self.focus.target.map_or(self.p.die.axes(), |(_, a)| a);
         self.grid = true;
     }
-    pub(super) fn add_step(&mut self, i: usize) {
-        if self.p.steps.len() >= 1024 {
-            self.message(Err("공정은 최대 1,024단계입니다".into()));
-            return;
-        }
-        let op = OPS[i].0;
-        let mat = match op {
-            "metal" => 8,
-            "spacer" => 6,
-            "epi" => 3,
-            _ => 2,
-        };
-        let mut s = Step::new(op, mat, 20., -1);
-        if op == "multi" {
-            s.rates.insert("2".into(), 100.);
-        }
-        if op == "expose" && !self.p.masks.is_empty() {
-            s.mask = 0;
-        }
-        self.p.steps.insert(self.index + 1, s);
-        self.jump(self.index + 1);
-        self.tab = 0;
-    }
     fn execute(&mut self, go: Go) {
         self.play = None;
         match go {
@@ -225,7 +202,14 @@ impl Studio {
                 self.tab = 0;
                 self.mask = Some(self.p.steps[i].mask as usize);
             }
-            Go::Add(i) => self.add_step(i),
+            Go::Add(i) => {
+                if let Err(e) = self.insert_after(
+                    self.index,
+                    composer::preset(OPS[i].0, !self.p.masks.is_empty()),
+                ) {
+                    self.message(Err(e));
+                }
+            }
             Go::Edit | Go::New => {
                 let s = &self.p.steps[self.index];
                 if !has_mask(&s.op) {
@@ -270,7 +254,15 @@ impl Studio {
     }
     pub(super) fn quick_keys(&mut self, ctx: &Context) {
         let mods = ctx.input(|i| i.modifiers);
+        if !mods.alt && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+            self.duplicate(self.index);
+            return;
+        }
         if mods.command || mods.alt {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::A)) {
+            self.open_composer(self.index);
             return;
         }
         for (key, go) in [
