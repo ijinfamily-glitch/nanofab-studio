@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 pub(super) enum Outcome {
     Editing,
     Cancel,
-    Apply(Vec<Mask>, usize),
+    Apply(Box<Project>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -69,6 +69,9 @@ impl Item {
         if !r.is_positive() {
             return false;
         }
+        if d.auto {
+            return edit_bounds(d).contains_rect(r) && !matches!(self,Self::Path(p) if !p.valid());
+        }
         match self {
             Self::Path(p) => {
                 p.valid()
@@ -96,6 +99,13 @@ impl Item {
                 copy
             }
         }
+    }
+}
+fn edit_bounds(d: &Die) -> Rect {
+    if d.auto {
+        Rect::from_min_max(pos2(-500000., -500000.), pos2(500000., 500000.))
+    } else {
+        die_rect(d)
     }
 }
 fn die_rect(d: &Die) -> Rect {
@@ -158,8 +168,8 @@ impl Drawing {
     fn move_by(&mut self, delta: Vec2, d: &Die) {
         if let Some(r) = self.bounds() {
             let delta = delta.round().clamp(
-                (-r.min.to_vec2()).ceil().min(Vec2::ZERO),
-                (die_rect(d).max - r.max).floor().max(Vec2::ZERO),
+                (edit_bounds(d).min - r.min).ceil().min(Vec2::ZERO),
+                (edit_bounds(d).max - r.max).floor().max(Vec2::ZERO),
             );
             for &i in &self.selected {
                 self.items[i].translate(delta)
@@ -256,6 +266,8 @@ enum Gesture {
 }
 pub(super) struct Editor {
     options: ops::Options,
+    auto: bool,
+    frame: Option<Rect>,
     masks: Vec<Mask>,
     index: usize,
     drawing: Drawing,
@@ -305,6 +317,8 @@ impl Editor {
         let pitch = vec2((layout.w / 6).max(1) as f32, (layout.d / 5).max(1) as f32);
         Self {
             options: Default::default(),
+            auto: p.die.auto,
+            frame: None,
             masks,
             index,
             drawing,
@@ -330,8 +344,65 @@ impl Editor {
             numeric: None,
         }
     }
+    fn draft(&self, i: usize) -> Option<&Drawing> {
+        if i == self.index {
+            Some(&self.drawing)
+        } else {
+            self.options.saved.get(&i).map(|s| &s.0)
+        }
+    }
+    fn extent(&self, d: &Die) -> Rect {
+        let mut area = die_rect(d);
+        for i in 0..self.masks.len() {
+            if let Some(draft) = self.draft(i) {
+                for item in &draft.items {
+                    area = area.union(item.bounds());
+                }
+            }
+        }
+        area
+    }
+    fn padding(&self, p: &Project) -> [usize; 4] {
+        let d = p.die.layout();
+        let r = self.extent(&d);
+        let [sx, sy] = p.die.strides();
+        let cells = |v: f32, n: usize| ((v - 0.00001).ceil() as usize).div_ceil(n);
+        [
+            cells(-r.min.x, sx),
+            cells(-r.min.y, sy),
+            cells(r.max.x - d.w as f32, sx),
+            cells(r.max.y - d.d as f32, sy),
+        ]
+    }
+    fn commit(&self, p: &Project, step: usize) -> Result<Project, String> {
+        let mut next = p.clone();
+        next.set_auto(self.auto);
+        let padding = if self.auto { self.padding(p) } else { [0; 4] };
+        let [sx, sy] = p.die.strides();
+        let offset = vec2((padding[0] * sx) as f32, (padding[1] * sy) as f32);
+        let expanded = next.die.expanded(padding)?;
+        super::review::move_bookmarks(&mut next, &expanded);
+        next.die = expanded;
+        next.masks = self.masks.clone();
+        for (i, m) in next.masks.iter_mut().enumerate() {
+            if let Some(draw) = self.draft(i) {
+                let mut draw = draw.clone();
+                for item in &mut draw.items {
+                    if !self.auto && matches!(item,Item::Box(r) if r.min.x<0. ||r.min.y<0.) {
+                        return Err("도면 밖의 사각형이 있습니다. 자동 확장을 켜세요".into());
+                    }
+                    item.translate(offset);
+                }
+                draw.write(m);
+            } else {
+                m.shift([offset.x as usize, offset.y as usize]);
+            }
+        }
+        next.steps[step].mask = self.index as i32;
+        next.validate()?;
+        Ok(next)
+    }
     fn switch(&mut self, i: usize) {
-        self.drawing.write(&mut self.masks[self.index]);
         self.options.saved.insert(
             self.index,
             (
@@ -420,7 +491,7 @@ impl Editor {
         let shift = (d.w.min(d.d) / 24).clamp(1, 12) as f32;
         let mut delta = Vec2::ZERO;
         for k in 0..2 {
-            let room = (die_rect(d).max[k] - r.max[k]).floor();
+            let room = (edit_bounds(d).max[k] - r.max[k]).floor();
             delta[k] = if room >= shift {
                 shift
             } else if r.min[k] >= shift {
@@ -571,10 +642,14 @@ fn corners(r: Rect) -> [Pos2; 4] {
 fn make(tool: Tool, a: Pos2, b: Pos2, d: &Die) -> Option<Item> {
     let r = Rect::from_two_pos(a, b);
     if tool == Tool::Circle {
-        let rad = (b - a)
-            .length()
-            .round()
-            .min(a.x.min(a.y).min(d.w as f32 - a.x).min(d.d as f32 - a.y));
+        let rad = if d.auto {
+            (b - a).length().round()
+        } else {
+            (b - a)
+                .length()
+                .round()
+                .min(a.x.min(a.y).min(d.w as f32 - a.x).min(d.d as f32 - a.y))
+        };
         return (rad > 0.).then_some(Item::Circle(a, rad));
     }
     if !r.is_positive() {
@@ -772,28 +847,50 @@ impl Editor {
             CursorIcon::Crosshair
         });
         let world = die_rect(d);
+        let bounds = edit_bounds(d);
+        let mut extent = if d.auto { self.extent(d) } else { world };
+        if d.auto && self.preview && self.cols * self.rows * self.drawing.selected.len() <= 4096 {
+            if let Some(r) = self.drawing.bounds() {
+                extent = extent
+                    .union(r.translate(vec2((self.cols - 1) as f32 * self.pitch.x, 0.)))
+                    .union(r.translate(vec2(0., (self.rows - 1) as f32 * self.pitch.y)));
+            }
+        }
+        if self.gesture.is_none() && self.frame != Some(extent) {
+            if d.auto && self.frame.is_some() && !self.frame.unwrap().contains_rect(extent) {
+                self.fit();
+            }
+            self.frame = Some(extent);
+        }
+        let frame = self.frame.unwrap_or(world);
+        let world_origin = vec2(d.offset(0), d.offset(1));
         let inner = area.shrink2(vec2(38., 39.)).translate(vec2(6., -2.));
         if let Some(pos) = resp.hover_pos() {
             let z = self.zoom;
-            self.zoom =
-                (z * (ui.input(|i| i.smooth_scroll_delta.y) * 0.004).exp()).clamp(0.5, 100.);
+            self.zoom = (z * (ui.input(|i| i.smooth_scroll_delta.y) * 0.004).exp())
+                .clamp(if d.auto { 0.03 } else { 0.5 }, 100.);
             self.pan += (pos - inner.center() - self.pan) * (1. - self.zoom / z);
         }
         if pan && resp.dragged() {
             self.pan += resp.drag_delta();
         }
-        let scale =
-            (inner.width() / world.width()).min(inner.height() / world.height()) * self.zoom;
-        let limit = (world.size() * scale + inner.size()) * 0.5 - Vec2::splat(30.);
+        let scale = (inner.width() / frame.width()).min(inner.height() / frame.height())
+            * self.zoom
+            * if d.auto { 0.84 } else { 1. };
+        let limit = if d.auto {
+            Vec2::splat(500000. * scale)
+        } else {
+            (world.size() * scale + inner.size()) * 0.5 - Vec2::splat(30.)
+        };
         self.pan = self.pan.clamp(-limit, limit);
-        let die = Rect::from_center_size(inner.center() + self.pan, world.size() * scale);
         let map = Map {
-            zero: die.left_bottom(),
+            zero: inner.center() + self.pan + vec2(-frame.center().x, frame.center().y) * scale,
             scale,
         };
+        let die = map.rect(world);
         let snapped = |a: Pos2| {
             let s = self.snap as f32;
-            world.clamp((a / s).round() * s)
+            bounds.clamp((a / s).round() * s)
         };
         let shift = ui.input(|i| i.modifiers.shift);
         let pos = resp
@@ -816,9 +913,9 @@ impl Editor {
                     let dir = vec2(delta.x.signum(), delta.y.signum());
                     let limit = |k: usize| {
                         if dir[k] > 0. {
-                            world.max[k] - a[k]
+                            bounds.max[k] - a[k]
                         } else {
-                            a[k]
+                            a[k] - bounds.min[k]
                         }
                     };
                     q = a + dir * ((x + y) * 0.5).round().min(limit(0)).min(limit(1));
@@ -838,7 +935,7 @@ impl Editor {
         if !pan && resp.drag_started_by(PointerButton::Primary) {
             if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                 let a = map.model(origin);
-                if world.contains(a) || self.tool == Tool::Select {
+                if bounds.contains(a) || self.tool == Tool::Select {
                     self.start_drag(
                         a,
                         if self.tool == Tool::Select {
@@ -852,7 +949,7 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked() && (world.contains(raw) || self.tool == Tool::Select) {
+        if resp.clicked() && (bounds.contains(raw) || self.tool == Tool::Select) {
             self.click(raw, q, scale, shift, resp.double_clicked(), d);
         }
         if resp.secondary_clicked() {
@@ -865,9 +962,19 @@ impl Editor {
         );
         let p = ui.painter().with_clip_rect(area);
         p.rect_filled(area, 10, SOFT);
-        let clip = area.shrink2(vec2(6., 8.)).intersect(die);
+        let clip = area
+            .shrink2(vec2(6., 8.))
+            .intersect(if d.auto { area } else { die });
         let dp = p.with_clip_rect(clip);
+        if d.auto {
+            dp.rect_filled(map.rect(extent), 0, Color32::from_rgb(222, 239, 255));
+        }
         dp.rect_filled(die, 0, WHITE);
+        let grid_rect = if d.auto {
+            area.shrink2(vec2(55., 36.))
+        } else {
+            die
+        };
         let step = (nice(74. / scale) / self.snap as f32).round().max(1.) * self.snap as f32;
         let minor = if step >= 5. && step % 5. == 0. {
             step / 5.
@@ -875,24 +982,24 @@ impl Editor {
             step
         };
         for k in 0..2 {
-            let min = map.model(area.left_bottom())[k].max(0.);
-            let max = map.model(area.right_top())[k].min(world.max[k]);
+            let min = map.model(grid_rect.intersect(area).left_bottom())[k].max(bounds.min[k]);
+            let max = map.model(grid_rect.intersect(area).right_top())[k].min(bounds.max[k]);
             for i in (min / minor).ceil() as i32..=(max / minor).floor() as i32 {
                 let v = i as f32 * minor;
                 let main = (v / step - (v / step).round()).abs() < 0.001;
                 let q = map.screen(pos2(v, v));
                 let (a, b, t, align) = if k == 0 {
                     (
-                        pos2(q.x, die.top()),
-                        pos2(q.x, die.bottom()),
-                        pos2(q.x, die.bottom().min(area.bottom() - 31.) + 5.),
+                        pos2(q.x, grid_rect.top()),
+                        pos2(q.x, grid_rect.bottom()),
+                        pos2(q.x, grid_rect.bottom().min(area.bottom() - 31.) + 5.),
                         Align2::CENTER_TOP,
                     )
                 } else {
                     (
-                        pos2(die.left(), q.y),
-                        pos2(die.right(), q.y),
-                        pos2(die.left().max(area.left() + 40.) - 5., q.y),
+                        pos2(grid_rect.left(), q.y),
+                        pos2(grid_rect.right(), q.y),
+                        pos2(grid_rect.left().max(area.left() + 40.) - 5., q.y),
                         Align2::RIGHT_CENTER,
                     )
                 };
@@ -909,12 +1016,21 @@ impl Editor {
                     );
                 }
                 if main {
-                    txt(&p, t, align, format!("{}", v * d.unit), 11., false, MUTED);
+                    txt(
+                        &p,
+                        t,
+                        align,
+                        format!("{:.1}", world_origin[k] + v * d.unit),
+                        11.,
+                        false,
+                        MUTED,
+                    );
                 }
             }
         }
         if let Some(g) = self.ghost {
-            for item in &Drawing::read(&self.masks[g]).items {
+            let original = Drawing::read(&self.masks[g]);
+            for item in &self.draft(g).unwrap_or(&original).items {
                 paint_item(&dp, item, map, false, true);
             }
         }
@@ -934,7 +1050,7 @@ impl Editor {
                     };
                     for &i in &self.drawing.selected {
                         let r = next.rect(self.drawing.items[i].bounds());
-                        if die.contains_rect(r.expand(-0.01)) {
+                        if d.auto || die.contains_rect(r.expand(-0.01)) {
                             paint_item(&dp, &self.drawing.items[i], next, false, true);
                         } else {
                             p.rect_stroke(
@@ -1021,19 +1137,19 @@ impl Editor {
                 dp.circle(a, 4., WHITE, Stroke::new(2., BLUE));
             }
         }
-        if resp.hovered() && world.contains(raw) && !pan {
+        if resp.hovered() && bounds.contains(raw) && !pan {
             let point = map.screen(q);
             if self.tool != Tool::Select {
                 line(
                     &dp,
-                    pos2(die.left(), point.y),
-                    pos2(die.right(), point.y),
+                    pos2(grid_rect.left(), point.y),
+                    pos2(grid_rect.right(), point.y),
                     Color32::from_black_alpha(40),
                 );
                 line(
                     &dp,
-                    pos2(point.x, die.top()),
-                    pos2(point.x, die.bottom()),
+                    pos2(point.x, grid_rect.top()),
+                    pos2(point.x, grid_rect.bottom()),
                     Color32::from_black_alpha(40),
                 );
                 dp.circle_filled(point, 2.5, BLUE);
@@ -1042,7 +1158,11 @@ impl Editor {
                 &p,
                 area.right_top() + vec2(-12., 9.),
                 Align2::RIGHT_TOP,
-                format!("X  {}    Y  {} nm", q.x * d.unit, q.y * d.unit),
+                format!(
+                    "X  {:.1}    Y  {:.1} nm",
+                    world_origin.x + q.x * d.unit,
+                    world_origin.y + q.y * d.unit
+                ),
                 12.,
                 true,
                 INK,
@@ -1054,8 +1174,8 @@ impl Editor {
             Align2::LEFT_TOP,
             format!(
                 "{} × {} nm    ·    {:.0}%",
-                world.width() * d.unit,
-                world.height() * d.unit,
+                extent.width() * d.unit,
+                extent.height() * d.unit,
                 100. * self.zoom
             ),
             12.,
@@ -1169,9 +1289,17 @@ impl Editor {
                     name: "NanoFab".into(),
                     ..Default::default()
                 };
+                let mut shapes = self.clipboard.clone();
+                // The external mask format has unsigned rectangle corners.
+                if let Some(r) = self.drawing.bounds() {
+                    let shift = -r.min.floor().to_vec2().min(Vec2::ZERO);
+                    for item in &mut shapes {
+                        item.translate(shift);
+                    }
+                }
                 Drawing {
                     repeat: None,
-                    items: self.clipboard.clone(),
+                    items: shapes,
                     selected: BTreeSet::new(),
                 }
                 .write(&mut copy);
@@ -1194,6 +1322,7 @@ impl Editor {
     }
     fn properties(&mut self, ui: &mut Ui, d: &Die) {
         let u = d.unit;
+        let bounds = edit_bounds(d);
         self.ops_panel(ui, d);
         let selected = self.drawing.selected.len();
         ui.label(title(format!(
@@ -1234,8 +1363,21 @@ impl Editor {
                 "왼쪽 아래 위치와 크기 · nm"
             }));
             ui.horizontal(|ui| {
-                changed |= nm(ui, "X", &mut a.x, u, 0., d.w as f32);
-                changed |= nm(ui, "Y", &mut a.y, u, 0., d.d as f32);
+                for (k, label) in ["X", "Y"].into_iter().enumerate() {
+                    let origin = d.offset(k) / u;
+                    let mut coord = a[k] + origin;
+                    if nm(
+                        ui,
+                        label,
+                        &mut coord,
+                        u,
+                        bounds.min[k] + origin,
+                        bounds.max[k] + origin,
+                    ) {
+                        a[k] = (coord - origin).round();
+                        changed = true;
+                    }
+                }
             });
             if selected == 1 {
                 let i = *self.drawing.selected.first().unwrap();
@@ -1252,12 +1394,12 @@ impl Editor {
                 };
                 ui.horizontal(|ui| {
                     if width > 0. {
-                        changed |= nm(ui, "선폭", &mut width, u, 1., d.w.max(d.d) as f32);
+                        changed |= nm(ui, "선폭", &mut width, u, 1., bounds.size().max_elem());
                     } else if circle {
-                        changed |= nm(ui, "지름", &mut size.x, u, 1., d.w.min(d.d) as f32);
+                        changed |= nm(ui, "지름", &mut size.x, u, 1., bounds.size().min_elem());
                     } else {
-                        changed |= nm(ui, "폭", &mut size.x, u, 1., d.w as f32);
-                        changed |= nm(ui, "높이", &mut size.y, u, 1., d.d as f32);
+                        changed |= nm(ui, "폭", &mut size.x, u, 1., bounds.width());
+                        changed |= nm(ui, "높이", &mut size.y, u, 1., bounds.height());
                     }
                 });
                 if changed {
@@ -1274,7 +1416,7 @@ impl Editor {
                     } else {
                         old.resized(Rect::from_min_size(a, size))
                     };
-                    if !item.valid(d) {
+                    if !d.auto && !item.valid(d) {
                         let b = item.bounds();
                         let offset = (die_rect(d).max - b.max).min(Vec2::ZERO)
                             - b.min.to_vec2().min(Vec2::ZERO);
@@ -1355,8 +1497,22 @@ impl Editor {
             ui.add(DragValue::new(&mut self.rows).range(1..=4096));
         });
         ui.horizontal(|ui| {
-            nm(ui, "X", &mut self.pitch.x, u, -(d.w as f32), d.w as f32);
-            nm(ui, "Y", &mut self.pitch.y, u, -(d.d as f32), d.d as f32);
+            nm(
+                ui,
+                "X",
+                &mut self.pitch.x,
+                u,
+                -bounds.width(),
+                bounds.width(),
+            );
+            nm(
+                ui,
+                "Y",
+                &mut self.pitch.y,
+                u,
+                -bounds.height(),
+                bounds.height(),
+            );
         });
         ui.add_enabled_ui(selected > 0, |ui| {
             if button(
@@ -1417,7 +1573,9 @@ impl Editor {
         });
     }
     pub(super) fn show(&mut self, ctx: &Context, p: &Project, step: usize) -> Outcome {
-        let d = &p.die.layout();
+        let mut layout = p.die.layout();
+        layout.auto = self.auto;
+        let d = &layout;
         let mut action = Outcome::Editing;
         let size = (ctx.screen_rect().size() - vec2(64., 68.)).min(vec2(1280., 850.));
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
@@ -1490,10 +1648,11 @@ impl Editor {
                 .clicked()
             {
                 let mut m = self.masks[self.index].clone();
-                self.drawing.write(&mut m);
+                let copy = self.drawing.clone();
                 m.name.push_str(" 사본");
                 self.masks.push(m);
                 self.switch(self.masks.len() - 1);
+                self.drawing = copy;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.discard {
@@ -1509,24 +1668,29 @@ impl Editor {
                             self.finish_path(d);
                         }
                         if self.vertices.is_empty() {
-                            self.drawing.write(&mut self.masks[self.index]);
-                            let mut next = p.clone();
-                            next.masks = self.masks.clone();
-                            next.steps[step].mask = self.index as i32;
-                            match next.validate() {
-                                Ok(()) => *action = Outcome::Apply(next.masks, self.index),
+                            match self.commit(p, step) {
+                                Ok(next) => *action = Outcome::Apply(Box::new(next)),
                                 Err(e) => self.error = e,
                             }
                         }
                     }
                     if button(ui, "취소", false).clicked() {
-                        self.drawing.write(&mut self.masks[self.index]);
-                        if self.masks != p.masks || !self.vertices.is_empty() {
+                        if self.auto != p.die.auto
+                            || self.masks != p.masks
+                            || !self.vertices.is_empty()
+                            || self.masks.iter().enumerate().any(|(i, m)| {
+                                self.draft(i)
+                                    .is_some_and(|d| d.items != Drawing::read(m).items)
+                            })
+                        {
                             self.discard = true;
                         } else {
                             *action = Outcome::Cancel;
                         }
                     }
+                    ui.checkbox(&mut self.auto, "자동 확장").on_hover_text(
+                        "도면 밖에 그리거나 배열을 만들면 XY와 공정 높이를 자동 확장합니다",
+                    );
                 }
             });
         });
@@ -1637,10 +1801,11 @@ impl Editor {
             },
         );
         let hint=match self.tool {
-                Tool::Select=>"빈 곳에서 드래그로 여러 개 선택   ·   Shift 추가 선택   ·   방향키 이동   ·   Ctrl+D 복제",
+                Tool::Select=>"드래그로 선택   ·   Shift 추가 선택   ·   방향키 이동   ·   Ctrl+D 복제",
                 Tool::Circle=>"원의 중심부터 바깥으로 드래그하세요. 오른쪽에서 지름을 지정할 수 있습니다.",
                 Tool::Polygon|Tool::Wire=>"점을 찍어 연결   ·   Shift 가로·세로 고정   ·   더블클릭 또는 Enter 완료   ·   Esc 중단",
                 Tool::Pan=>"드래그로 이동   ·   휠로 확대   ·   F 화면 맞춤",
+                _ if d.auto=>"도면 밖까지 드래그하세요. 하늘색 영역이 도면에 추가됩니다.",
                 _=>"대각선으로 드래그해 그리세요. V를 눌러 선택 도구로 전환합니다.",
             };
         let left = body.left_bottom() + vec2(4., 22.);
@@ -1666,14 +1831,36 @@ impl Editor {
                 Color32::DARK_RED
             },
         );
+        let (summary, color) = if self.auto {
+            let mut die = p.die.clone();
+            die.auto = true;
+            match die.expanded(self.padding(p)) {
+                Ok(next) => {
+                    let [px, py, _] = next.axes();
+                    let size = format!("{} × {} nm", next.w as f32 * px, next.d as f32 * py);
+                    let est = p.estimate_on(&next);
+                    if est.risk_16gb {
+                        (format!("{size}  ·  16 GB 초과 가능"), Color32::DARK_RED)
+                    } else {
+                        (format!("적용 시 {size}  ·  약 {:.0} MiB", est.mib), MUTED)
+                    }
+                }
+                Err(e) => (e, Color32::DARK_RED),
+            }
+        } else {
+            (
+                format!("공유 {uses}단계   ·   휠 확대   ·   우클릭 드래그 이동"),
+                MUTED,
+            )
+        };
         txt(
             ui.painter(),
             body.right_bottom() + vec2(-5., 22.),
             Align2::RIGHT_CENTER,
-            format!("공유 {uses}단계   ·   휠 확대   ·   우클릭 드래그 이동"),
+            summary,
             12.,
             false,
-            MUTED,
+            color,
         );
     }
 }
@@ -1681,6 +1868,86 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grow_all_sides_in_signed_layout_across_masks() {
+        let mut p = Project::automatic_example(0)
+            .regrid([5., 2.5, 0.5])
+            .unwrap();
+        let original = p.masks[0].rects[0];
+        let d = p.die.layout();
+        let step = p.steps.len() - 1;
+        let i = p.masks.len();
+        let mut ed = Editor::new(&p, i);
+        ed.drawing
+            .insert(
+                vec![Item::Box(Rect::from_min_max(pos2(-3., -2.), pos2(3., 3.)))],
+                &d,
+            )
+            .unwrap();
+        ed.drawing
+            .array(2, 2, vec2(d.w as f32, d.d as f32), &d)
+            .unwrap();
+        ed.switch(1);
+        ed.drawing
+            .insert(vec![Item::Circle(pos2(-4., 0.), 3.)], &d)
+            .unwrap();
+        ed.switch(i);
+        assert_eq!(ed.padding(&p), [4, 3, 2, 3]);
+        let next = ed.commit(&p, step).unwrap();
+        assert_eq!(next.die.origin, [-200, -75]);
+        assert_eq!(next.die.w, p.die.w + 6);
+        assert_eq!(
+            next.masks[0].rects[0],
+            [
+                original[0] + 8,
+                original[1] + 3,
+                original[2] + 8,
+                original[3] + 3
+            ]
+        );
+        assert_eq!(next.masks[i].rects[0], [5, 1, 11, 6]);
+        assert_eq!(next.masks[i].rects.len(), 4);
+        assert_eq!(next.masks[1].circles.last(), Some(&[4., 3., 3.]));
+        assert_eq!(p.masks.len(), i);
+        ed.auto = false;
+        assert!(ed.commit(&p, step).is_err());
+        ed.auto = true;
+        ed.drawing.move_by(vec2(30000., 0.), &d);
+        assert!(ed.commit(&p, step).is_err());
+        p.set_auto(false);
+        assert_eq!(p.version, 2);
+    }
+    #[test]
+    fn negative_boolean_and_wire_bounds() {
+        let p = Project::automatic_example(0);
+        let mut ed = Editor::new(&p, p.masks.len());
+        let d = p.die.layout();
+        ed.drawing
+            .insert(
+                vec![
+                    Item::Box(Rect::from_min_max(pos2(-10., -10.), pos2(2., 2.))),
+                    Item::Box(Rect::from_min_max(pos2(-5., -5.), pos2(10., 10.))),
+                ],
+                &d,
+            )
+            .unwrap();
+        ed.drawing.combine(&d, 2, false).unwrap();
+        assert_eq!(ed.drawing.bounds().unwrap().min, pos2(-5., -5.));
+        ed.drawing
+            .insert(
+                vec![Item::Path(Outline {
+                    points: vec![[-8., -8.], [2., 2.]],
+                    width: 5.,
+                })],
+                &d,
+            )
+            .unwrap();
+        assert_eq!(ed.padding(&p), [11, 11, 0, 0]);
+        let next = ed.commit(&p, p.steps.len() - 1).unwrap();
+        let m = next.masks.last().unwrap();
+        assert_eq!(m.paths[0].points[0], [3., 3.]);
+        assert_eq!(m.rects[0], [6, 6, 13, 13]);
+    }
     #[test]
     fn array_is_atomic_and_group_stays_on_die() {
         let d = Die::default();

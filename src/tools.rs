@@ -16,6 +16,13 @@ impl Studio {
     pub(super) fn grid_panel(&mut self, ui: &mut Ui) {
         ui.set_width(554.);
         ui.label(title("격자와 관심 영역"));
+        let mut auto = self.p.die.auto;
+        if ui
+            .checkbox(&mut auto, "자동 확장 · 마스크 XY와 공정 높이 Z")
+            .changed()
+        {
+            self.p.set_auto(auto);
+        }
         let d = &self.p.die;
         let [px, py, _] = d.axes();
         ui.label(sub(format!(
@@ -23,6 +30,18 @@ impl Studio {
             d.w as f32 * px,
             d.d as f32 * py,
             d.label()
+        )));
+        ui.label(sub(format!(
+            "원점 ({}, {}) nm    ·    {} {} nm    ·    Z 상한 {} nm",
+            d.offset(0),
+            d.offset(1),
+            if d.auto {
+                "확보 높이"
+            } else {
+                "고정 높이"
+            },
+            d.max_z,
+            (d.z_limit() * crate::grid::ticks(d.axes()[2])) as f32 / 10.
         )));
         ui.horizontal(|ui| {
             for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
@@ -110,7 +129,7 @@ impl Studio {
                     "{name}   {} × {} × {}칸   ·   {count}   ·   약 {:.0} MiB   ·   약 {:.0} ms",
                     p.die.w,
                     p.die.d,
-                    crate::grid::ticks(p.die.max_z) / crate::grid::ticks(c),
+                    n / (p.die.w * p.die.d),
                     est.mib,
                     est.ms.ceil()
                 );
@@ -119,7 +138,12 @@ impl Studio {
                 } else {
                     INK
                 }));
-                if est.pressure {
+                if est.risk_16gb {
+                    ui.colored_label(
+                        Color32::DARK_RED,
+                        "조합이 많으면 16 GB 이상 필요할 수 있습니다. ROI를 줄이세요.",
+                    );
+                } else if est.pressure {
                     ui.colored_label(
                         Color32::DARK_RED,
                         "적층 조합이 많아 한도를 넘을 수 있습니다. ROI 축소를 권장합니다.",
@@ -177,9 +201,14 @@ impl Studio {
                 ui.add(DragValue::new(&mut d.d).range(2..=10000));
             });
             ui.horizontal(|ui| {
-                ui.label("높이 한도");
+                ui.label(if d.auto {
+                    "확보 높이"
+                } else {
+                    "높이 한도"
+                });
                 if ui
-                    .add(
+                    .add_enabled(
+                        !d.auto,
                         DragValue::new(&mut d.max_z)
                             .range(1.0..=30000.)
                             .suffix(" nm"),
@@ -194,6 +223,7 @@ impl Studio {
         if let Some(p) = next {
             self.grid = false;
             if self.p != p {
+                self.grid_state = p.die.clone();
                 self.p = p;
                 self.focus = Default::default();
                 self.cam = Camera::default();
@@ -381,7 +411,7 @@ impl Studio {
                     .add(
                         DragValue::new(&mut self.target)
                             .speed(v.unit)
-                            .range(0.0..=self.p.die.max_z)
+                            .range(0.0..=self.p.die.z_limit() as f32 * self.p.die.axes()[2])
                             .suffix(" nm"),
                     )
                     .changed()

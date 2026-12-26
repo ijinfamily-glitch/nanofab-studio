@@ -310,7 +310,10 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
         return Err("GDS에 연결되지 않은 참조가 있습니다".into());
     }
     let layers = layout.layers;
-    let mut lo = [0f64; 2];
+    let start = die
+        .origin
+        .map(|v| v as f64 / crate::grid::ticks(die.unit) as f64);
+    let mut lo = start;
     let mut hi = lo;
     for p in layers.values().flatten().flatten() {
         for k in 0..2 {
@@ -323,6 +326,21 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
     }
     let [sx, sy] = die.strides();
     let mut d = die.layout();
+    if die.auto || die.origin != [0, 0] {
+        for (k, stride) in [sx, sy].into_iter().enumerate() {
+            let cells = ((start[k] - lo[k]) / stride as f64 - 1e-7).ceil() as usize;
+            if cells > 10000 {
+                return Err("GDS 범위 초과".into());
+            }
+            lo[k] = start[k] - (cells * stride) as f64;
+            d.origin[k] -= (cells * stride * crate::grid::ticks(die.unit)) as i64;
+            if k == 0 {
+                d.w += cells * stride;
+            } else {
+                d.d += cells * stride;
+            }
+        }
+    }
     d.w = d.w.max((hi[0] - lo[0] - 1e-7).ceil() as usize);
     d.d = d.d.max((hi[1] - lo[1] - 1e-7).ceil() as usize);
     if d.w.div_ceil(sx) > 10000 || d.d.div_ceil(sy) > 10000 {
@@ -410,6 +428,7 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
     }
     Ok((
         Die {
+            origin: d.origin,
             w: d.w.div_ceil(sx),
             d: d.d.div_ceil(sy),
             ..die.clone()

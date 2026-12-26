@@ -44,7 +44,11 @@ impl Studio {
             return;
         };
         let [px, py, _] = self.p.die.axes();
-        let origin = [ox as f32 * px, oy as f32 * py, 0.];
+        let origin = [
+            self.p.die.offset(0) + ox as f32 * px,
+            self.p.die.offset(1) + oy as f32 * py,
+            0.,
+        ];
         let mut open = true;
         let mut point = None;
         Window::new("정밀 ROI")
@@ -231,7 +235,7 @@ impl Studio {
                         let (m, width, height) = plane.span(v, i, j);
                         let mut value = v.position_nm(s.xyz(i, j));
                         for k in 0..3 {
-                            value[k] += origin[k];
+                            value[k] += origin[k] - v.coordinate(k, 0);
                         }
                         let [x, y, z] = value;
                         ui.label(sub(format!(
@@ -256,7 +260,10 @@ impl Studio {
             let v = ws.v.clone();
             let dims = self.slice.dims(&v);
             let xyz = std::array::from_fn(|i| {
-                (crate::grid::ticks(p[i]) / crate::grid::ticks(v.pitch[i])).min(dims[i] - 1)
+                (((p[i] * 10.).round() as i64 - v.origin.get(i).copied().unwrap_or(0)).max(0)
+                    as usize
+                    / crate::grid::ticks(v.pitch[i]))
+                .min(dims[i] - 1)
             });
             self.focus_location(xyz, &v);
             ctx.request_repaint();

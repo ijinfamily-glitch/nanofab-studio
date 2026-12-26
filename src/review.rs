@@ -13,6 +13,52 @@ struct Bookmark {
     #[serde(default)]
     pitch: Option<[f32; 3]>,
 }
+pub(super) fn move_section(s: &mut Slice, ab: &mut Option<[usize; 4]>, old: &Die, new: &Die) {
+    if old.axes() != new.axes() {
+        return;
+    }
+    let delta: [isize; 2] = std::array::from_fn(|i| {
+        ((old.origin[i] - new.origin[i]) / crate::grid::ticks(old.axes()[i]).max(1) as i64) as isize
+    });
+    let dims = [new.w, new.d];
+    if s.axis < 2 {
+        s.pos = s
+            .pos
+            .saturating_add_signed(delta[s.axis])
+            .min(dims[s.axis].saturating_sub(1));
+    }
+    if let Some(line) = ab {
+        for (i, x) in line.iter_mut().enumerate() {
+            if let Some(n) = x
+                .checked_add_signed(delta[i % 2])
+                .filter(|n| *n < dims[i % 2])
+            {
+                *x = n;
+            } else {
+                *ab = None;
+                return;
+            }
+        }
+    }
+}
+pub(super) fn move_bookmarks(p: &mut Project, new: &Die) {
+    if new == &p.die {
+        return;
+    }
+    let Some(value) = p.extra.get_mut("nativeBookmarks") else {
+        return;
+    };
+    let Ok(mut marks) = serde_json::from_value::<Vec<Bookmark>>(value.clone()) else {
+        return;
+    };
+    for m in &mut marks {
+        if m.dims == [p.die.w, p.die.d] && m.pitch.unwrap_or([m.unit; 3]) == new.axes() {
+            move_section(&mut m.s, &mut m.ab, &p.die, new);
+            m.dims = [new.w, new.d];
+        }
+    }
+    *value = serde_json::json!(marks);
+}
 #[derive(Default)]
 pub(super) struct Review {
     pub dims: Option<(usize, usize, [f32; 3])>,
@@ -310,7 +356,7 @@ impl Studio {
                 format!(
                     "{}  {} nm",
                     ["YZ", "XZ", "XY"][s.s.axis],
-                    s.s.pos as f32 * v.pitch[s.s.axis]
+                    v.coordinate(s.s.axis, s.s.pos)
                 )
             };
             Window::new(format!("단면 {}  ·  {name}", i + 1))
@@ -369,4 +415,20 @@ impl Studio {
             self.review.compare.remove(i);
         }
     }
+}
+
+#[test]
+fn section_stays_in_place_during_growth_and_undo() {
+    let p = Project::automatic_example(0);
+    let d = p.die.expanded([5, 9, 0, 0]).unwrap();
+    let mut s = Slice {
+        axis: 1,
+        pos: 12,
+        ..Default::default()
+    };
+    let mut ab = Some([0, 2, 12, 30]);
+    move_section(&mut s, &mut ab, &p.die, &d);
+    assert_eq!((s.pos, ab), (21, Some([5, 11, 17, 39])));
+    move_section(&mut s, &mut ab, &d, &p.die);
+    assert_eq!((s.pos, ab), (12, Some([0, 2, 12, 30])));
 }

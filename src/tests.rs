@@ -253,6 +253,15 @@ fn flat_gds() {
     let (_, m, _) = crate::gds::decode(&data, &sample().die).unwrap();
     assert_eq!(m[0].name, "GDS 7/2");
     assert_eq!(m[0].rects, vec![[0, 0, 4, 4]]);
+    let mut p = sample();
+    p.set_auto(true);
+    let (expanded, added, _) = crate::gds::decode(&data, &p.die).unwrap();
+    assert_eq!(expanded.origin, [-10, 0]);
+    assert_eq!(expanded.w, p.die.w + 1);
+    assert_eq!(added[0].rects, vec![[0, 0, 4, 4]]);
+    let (again, same, _) = crate::gds::decode(&data, &expanded).unwrap();
+    assert_eq!(again.origin, expanded.origin);
+    assert_eq!(same, added);
     data.pop();
     assert!(crate::gds::decode(&data, &sample().die).is_err())
 }
@@ -994,4 +1003,64 @@ fn weighted_growth_matches_distance_in_nm() {
             }
         }
     }
+}
+
+#[test]
+fn auto_height_preserves_peak_and_legacy_limit() {
+    let mut p = sample();
+    p.die.max_z = 10.;
+    p.steps.push(Step::new("stack", 2, 5., -1));
+    p.steps.push(Step::new("cmp", 2, 12., -1));
+    assert!(Engine::default().run(&p, 2).is_err());
+    p.set_auto(true);
+    let v = run(&p);
+    assert_eq!((v.peak, v.height()), (40, 12));
+    p.die.max_z = 30000.;
+    assert_eq!(run(&p).bytes(), v.bytes());
+    p.steps = vec![Step::new("base", 1, 10000., -1); 1];
+    p.steps.extend(vec![Step::new("deposit", 2, 10000., -1); 2]);
+    assert_eq!(run(&p).height(), 30000);
+    p.steps.push(Step::new("deposit", 2, 1., -1));
+    assert!(Engine::default().run(&p, 3).err().unwrap().contains("높이"));
+}
+
+#[test]
+fn signed_coordinates_survive_crop_and_file_roundtrip() {
+    let mut p = sample();
+    p.set_auto(true);
+    p.die = p.die.expanded([8, 11, 3, 2]).unwrap();
+    p.masks[0].shift([8, 11]);
+    p.steps.push(Step::new("deposit", 2, 6., 0));
+    let mut q: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(p, q);
+    assert_eq!(run(&q).position_nm([13, 16, 1]), [5., 5., 1.]);
+    let roi = q.region_xyz([3, 7, 20, 20], [0.5, 1., 0.1]).unwrap();
+    let v = run(&roi);
+    assert_eq!(v.position_nm([0, 0, 0]), [-5., -4., 0.]);
+    assert_eq!(v.position_nm([20, 9, 100]), [5., 5., 10.]);
+    assert_eq!(v.at(20, 9, 100), 2);
+    q.set_auto(false);
+    assert_eq!(q.version, 3);
+    assert!(q.die.expanded([0, 1, 0, 0]).is_err());
+    q.validate().unwrap();
+}
+
+#[test]
+fn expansion_respects_trillion_cell_limit_and_memory_warning() {
+    let mut p = sample();
+    p.set_auto(true);
+    p.die.pitch = Some([1., 1., 0.1]);
+    p.die.max_z = 30000.;
+    p.die = p.die.expanded([9000, 0, 980, 9980]).unwrap();
+    assert_eq!(p.die.z_limit(), 10000);
+    assert_eq!(p.die.max_z, 1000.);
+    assert_eq!(p.die.cells(), crate::grid::MAX_CELLS);
+    assert!(p.die.expanded([1, 0, 0, 0]).is_err());
+    assert!(!p.estimate().risk_16gb);
+    for i in 0..22 {
+        let mut s = Step::new("deposit", 2, 10., 0);
+        s.params.insert("dx".into(), i as f32);
+        p.steps.push(s);
+    }
+    assert!(p.estimate().risk_16gb);
 }

@@ -114,6 +114,22 @@ impl Drawing {
         if reverse {
             group.reverse();
         }
+        // Rasterise around the selection so negative drawing coordinates survive boolean operations.
+        let mut raster = d.clone();
+        let mut shift = Vec2::ZERO;
+        if d.auto {
+            let r = group.iter().map(Item::bounds).reduce(Rect::union).unwrap();
+            shift = -r.min.floor().to_vec2();
+            raster.w = (r.max.x.ceil() - r.min.x.floor()) as usize;
+            raster.d = (r.max.y.ceil() - r.min.y.floor()) as usize;
+            if raster.w > 500000 || raster.d > 500000 {
+                return Err("도형 연산 범위 초과".into());
+            }
+            for item in &mut group {
+                item.translate(shift);
+            }
+        }
+        let d = &raster;
         let mut rows = vec![vec![]; d.d];
         let mut events = 0;
         let mark = |x: f32| (x - 0.5).ceil().clamp(0., d.w as f32) as usize;
@@ -193,6 +209,9 @@ impl Drawing {
         }
         if out.is_empty() {
             return Err("결과가 비어 원본을 유지했습니다".into());
+        }
+        for item in &mut out {
+            item.translate(-shift);
         }
         self.delete();
         self.insert(out, d)
@@ -275,7 +294,7 @@ impl Editor {
                 }
             }
         }
-        die_rect(d).clamp(q)
+        edit_bounds(d).clamp(q)
     }
     pub(super) fn ops_panel(&mut self, ui: &mut Ui, d: &Die) {
         let n = self.drawing.selected.len();
@@ -423,7 +442,9 @@ mod tests {
             .unwrap();
         e.edit(|a| a.array(3, 2, vec2(20., 20.), &p.die));
         e.switch(1);
-        let mut reloaded = Drawing::read(&e.masks[0]);
+        assert_eq!(e.masks[0], p.masks[0]);
+        let applied = e.commit(&p, p.steps.len() - 1).unwrap();
+        let mut reloaded = Drawing::read(&applied.masks[0]);
         reloaded.unroll().unwrap();
         assert_eq!(reloaded.items.len(), 2);
         e.switch(0);

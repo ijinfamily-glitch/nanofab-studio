@@ -142,8 +142,16 @@ pub struct Die {
     pub pitch: Option<[f32; 3]>,
     #[serde(rename = "maxZ")]
     pub max_z: f32,
+    #[serde(rename = "autoExpand", skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    // Signed world coordinates in units of 0.1 nm, independent of pitch.
+    #[serde(rename = "originTenths", skip_serializing_if = "zero_origin")]
+    pub origin: [i64; 2],
     #[serde(flatten)]
     pub extra: Extra,
+}
+fn zero_origin(o: &[i64; 2]) -> bool {
+    *o == [0, 0]
 }
 impl Default for Die {
     fn default() -> Self {
@@ -153,6 +161,8 @@ impl Default for Die {
             unit: 5.,
             pitch: None,
             max_z: 900.,
+            auto: false,
+            origin: [0; 2],
             extra: Extra::new(),
         }
     }
@@ -176,7 +186,8 @@ impl Project {
         if self.name.trim().is_empty() {
             return Err("프로젝트 이름을 입력하세요".into());
         }
-        if self.version != if d.pitch.is_some() { 2 } else { 1 }
+        if self.version != d.format_version()
+            || d.origin.iter().any(|&n| n.unsigned_abs() > 1_000_000_000)
             || self.steps.is_empty()
             || self.steps.len() > 1024
             || self.masks.len() > 320
@@ -289,7 +300,10 @@ impl Project {
                     return Err(format!("{}단계 {} 옵션 미지원 또는 범위 초과", i + 1, key));
                 }
             }
-            if op == "stack" && (s.nm + s.param("secondNm", 10.)) * s.param("cycles", 2.) > d.max_z
+            if op == "stack"
+                && crate::grid::ticks(s.nm + s.param("secondNm", 10.))
+                    * s.param("cycles", 2.) as usize
+                    > d.z_limit() * crate::grid::ticks(z)
             {
                 return Err("반복 적층 높이가 격자 한도를 넘습니다".into());
             }

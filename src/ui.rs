@@ -181,6 +181,7 @@ struct Workspace {
     comparisons: [Option<(Plane, TextureHandle)>; 4],
 }
 pub struct Studio {
+    grid_state: Die,
     review: review::Review,
     batch: batch::Batch,
     tab: usize,
@@ -273,7 +274,7 @@ impl Studio {
                 wake.request_repaint()
             }
         });
-        let mut p = example(0);
+        let mut p = Project::automatic_example(0);
         crate::recovery::identify(&mut p);
         let mut a = Self {
             index: p.steps.len() - 1,
@@ -292,6 +293,7 @@ impl Studio {
             focus: Default::default(),
             backup: None,
             recovered: false,
+            grid_state: p.die.clone(),
             saved: p.clone(),
             p,
             undo: vec![],
@@ -341,6 +343,18 @@ impl Studio {
         a
     }
     fn run(&mut self) {
+        let old = std::mem::replace(&mut self.grid_state, self.p.die.clone());
+        if old.origin != self.p.die.origin
+            || old.axes() != self.p.die.axes()
+            || (old.w, old.d) != (self.p.die.w, self.p.die.d)
+        {
+            review::move_section(&mut self.slice, &mut self.ab, &old, &self.p.die);
+            self.anchor = None;
+            self.view = None;
+            self.reference = None;
+            self.review.dimensions_changed();
+            self.focus = Default::default();
+        }
         self.report.clear();
         self.review.clear();
         if self.reference.as_ref().is_some_and(|(v, _)| {
@@ -359,6 +373,11 @@ impl Studio {
             .store(self.gen, std::sync::atomic::Ordering::Relaxed);
         self.pending = true;
         self.error.clear();
+        if self.p.validate().is_ok() && self.p.estimate().risk_16gb {
+            self.message(Ok(
+                "메모리 주의 · 적층 조합에 따라 16 GB 초과 가능 · ROI 축소 권장".into(),
+            ));
+        }
         self.points.clear();
         self.focus.refresh(&self.p);
         *self.inbox.lock().unwrap() =
@@ -386,6 +405,7 @@ impl Studio {
                 self.recovered = true;
             }
             Action::Load(mut p) => {
+                self.grid_state = p.die.clone();
                 self.focus = Default::default();
                 crate::recovery::identify(&mut p);
                 self.batch = Default::default();
@@ -494,7 +514,15 @@ impl Studio {
             )?;
             let mut p = self.p.clone();
             let n = masks.len();
+            let delta = std::array::from_fn(|i| {
+                (p.die.origin[i] - die.origin[i]) as usize / crate::grid::ticks(die.unit)
+            });
+            for m in &mut p.masks {
+                m.shift(delta);
+            }
+            review::move_bookmarks(&mut p, &die);
             p.die = die;
+            p.die.fit_reserve();
             p.masks.extend(masks);
             p.validate()?;
             Ok((
@@ -594,6 +622,17 @@ impl Studio {
             }
             match result {
                 Ok(v) => {
+                    let peak = (v.peak * crate::grid::ticks(v.unit)) as f32 / 10.;
+                    if self.p.die.auto && peak > self.p.die.max_z {
+                        let clean = !self.dirty();
+                        self.p.die.max_z = peak;
+                        if clean {
+                            self.saved.die.max_z = peak;
+                        } else {
+                            self.backup = Some(Instant::now());
+                        }
+                        self.message(Ok(format!("높이 자동 확장 · {peak} nm")));
+                    }
                     self.slice.pos = self.slice.pos.min(self.slice.dims(&v)[self.slice.axis] - 1);
                     let dims = (v.w, v.d, v.pitch);
                     if self.review.dims.is_some_and(|old| old != dims) {
@@ -700,6 +739,7 @@ impl Studio {
                 if self.undo.is_empty()
                     || now.duration_since(self.last_edit) > Duration::from_millis(350)
                     || before.0.steps.len() != self.p.steps.len()
+                    || before.0.die != self.p.die
                     || before.0.masks.len() != self.p.masks.len()
                 {
                     self.undo.push(before);
@@ -839,7 +879,7 @@ impl Studio {
                         for (i, name) in EXAMPLES.iter().enumerate() {
                             if ui.button(*name).clicked() {
                                 ui.close_menu();
-                                self.request(Action::Load(example(i)))
+                                self.request(Action::Load(Project::automatic_example(i)))
                             }
                         }
                     });
@@ -946,7 +986,7 @@ impl Studio {
                         .on_hover_text("앱 CPU 사용률 · 1코어 100% / 실제 상주 메모리");
                     let d = &self.p.die;
                     ui.label(sub(format!(
-                        "   {} 스레드 · {}     /     {} nm 격자     /     {} × {} nm",
+                        "   {} 스레드 · {}     /     {} nm 격자     /     {} {} × {} nm",
                         rayon::current_num_threads(),
                         if self.limited {
                             "16 GB 제한"
@@ -954,6 +994,7 @@ impl Studio {
                             "OS 제한 미적용"
                         },
                         d.label(),
+                        if d.auto { "자동" } else { "고정" },
                         d.w as f32 * d.axes()[0],
                         d.d as f32 * d.axes()[1]
                     )));
@@ -971,9 +1012,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.4"
+                            "1.5"
                         } else {
-                            "NanoFab Studio    1.4"
+                            "NanoFab Studio    1.5"
                         }));
                     });
                 });
@@ -1780,17 +1821,18 @@ impl Studio {
             ui.spacing_mut().slider_width = (ui.available_width() - 178.).clamp(43., 240.);
         }
         ui.add(Slider::new(&mut self.slice.pos, 0..=limit).show_value(false));
-        let mut val = self.slice.pos as f32 * v.pitch[axis];
+        let origin = v.coordinate(axis, 0);
+        let mut val = v.coordinate(axis, self.slice.pos);
         if ui
             .add(
                 DragValue::new(&mut val)
                     .speed(v.pitch[axis])
                     .suffix(" nm")
-                    .range(0.0..=limit as f32 * v.pitch[axis]),
+                    .range(origin..=v.coordinate(axis, limit)),
             )
             .changed()
         {
-            self.slice.pos = (val / v.pitch[axis]).round() as usize
+            self.slice.pos = (((val - origin) / v.pitch[axis]).round() as usize).min(limit)
         }
     }
     fn scene(&mut self, ui: &mut Ui, r: Rect, ws: &mut Workspace) {
@@ -2053,6 +2095,16 @@ impl Studio {
         let xmax = ((plot.right().min(img.right()) - img.left()) / interval).round() as usize;
         let ymin = ((img.bottom() - plot.bottom()) / interval).ceil().max(0.) as usize;
         let ymax = ((img.bottom() - plot.top().max(img.top())) / interval).round() as usize;
+        let [ox, oy] = if s.ab.is_some() {
+            [0., 0.]
+        } else {
+            let [x, y, z] = v.position_nm([0; 3]);
+            match s.s.axis {
+                0 => [y, z],
+                1 => [x, z],
+                _ => [x, y],
+            }
+        };
         for i in xmin..=xmax {
             let x = img.left() + i as f32 * interval;
             if x > img.right() + 0.5 || x > plot.right() + 0.5 {
@@ -2063,7 +2115,7 @@ impl Studio {
                 p,
                 pos2(x, plot.bottom() + 4.),
                 Align2::CENTER_TOP,
-                format!("{}", i as f32 * step),
+                format!("{:.1}", ox + i as f32 * step),
                 11.,
                 false,
                 MUTED,
@@ -2079,7 +2131,7 @@ impl Studio {
                 p,
                 pos2(plot.left() - 6., y),
                 Align2::RIGHT_CENTER,
-                format!("{}", i as f32 * step),
+                format!("{:.1}", oy + i as f32 * step),
                 11.,
                 false,
                 MUTED,
@@ -2367,9 +2419,8 @@ impl Studio {
                 .editor
                 .get_or_insert_with(|| editor::Editor::new(&self.p, i));
             match ed.show(ctx, &self.p, self.index) {
-                editor::Outcome::Apply(masks, index) => {
-                    self.p.masks = masks;
-                    self.p.steps[self.index].mask = index as i32;
+                editor::Outcome::Apply(next) => {
+                    self.p = *next;
                     self.mask = None;
                     self.editor = None;
                     self.last_edit = Instant::now() - Duration::from_secs(1);
@@ -2384,7 +2435,7 @@ impl Studio {
         if self.help {
             let modal=Modal::new("guide".into()).show(ctx,|ui|{
  ui.set_width(448.);ui.label(title("NanoFab Studio 사용법"));
- for t in ["분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
+ for t in ["마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Z 취소    Ctrl+Shift+Z 다시","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."]{ui.label(t);ui.add_space(3.);}
  if button(ui,"확인",true).clicked(){self.help=false}
  });
             if modal.should_close() {

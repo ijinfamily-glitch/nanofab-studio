@@ -13,12 +13,19 @@ pub struct Volume {
     pub d: usize,
     pub unit: f32,
     pub pitch: [f32; 3],
+    pub origin: [i64; 2],
+    pub peak: usize,
     pub ids: Vec<u32>,
     pub stacks: Vec<Vec<u8>>,
 }
 impl Volume {
     pub fn position_nm(&self, p: [usize; 3]) -> [f32; 3] {
-        std::array::from_fn(|i| (p[i] * crate::grid::ticks(self.pitch[i])) as f32 / 10.)
+        std::array::from_fn(|i| self.coordinate(i, p[i]))
+    }
+    pub fn coordinate(&self, i: usize, cell: usize) -> f32 {
+        (self.origin.get(i).copied().unwrap_or(0)
+            + (cell * crate::grid::ticks(self.pitch[i])) as i64) as f32
+            / 10.
     }
     // A depth increment advances each face only when its axis has accumulated
     // a cell. All directions share an iteration for a cubic grid.
@@ -61,6 +68,8 @@ impl Volume {
             w: d.w,
             d: d.d,
             unit: d.axes()[2],
+            origin: d.origin,
+            peak: 0,
             pitch: d.axes(),
             ids: vec![0; d.w * d.d],
             stacks: vec![vec![]],
@@ -74,7 +83,7 @@ impl Volume {
         let n = (s.nm / self.unit).round() as usize;
         let mask = pattern(p, s);
         crate::runtime::check()?;
-        let max = (p.die.max_z / self.unit).round() as usize;
+        let max = p.die.z_limit();
         let side = match op {
             "ald" | "coat" | "metal" | "spacer" | "wet" | "release" | "strip" | "lateral" => n,
             "cvd" | "pvd" => (n as f32 * s.param("side", if op == "cvd" { 60. } else { 10. })
@@ -111,7 +120,11 @@ impl Volume {
             modify(c, s, n, side, h, self.unit);
             trim(c);
             if c.len() > max {
-                return Err(format!("{} 높이 한도 {} nm 초과", s.name, p.die.max_z));
+                return Err(format!(
+                    "{} 높이 한도 {} nm 초과",
+                    s.name,
+                    max as f32 * self.unit
+                ));
             }
             return Ok(());
         }
@@ -134,7 +147,11 @@ impl Volume {
                     }
                     trim(&mut c);
                     if c.len() > max {
-                        return Err(format!("{} 높이 한도 {} nm 초과", s.name, p.die.max_z));
+                        return Err(format!(
+                            "{} 높이 한도 {} nm 초과",
+                            s.name,
+                            max as f32 * self.unit
+                        ));
                     }
                     keys[k][j] = intern(&mut lookup, &c, &mut bytes)?;
                 }
@@ -761,6 +778,8 @@ impl Checkpoint {
                 w: v.w,
                 d: v.d,
                 unit: v.unit,
+                origin: v.origin,
+                peak: v.peak,
                 pitch: v.pitch,
             }),
             keys,
@@ -824,7 +843,7 @@ impl Engine {
         let same = self
             .prev
             .as_ref()
-            .filter(|q| p.die == q.die)
+            .filter(|q| p.die.same_grid(&q.die))
             .map_or(0, |q| {
                 p.steps
                     .iter()
@@ -845,6 +864,11 @@ impl Engine {
             };
             get(same - 1).zip(get(end)).and_then(|(base, prior)| {
                 patch_columns(self.prev.as_ref()?, p, same, end, &base, &prior)
+            })
+        } else if same == 0 && p.die.auto {
+            self.prev.as_ref().and_then(|old| {
+                let (_, prior) = self.cache.iter().find(|(i, _)| *i == end)?;
+                grow_columns(old, p, end, &prior.restore())
             })
         } else {
             None
@@ -871,6 +895,7 @@ impl Engine {
             crate::runtime::check()?;
             v.apply(p, &p.steps[i])
                 .map_err(|err| format!("{}단계 · {}", i + 1, err))?;
+            v.peak = v.peak.max(v.height());
             if i == end
                 || (i + 1 == end && v.bytes() <= 64 * 1024 * 1024)
                 || v.bytes() <= 4_000_000 && end - i < 12
@@ -887,6 +912,126 @@ impl Engine {
     }
 }
 
+fn local(s: &Step) -> bool {
+    matches!(
+        s.op.as_str(),
+        "base"
+            | "deposit"
+            | "stack"
+            | "resist"
+            | "expose"
+            | "develop"
+            | "ash"
+            | "hole"
+            | "etch"
+            | "multi"
+            | "cmp"
+            | "fill"
+            | "selective"
+            | "epi"
+            | "oxide"
+            | "silicide"
+            | "clean"
+    ) && !profile::enabled(s)
+        && s.param("angle", 90.) == 90.
+}
+
+// Bit 31 marks new or changed sites. The low bits encode which masks apply.
+// Only those sites need a new stack, shared across equal mask combinations.
+fn grow_columns(old: &Project, p: &Project, end: usize, prior: &Volume) -> Option<Volume> {
+    let d = &p.die;
+    if !d.auto
+        || d.axes() != old.die.axes()
+        || (d.w <= prior.w && d.d <= prior.d)
+        || prior.peak > d.z_limit()
+        || old.steps.get(..=end)? != &p.steps[..=end]
+    {
+        return None;
+    }
+    let steps = &p.steps[..=end];
+    let active = || steps.iter().filter(|s| !s.off);
+    if !active().all(local) || active().filter(|s| s.mask >= 0).count() > 31 {
+        return None;
+    }
+    let padding = |i: usize| {
+        let diff = usize::try_from(old.die.origin[i] - d.origin[i]).ok()?;
+        let stride = crate::grid::ticks(d.axes()[i]);
+        diff.is_multiple_of(stride).then_some(diff / stride)
+    };
+    let (left, bottom) = (padding(0)?, padding(1)?);
+    if left + prior.w > d.w || bottom + prior.d > d.d {
+        return None;
+    }
+    const DIRTY: u32 = 1 << 31;
+    let mut v = Volume::new(d);
+    v.peak = prior.peak;
+    for (y, row) in v.ids.chunks_mut(d.w).enumerate() {
+        if (bottom..bottom + prior.d).contains(&y) {
+            row[..left].fill(DIRTY);
+            row[left + prior.w..].fill(DIRTY);
+        } else {
+            row.fill(DIRTY);
+        }
+    }
+    for (bit, s) in active().filter(|s| s.mask >= 0).enumerate() {
+        let (before, after) = (pattern(old, s), pattern(p, s));
+        crate::runtime::check().ok()?;
+        v.ids.par_chunks_mut(d.w).enumerate().for_each(|(y, row)| {
+            for (x, key) in row.iter_mut().enumerate() {
+                let on = after[y * d.w + x];
+                if *key & DIRTY == 0 && before[(y - bottom) * prior.w + x - left] != on {
+                    *key |= DIRTY;
+                }
+                *key |= (on as u32) << bit;
+            }
+        });
+    }
+    let mut memo = HashMap::new();
+    let mut remap = vec![u32::MAX; prior.stacks.len()];
+    let mut lookup = HashMap::new();
+    let mut bytes = 0;
+    for (y, row) in v.ids.chunks_mut(d.w).enumerate() {
+        crate::runtime::check().ok()?;
+        for (x, id) in row.iter_mut().enumerate() {
+            if *id & DIRTY == 0 {
+                let k = prior.ids[(y - bottom) * prior.w + x - left] as usize;
+                if remap[k] == u32::MAX {
+                    remap[k] = intern(&mut lookup, &prior.stacks[k], &mut bytes).ok()?;
+                }
+                *id = remap[k];
+            } else if let Some(&cached) = memo.get(id) {
+                *id = cached;
+            } else {
+                if memo.len() >= 250000 {
+                    return None;
+                }
+                let mut col = Vec::new();
+                let mut bits = *id;
+                for s in active() {
+                    if s.mask >= 0 {
+                        let on = bits & 1 != 0;
+                        bits >>= 1;
+                        if !on {
+                            continue;
+                        }
+                    }
+                    modify(&mut col, s, (s.nm / v.unit).round() as usize, 0, 0, v.unit);
+                    trim(&mut col);
+                    if col.len() > d.z_limit() {
+                        return None;
+                    }
+                    v.peak = v.peak.max(col.len());
+                }
+                let key = intern(&mut lookup, &col, &mut bytes).ok()?;
+                memo.insert(*id, key);
+                *id = key;
+            }
+        }
+    }
+    v.stacks = unpack(lookup);
+    Some(v)
+}
+
 // Re-evaluate only modified XY columns after editing a mask or a local step.
 // The untouched result is reusable only if all following steps are column-local.
 fn patch_columns(
@@ -900,28 +1045,6 @@ fn patch_columns(
     if start > end || old.steps.len() <= end || end - start > 32 {
         return None;
     }
-    let local = |s: &Step| {
-        matches!(
-            s.op.as_str(),
-            "deposit"
-                | "stack"
-                | "resist"
-                | "expose"
-                | "develop"
-                | "ash"
-                | "hole"
-                | "etch"
-                | "multi"
-                | "cmp"
-                | "fill"
-                | "selective"
-                | "epi"
-                | "oxide"
-                | "silicide"
-                | "clean"
-        ) && !profile::enabled(s)
-            && s.param("angle", 90.) == 90.
-    };
     let mut dirty = vec![false; input.ids.len()];
     for i in start..=end {
         let (a, b) = (&old.steps[i], &p.steps[i]);
@@ -970,6 +1093,7 @@ fn patch_columns(
         .collect();
     let mut cells: Vec<_> = indices.par_iter().map(|&i| input.ids[i] as usize).collect();
     let mut cols = input.stacks.clone();
+    let mut peak = input.peak;
     for s in &p.steps[start..=end] {
         if s.off {
             continue;
@@ -997,9 +1121,10 @@ fn patch_columns(
                 );
                 trim(&mut col)
             }
-            if col.len() > (p.die.max_z / input.unit).round() as usize {
+            if col.len() > p.die.z_limit() {
                 return None;
             }
+            peak = peak.max(col.len());
             *id = intern(&mut lookup, &col, &mut bytes).ok()? as usize;
             table.insert(key, *id);
         }
@@ -1023,6 +1148,7 @@ fn patch_columns(
         *id = remap[k];
     }
     v.stacks = unpack(lookup);
+    v.peak = v.peak.max(peak);
     Some(v)
 }
 
@@ -1044,4 +1170,40 @@ fn checkpoint_formats_restore_exactly() {
         assert_eq!(restored.ids, v.ids);
         assert_eq!(restored.stacks, v.stacks);
     }
+}
+
+#[test]
+fn expanded_cache_matches_full_replay_including_changed_interior() {
+    let mut p: Project = serde_json::from_str(include_str!("../examples/Cu-Array.json")).unwrap();
+    p.set_auto(true);
+    let mut engine = Engine::default();
+    p.steps.push(Step::new("deposit", 3, 10., 0));
+    p.steps[3].invert = true;
+    let prior = engine.run(&p, 3).unwrap();
+    let mut q = p.clone();
+    q.die = p.die.expanded([9, 4, 16, 2]).unwrap();
+    q.masks[0].shift([9, 4]);
+    q.masks[0].rects.push([0, 1, 15, 50]);
+    q.masks[0].circles.pop();
+    let incremental = grow_columns(&p, &q, 3, &prior).unwrap();
+    let from_cache = engine.run(&q, 3).unwrap();
+    let full = Engine::default().run(&q, 3).unwrap();
+    for v in [&incremental, from_cache.as_ref()] {
+        assert_eq!(v.stats(), full.stats());
+        assert_eq!(v.origin, full.origin);
+        for y in 0..v.d {
+            for x in 0..v.w {
+                assert_eq!(v.col(x, y), full.col(x, y));
+            }
+        }
+    }
+    for r in [&mut p, &mut q] {
+        r.steps[3] = Step::new("ald", 3, 5., 0);
+    }
+    let prior = engine.run(&p, 3).unwrap();
+    assert!(grow_columns(&p, &q, 3, &prior).is_none());
+    assert_eq!(
+        engine.run(&q, 3).unwrap().stats(),
+        Engine::default().run(&q, 3).unwrap().stats()
+    );
 }

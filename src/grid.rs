@@ -35,6 +35,23 @@ fn convert(n: usize, old: f32, new: f32) -> Result<usize, String> {
     }
     Ok(a / ticks(new))
 }
+impl Mask {
+    pub fn shift(&mut self, delta: [usize; 2]) {
+        for r in &mut self.rects {
+            for (k, n) in r.iter_mut().enumerate() {
+                *n += delta[k % 2];
+            }
+        }
+        for (k, n) in delta.into_iter().enumerate() {
+            for c in &mut self.circles {
+                c[k] += n as f32;
+            }
+            for p in self.paths.iter_mut().flat_map(|path| &mut path.points) {
+                p[k] += n as f32;
+            }
+        }
+    }
+}
 impl Die {
     pub fn label(&self) -> String {
         let [x, y, z] = self.axes();
@@ -81,7 +98,8 @@ impl Project {
         d.d = convert(d.d, old[1], y)?;
         d.unit = unit;
         d.pitch = (axes != [unit; 3]).then_some(axes);
-        next.version = if d.pitch.is_some() { 2 } else { 1 };
+        next.version = d.format_version();
+        d.fit_reserve();
         if d.w > 10000 || d.d > 10000 || d.w < 2 || d.d < 2 {
             return Err(format!(
                 "{} × {}칸 · X와 Y는 각 2~10,000칸입니다. ROI를 줄이세요",
@@ -142,6 +160,11 @@ impl Project {
         let mut p = self.clone();
         p.name = format!("{} · ROI", p.name);
         p.extra.remove("nativeBookmarks");
+        if self.die.auto || self.die.origin != [0, 0] {
+            for (k, n) in [x, y].into_iter().enumerate() {
+                p.die.origin[k] += (n * ticks(self.die.axes()[k])) as i64;
+            }
+        }
         p.die.w = w;
         p.die.d = d;
         let [sx, sy] = self.die.strides();
@@ -184,10 +207,13 @@ pub struct Estimate {
     pub mib: f64,
     pub ms: f64,
     pub pressure: bool,
+    pub risk_16gb: bool,
 }
 impl Project {
     pub fn estimate(&self) -> Estimate {
-        let d = &self.die;
+        self.estimate_on(&self.die)
+    }
+    pub fn estimate_on(&self, d: &Die) -> Estimate {
         let [x, y, z] = d.axes();
         let area = d.w * d.d;
         let nz = ticks(d.max_z) / ticks(z);
@@ -276,14 +302,93 @@ impl Project {
                 1.
             };
         }
+        let nz = if d.auto {
+            height.max(nz).min(d.z_limit())
+        } else {
+            nz
+        };
         let stacks = combinations * (height.min(nz) + 128);
         let bytes = area * per_site + stacks.min(384 << 20) * 3;
         let mib = 128. + bytes as f64 / 1048576.;
         Estimate {
-            cells: d.cells(),
+            cells: area * nz,
             mib,
             ms: 0.3 + area as f64 / 1e6 * passes * 3.5,
+            // Worst case before dictionary limits and compression. Never allocate this buffer.
+            risk_16gb: area * per_site + stacks * 3 + (128 << 20) >= 16_000_000_000,
             pressure: stacks > 384 << 20 || mib > 12000.,
         }
+    }
+}
+
+impl Die {
+    pub fn format_version(&self) -> u8 {
+        if self.auto || self.origin != [0, 0] {
+            3
+        } else if self.pitch.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+    pub fn same_grid(&self, old: &Self) -> bool {
+        if !self.auto || !old.auto {
+            return self == old;
+        }
+        self.w == old.w
+            && self.d == old.d
+            && self.axes() == old.axes()
+            && self.origin == old.origin
+            && self.extra == old.extra
+    }
+    pub fn z_limit(&self) -> usize {
+        let z = ticks(self.axes()[2]).max(1);
+        if self.auto {
+            (300_000 / z).min(MAX_CELLS / self.w.max(1) / self.d.max(1))
+        } else {
+            ticks(self.max_z) / z
+        }
+    }
+    pub fn fit_reserve(&mut self) {
+        if self.auto {
+            let z = ticks(self.axes()[2]);
+            let count = ticks(self.max_z).div_ceil(z).min(self.z_limit());
+            self.max_z = (count * z) as f32 / 10.;
+        }
+    }
+    pub fn offset(&self, axis: usize) -> f32 {
+        self.origin[axis] as f32 / 10.
+    }
+    // Padding is in simulation cells. All old mask coordinates then shift by
+    // integer multiples of the drawing pitch, including on rectangular grids.
+    pub fn expanded(&self, [left, bottom, right, top]: [usize; 4]) -> Result<Self, String> {
+        let mut next = self.clone();
+        if !self.auto && [left, bottom, right, top] != [0; 4] {
+            return Err("고정 도면 밖입니다. 자동 확장을 켜세요".into());
+        }
+        next.w = self.w.saturating_add(left).saturating_add(right);
+        next.d = self.d.saturating_add(bottom).saturating_add(top);
+        if next.w > 10000 || next.d > 10000 {
+            return Err(format!(
+                "{} × {}칸 · X와 Y는 각각 최대 10,000칸입니다",
+                next.w, next.d
+            ));
+        }
+        for (axis, n) in [left, bottom].into_iter().enumerate() {
+            next.origin[axis] -= (n * ticks(self.axes()[axis])) as i64;
+        }
+        next.fit_reserve();
+        Ok(next)
+    }
+}
+impl Project {
+    pub fn set_auto(&mut self, enabled: bool) {
+        self.die.auto = enabled;
+        self.version = self.die.format_version();
+    }
+    pub fn automatic_example(i: usize) -> Self {
+        let mut p = example(i);
+        p.set_auto(true);
+        p
     }
 }
