@@ -118,14 +118,14 @@ pub fn opening(v: &Volume, x: usize, y: usize) -> Option<Opening> {
         floor: bottom as f32 * v.unit,
     })
 }
-pub fn conductive(m: u8) -> bool {
-    matches!(m, 5 | 7 | 8 | 11 | 15..=18)
+pub fn conductive(v: &Volume, m: u8) -> bool {
+    v.materials.kind(m as usize) == crate::model::Kind::Conductor
 }
 // Six-connected metal path, visiting whole vertical intervals at once.
 pub fn connected(v: &Volume, a: [usize; 3], b: [usize; 3]) -> Result<bool, String> {
     for [x, y, z] in [a, b] {
-        if x >= v.w || y >= v.d || !conductive(v.at(x, y, z)) {
-            return Err("두 점을 금속 내부에 찍어 주세요".into());
+        if x >= v.w || y >= v.d || !conductive(v, v.at(x, y, z)) {
+            return Err("두 점을 도체 내부에 찍어 주세요".into());
         }
     }
     let mut todo = vec![(a[1] * v.w + a[0], a[2])];
@@ -133,14 +133,14 @@ pub fn connected(v: &Volume, a: [usize; 3], b: [usize; 3]) -> Result<bool, Strin
     while let Some((i, z)) = todo.pop() {
         let col = &v.stacks[v.ids[i] as usize];
         let mut lo = z;
-        while lo > 0 && conductive(col[lo - 1]) {
+        while lo > 0 && conductive(v, col[lo - 1]) {
             lo -= 1
         }
         if !seen.insert((i, lo)) {
             continue;
         }
         let mut hi = z + 1;
-        while hi < col.len() && conductive(col[hi]) {
+        while hi < col.len() && conductive(v, col[hi]) {
             hi += 1
         }
         if i == b[1] * v.w + b[0] && (lo..hi).contains(&b[2]) {
@@ -155,7 +155,7 @@ pub fn connected(v: &Volume, a: [usize; 3], b: [usize; 3]) -> Result<bool, Strin
         {
             let near = &v.stacks[v.ids[j] as usize];
             for k in lo..hi.min(near.len()) {
-                if conductive(near[k]) && (k == lo || !conductive(near[k - 1])) {
+                if conductive(v, near[k]) && (k == lo || !conductive(v, near[k - 1])) {
                     todo.push((j, k))
                 }
             }

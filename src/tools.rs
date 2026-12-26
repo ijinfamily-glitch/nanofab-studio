@@ -295,7 +295,7 @@ impl Studio {
                         p.rect_filled(
                             Rect::from_two_pos(point(start, y), point(x, y + 1)),
                             0,
-                            color(last),
+                            v.materials.color(last),
                         );
                     }
                     start = x;

@@ -32,7 +32,7 @@ fn table(v: &Volume, x: usize, y: usize, runs: &[Layer]) -> String {
             "{}\t{}\t{}\t{}\t{}\t{}",
             v.coordinate(0, x),
             v.coordinate(1, y),
-            MAT[a.mat as usize].0,
+            v.materials.name(a.mat as usize),
             v.coordinate(2, a.bottom),
             v.coordinate(2, a.top),
             v.coordinate(2, a.top - a.bottom)
@@ -159,7 +159,11 @@ impl Studio {
                 p.rect_filled(
                     Rect::from_min_size(r.min + vec2(6., 8.), vec2(6., 31.)),
                     3,
-                    if a.mat == 0 { LINE } else { color(a.mat) },
+                    if a.mat == 0 {
+                        LINE
+                    } else {
+                        v.materials.color(a.mat)
+                    },
                 );
                 txt(
                     p,
@@ -168,7 +172,7 @@ impl Studio {
                     if a.mat == 0 {
                         "공극"
                     } else {
-                        MAT[a.mat as usize].0
+                        v.materials.name(a.mat as usize)
                     },
                     13.,
                     true,

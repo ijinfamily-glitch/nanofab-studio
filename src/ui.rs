@@ -13,6 +13,8 @@ mod editor;
 mod focus;
 #[path = "live.rs"]
 mod live;
+#[path = "materials.rs"]
+mod materials;
 #[path = "probe.rs"]
 mod probe;
 #[path = "quick.rs"]
@@ -215,7 +217,7 @@ struct Workspace {
     added: Option<Arc<Volume>>,
     only_added: bool,
     v: Arc<Volume>,
-    stats: [u64; 20],
+    stats: [u64; MATERIAL_CAP],
     effect: Option<(bool, String)>,
     previous_top: Option<f32>,
     mesh: Option<(Slice, Mesh)>,
@@ -234,7 +236,7 @@ pub struct Studio {
     batch: batch::Batch,
     sequence: sequence::Sequence,
     tab: usize,
-    opacity: [u8; 20],
+    opacity: [u8; MATERIAL_CAP],
     ab: Option<[usize; 4]>,
     anchor: Option<[usize; 2]>,
     reference: Option<(Arc<Volume>, String)>,
@@ -273,6 +275,7 @@ pub struct Studio {
     point_cells: [[usize; 2]; 2],
     section_zoom: f32,
     section_pan: Vec2,
+    material_dialog: Option<materials::Dialog>,
     composer: Option<composer::Composer>,
     mask: Option<usize>,
     editor: Option<editor::Editor>,
@@ -359,7 +362,7 @@ impl Studio {
             batch: Default::default(),
             sequence: Default::default(),
             tab: 0,
-            opacity: [100; 20],
+            opacity: [100; MATERIAL_CAP],
             ab: None,
             anchor: None,
             reference: None,
@@ -408,6 +411,7 @@ impl Studio {
             point_cells: [[0; 2]; 2],
             section_zoom: 1.,
             section_pan: Vec2::ZERO,
+            material_dialog: None,
             composer: None,
             mask: None,
             editor: None,
@@ -531,7 +535,7 @@ impl Studio {
                 self.ab = None;
                 self.anchor = None;
                 self.reference = None;
-                self.opacity = [100; 20];
+                self.opacity = [100; MATERIAL_CAP];
                 self.inspection_mask = 0;
                 self.target = p.steps[0].nm;
                 self.backup = None;
@@ -546,6 +550,7 @@ impl Studio {
                 self.grid = false;
                 self.editor = None;
                 self.help = false;
+                self.material_dialog = None;
                 self.composer = None;
                 self.scroll_to = true;
                 self.undo.clear();
@@ -738,7 +743,7 @@ impl Studio {
                     let previous_top = analysis
                         .effect
                         .as_ref()
-                        .and_then(|e| e.surface.map(|(_, h)| h));
+                        .map(|e| e.previous.coordinate(2, e.previous.height()));
                     if self.sequence.mode == 2 {
                         self.reference = analysis.effect.map(|e| {
                             (
@@ -790,7 +795,8 @@ impl Studio {
                 }
             }
         }
-        let modal = self.search.open
+        let modal = self.material_dialog.is_some()
+            || self.search.open
             || self.batch.open
             || self.mask.is_some()
             || self.composer.is_some()
@@ -856,7 +862,11 @@ impl Studio {
         self.batch_dialog(ctx);
         self.comparisons(ctx);
         self.focus_window(ctx);
-        if self.search.open {
+        if let Some(d) = &mut self.material_dialog {
+            if d.show(ctx, &mut self.p.materials, &mut self.p.steps[self.index]) {
+                self.material_dialog = None;
+            }
+        } else if self.search.open {
             self.search_dialog(ctx);
         } else {
             self.dialogs(ctx);
@@ -877,6 +887,7 @@ impl Studio {
                     || before.1 != self.index
                     || now.duration_since(self.last_edit) > Duration::from_millis(350)
                     || before.0.steps.len() != self.p.steps.len()
+                    || before.0.materials != self.p.materials
                     || before.0.die != self.p.die
                     || before.0.masks.len() != self.p.masks.len()
                 {
@@ -978,6 +989,10 @@ impl Studio {
                         if ui.button("다른 이름으로 저장    Ctrl+Shift+S").clicked() {
                             ui.close_menu();
                             self.save_as(true);
+                        }
+                        if ui.button("재료 추가 · 관리").clicked() {
+                            ui.close_menu();
+                            self.material_dialog = Some(materials::Dialog::new(&self.p.materials));
                         }
                         self.recent_menu(ui);
                         if let Some(path) = crate::recovery::path().filter(|p| p.is_file()) {
@@ -1222,9 +1237,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.9"
+                            "1.10"
                         } else {
-                            "NanoFab Studio    1.9"
+                            "NanoFab Studio    1.10"
                         }));
                     });
                 });
@@ -1441,7 +1456,7 @@ impl Studio {
                             p.rect_filled(
                                 Rect::from_center_size(a + vec2(41., 0.), vec2(5., 27.)),
                                 3,
-                                color(s.mat),
+                                self.p.materials.color(s.mat),
                             );
                             let mut clip = r.shrink(4.);
                             if on || resp.hovered() {
@@ -1486,6 +1501,8 @@ impl Studio {
                                 format!("{}회 반복", s.param("cycles", 2.))
                             } else if s.off {
                                 "비활성".into()
+                            } else if s.recess_target() {
+                                format!("목표 {} nm", s.nm)
                             } else if s.cmp_removal() {
                                 format!("{} nm 제거", s.nm)
                             } else if has_nm(&s.op) {
@@ -1497,7 +1514,11 @@ impl Studio {
                                 &textp,
                                 a + vec2(54., 10.),
                                 Align2::LEFT_CENTER,
-                                format!("{}   ·   {}", MAT[s.mat as usize].0, suffix),
+                                format!(
+                                    "{}   ·   {}",
+                                    self.p.materials.name(s.mat as usize),
+                                    suffix
+                                ),
                                 11.5,
                                 false,
                                 dim,
@@ -1627,6 +1648,14 @@ impl Studio {
                         let s = &mut self.p.steps[idx];
                         ui.horizontal(|ui| {
                             ui.label(sub(format!("단계 {:02}", idx + 1)));
+                            if ui
+                                .link("+ 재료")
+                                .on_hover_text("프로젝트 재료 추가 · 이름, 색상과 분류 관리")
+                                .clicked()
+                            {
+                                self.material_dialog =
+                                    Some(materials::Dialog::new(&self.p.materials));
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if idx > 0 {
                                     let mut active = !s.off;
@@ -1657,7 +1686,7 @@ impl Studio {
                             .as_ref()
                             .filter(|_| at_step)
                             .and_then(|v| v.previous_top);
-                        conditions::basic(ui, s, u, top);
+                        conditions::basic(ui, &self.p.materials, s, u, top);
                         if at_step {
                             if let Some((changed, label)) = self
                                 .view
@@ -1780,7 +1809,7 @@ impl Studio {
                                 }
                             });
                         }
-                        conditions::advanced(ui, s);
+                        conditions::advanced(ui, &self.p.materials, s);
                         if let Some(i) = copy_mask {
                             let mut editor = editor::Editor::new(&self.p, i);
                             editor.copy_mask();
@@ -1813,7 +1842,7 @@ impl Studio {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.link("전체 표시").clicked() {
                                     self.slice.hidden = 0;
-                                    self.opacity = [100; 20];
+                                    self.opacity = [100; MATERIAL_CAP];
                                     if let Some(v) = &mut self.view {
                                         v.mesh = None;
                                     }
@@ -1840,13 +1869,20 @@ impl Studio {
                                 p.rect_filled(
                                     Rect::from_center_size(a + vec2(10., 0.), Vec2::splat(13.)),
                                     4,
-                                    if on { color(i as u8) } else { LINE },
+                                    if on {
+                                        v.v.materials.color(i as u8)
+                                    } else {
+                                        LINE
+                                    },
                                 );
                                 txt(
-                                    p,
+                                    &p.with_clip_rect(p.clip_rect().intersect(Rect::from_min_max(
+                                        r.min,
+                                        r.max - vec2(100., 0.),
+                                    ))),
                                     a + vec2(25., 0.),
                                     Align2::LEFT_CENTER,
-                                    MAT[i].0,
+                                    v.v.materials.name(i),
                                     13.,
                                     false,
                                     if on { INK } else { MUTED },
@@ -1887,8 +1923,10 @@ impl Studio {
                                     self.slice.hidden = !(1 << i)
                                 }
                                 resp.on_hover_text(format!(
-                                    "{} 번 · {} 복셀 · 우클릭 단독 표시",
-                                    i, count
+                                    "{} · {} 번 · {} 복셀 · 우클릭 단독 표시",
+                                    v.v.materials.name(i),
+                                    i,
+                                    count
                                 ));
                             }
                         }
@@ -2401,7 +2439,10 @@ impl Studio {
                     &p,
                     r.left_top() + vec2(14., if self.mode == 1 { 52. } else { 9. }),
                     Align2::LEFT_TOP,
-                    format!("{}    X {x}    Y {y}    Z {z} nm", MAT[m as usize].0),
+                    format!(
+                        "{}    X {x}    Y {y}    Z {z} nm",
+                        ws.v.materials.name(m as usize)
+                    ),
                     12.,
                     true,
                     INK,
@@ -2539,7 +2580,7 @@ impl Studio {
                         let prior = s.raw(old, i, j);
                         *pixel = live::difference(prior, m);
                     } else if m != 0 && s.s.visible(m) != 0 {
-                        *pixel = color(m)
+                        *pixel = v.materials.color(m)
                     }
                 }
             }
@@ -2573,7 +2614,7 @@ impl Studio {
             let (m, width, height) = s.span(v, x, y);
             text = format!(
                 "{}{}   ·   가로 {:.2} nm    세로 {:.2} nm    ·    원본 기준",
-                MAT[m as usize].0,
+                v.materials.name(m as usize),
                 if m != 0 && s.s.visible(m) == 0 {
                     " (숨김)"
                 } else {
@@ -2583,7 +2624,10 @@ impl Studio {
                 height
             );
             if r.width() < 390. {
-                text = format!("{}  {width:.1} × {height:.1} nm", MAT[m as usize].0);
+                text = format!(
+                    "{}  {width:.1} × {height:.1} nm",
+                    v.materials.name(m as usize)
+                );
             }
             line(
                 &clipped,
@@ -2723,7 +2767,7 @@ impl Studio {
                 for x in 0..nx {
                     let [px, py, pz] = v.position_nm(plane.xyz(x, y));
                     let m = plane.raw(v, x, y);
-                    writeln!(f, "{},{},{},{}", px, py, pz, MAT[m as usize].0)?
+                    writeln!(f, "{},{},{},{}", px, py, pz, v.materials.name(m as usize))?
                 }
             }
             f.flush()

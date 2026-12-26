@@ -188,7 +188,7 @@ pub fn wiring(v: &Volume, pairs: &[Net]) -> Vec<Finding> {
                 Ok(false) => ("Open 의심", true),
                 Err(_e)
                     if [n.a, n.b].iter().any(|&[x, y, z]| {
-                        x >= v.w || y >= v.d || !inspect::conductive(v.at(x, y, z))
+                        x >= v.w || y >= v.d || !inspect::conductive(v, v.at(x, y, z))
                     }) =>
                 {
                     ("단자 없음", true)

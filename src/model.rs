@@ -23,6 +23,97 @@ pub const MAT: [(&str, u32); 20] = [
     ("Cu seed", 0xffb587),
     ("SiGe", 0xbe76cb),
 ];
+// The slice visibility mask uses one bit per material, including air.
+pub const MATERIAL_CAP: usize = u32::BITS as usize;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Conductor,
+    Insulator,
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Material {
+    pub name: String,
+    pub rgb: [u8; 3],
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Materials(pub Vec<Material>);
+
+impl Materials {
+    pub fn empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        MAT.len() + self.0.len()
+    }
+    fn custom(&self, id: usize) -> Option<&Material> {
+        self.0.get(id.checked_sub(MAT.len())?)
+    }
+    pub fn name(&self, id: usize) -> &str {
+        MAT.get(id)
+            .map(|m| m.0)
+            .or_else(|| self.custom(id).map(|m| m.name.as_str()))
+            .unwrap_or("?")
+    }
+    pub fn rgb(&self, id: u8) -> [u8; 3] {
+        let i = id as usize;
+        if let Some(&(_, c)) = MAT.get(i) {
+            [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+        } else {
+            self.custom(i).map_or([160; 3], |m| m.rgb)
+        }
+    }
+    pub fn kind(&self, id: usize) -> Kind {
+        match id {
+            5 | 7 | 8 | 11 | 15..=18 => Kind::Conductor,
+            2 | 4 | 6 => Kind::Insulator,
+            _ => self.custom(id).map_or(Kind::Other, |m| m.kind),
+        }
+    }
+    pub fn find(&self, text: &str) -> Option<usize> {
+        fn key(s: &str) -> String {
+            s.trim()
+                .to_lowercase()
+                .replace('₂', "2")
+                .replace('₃', "3")
+                .replace('₄', "4")
+        }
+        let q = key(text);
+        (0..self.len()).find(|&i| key(self.name(i)) == q)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.len() > MATERIAL_CAP {
+            return Err(format!(
+                "사용자 재료는 최대 {}개입니다",
+                MATERIAL_CAP - MAT.len()
+            ));
+        }
+        for (i, m) in self.0.iter().enumerate() {
+            let name = &m.name;
+            if name.is_empty()
+                || name.trim() != name
+                || name.chars().count() > 24
+                || name.chars().any(|c| c.is_control() || c == ',')
+                || name.starts_with(['=', '+', '-', '@'])
+                || name.parse::<usize>().is_ok()
+            {
+                return Err("재료 이름은 1~24자로 입력하세요. 숫자만 쓰거나 쉼표, 수식 접두사를 쓸 수 없습니다".into());
+            }
+            if self.find(name) != Some(MAT.len() + i) {
+                return Err(format!("이미 있는 재료 이름입니다 · {name}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub const OPS: &[(&str, &str)] = &[
     ("base", "기판"),
     ("deposit", "수직 증착"),
@@ -114,6 +205,9 @@ impl Step {
             extra: Extra::new(),
         }
     }
+    pub fn recess_target(&self) -> bool {
+        self.op == "recess" && self.param("recessTarget", 0.) == 1.
+    }
     pub fn cmp_removal(&self) -> bool {
         self.op == "cmp" && self.param("cmpRemoval", 0.) == 1.
     }
@@ -176,6 +270,12 @@ pub struct Project {
     pub name: String,
     #[serde(default)]
     pub die: Die,
+    #[serde(
+        default,
+        rename = "customMaterials",
+        skip_serializing_if = "Materials::empty"
+    )]
+    pub materials: Materials,
     pub masks: Vec<Mask>,
     pub steps: Vec<Step>,
     #[serde(flatten)]
@@ -183,6 +283,8 @@ pub struct Project {
 }
 impl Project {
     pub fn validate(&self) -> Result<(), String> {
+        self.materials.validate()?;
+        let count = self.materials.len();
         let d = &self.die;
         let axes = d.axes();
         let z = axes[2];
@@ -248,18 +350,18 @@ impl Project {
             }
             if s.name.trim().is_empty()
                 || s.mat == 14
-                || i == 0 && !matches!(s.mat, 1 | 3 | 12 | 13)
+                || i == 0 && (s.mat as usize) < MAT.len() && !matches!(s.mat, 1 | 3 | 12 | 13)
                 || (i == 0) != (op == "base")
                 || (i == 0 && s.off)
                 || s.mat == 0
-                || s.mat as usize >= MAT.len()
+                || s.mat as usize >= count
                 || s.mask < -1
                 || s.mask >= self.masks.len() as i32
                 || (!has_mask(op) && s.mask >= 0)
                 || s.nm < 0.
                 || s.nm > if op == "multi" { 30000. } else { 10000. }
                 || !crate::grid::aligned(s.nm, z)
-                || (has_nm(op) && s.nm == 0. && op != "cmp")
+                || (has_nm(op) && s.nm == 0. && !matches!(op, "cmp" | "recess"))
                 || fixed_mat(op).is_some_and(|m| m != s.mat)
             {
                 return Err(format!("{}단계 재료·격자·마스크 오류", i + 1));
@@ -286,18 +388,26 @@ impl Project {
                     }
                     "side" => matches!(op, "cvd" | "pvd") && (0.0..=100.).contains(v),
                     "seedMat" => {
-                        matches!(op, "selective" | "epi") && *v >= 1. && *v < 20. && v.fract() == 0.
+                        matches!(op, "selective" | "epi")
+                            && *v >= 1.
+                            && *v < count as f32
+                            && v.fract() == 0.
                     }
+                    "recessTarget" => op == "recess" && (*v == 0. || *v == 1.),
                     "cmpRemoval" => op == "cmp" && (*v == 0. || *v == 1.),
                     "stopMat" => {
-                        op == "cmp"
-                            && (1.0..MAT.len() as f32).contains(v)
+                        matches!(op, "cmp" | "etch" | "hole" | "multi")
+                            && (1.0..count as f32).contains(v)
+                            && (!matches!(op, "etch" | "hole") || *v != s.mat as f32)
                             && v.fract() == 0.
                             && *v != 14.
                     }
                     "dish" => op == "cmp" && (0.0..=500.).contains(v),
                     "secondMat" => {
-                        op == "stack" && (1.0..=19.).contains(v) && v.fract() == 0. && *v != 14.
+                        op == "stack"
+                            && (1.0..count as f32).contains(v)
+                            && v.fract() == 0.
+                            && *v != 14.
                     }
                     "secondNm" => {
                         op == "stack" && (z..=10000.).contains(v) && crate::grid::aligned(*v, z)
@@ -320,7 +430,7 @@ impl Project {
             if op == "multi"
                 && (s.rates.is_empty()
                     || s.rates.iter().any(|(k, v)| {
-                        !(1..20).contains(&k.parse::<usize>().unwrap_or(0))
+                        !(1..count).contains(&k.parse::<usize>().unwrap_or(0))
                             || !(0.0..=10000.).contains(v)
                     }))
             {
@@ -353,6 +463,7 @@ pub fn example(index: usize) -> Project {
             max_z: 1000.,
             ..Default::default()
         },
+        materials: Default::default(),
         steps: vec![],
         masks: vec![],
         extra: Extra::new(),

@@ -117,11 +117,17 @@ fn results(p: &Project, index: usize, q: &str, only: bool) -> Vec<Hit> {
         } else {
             ""
         };
-        let detail = [MAT[s.mat as usize].0, label(&s.op), mask, group, state]
-            .into_iter()
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
+        let detail = [
+            p.materials.name(s.mat as usize),
+            label(&s.op),
+            mask,
+            group,
+            state,
+        ]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ·  ");
         push(
             Hit {
                 go: Go::Step(i),
@@ -385,7 +391,7 @@ impl Studio {
                         p.rect_filled(
                             Rect::from_min_size(r.min + vec2(8., 9.), vec2(5., 28.)),
                             3,
-                            color(mat),
+                            self.p.materials.color(mat),
                         );
                     }
                     txt(

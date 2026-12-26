@@ -108,7 +108,7 @@ pub(super) fn trace(
                             }
                         }
                         let alpha = mesh.opacity[m as usize] as f32 / 100.;
-                        let col = color(m).to_array();
+                        let col = v.materials.color(m).to_array();
                         for k in 0..3 {
                             rgb[k] += transmission * alpha * col[k] as f32 * shade[normal];
                         }

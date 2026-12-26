@@ -1,6 +1,9 @@
 #[path = "ray.rs"]
 mod ray;
-use crate::{engine::Volume, model::MAT};
+use crate::{
+    engine::Volume,
+    model::{Materials, MATERIAL_CAP},
+};
 use egui::{Color32, ColorImage};
 use rayon::prelude::*;
 
@@ -61,7 +64,7 @@ pub struct Mesh {
     pub line: Option<[usize; 4]>,
     pub region: Option<[usize; 4]>,
     slice: Slice,
-    opacity: [u8; 20],
+    opacity: [u8; MATERIAL_CAP],
     faces: Vec<Face>,
     stretch: V,
     lo: [f32; 3],
@@ -72,15 +75,19 @@ impl Mesh {
         self.faces.len()
     }
     pub fn build(vol: &Volume, s: Slice) -> Result<Self, String> {
-        Self::with_opacity(vol, s, [100; 20])
+        Self::with_opacity(vol, s, [100; MATERIAL_CAP])
     }
-    pub fn with_opacity(vol: &Volume, s: Slice, opacity: [u8; 20]) -> Result<Self, String> {
+    pub fn with_opacity(
+        vol: &Volume,
+        s: Slice,
+        opacity: [u8; MATERIAL_CAP],
+    ) -> Result<Self, String> {
         Self::update(vol, s, opacity, None, None, None)
     }
     pub fn update(
         vol: &Volume,
         s: Slice,
-        opacity: [u8; 20],
+        opacity: [u8; MATERIAL_CAP],
         line: Option<[usize; 4]>,
         region: Option<[usize; 4]>,
         previous: Option<(&Volume, &Mesh)>,
@@ -427,9 +434,14 @@ impl Frame {
         (p.m != 0).then(|| (self.proj.inverse(i as f32 + 0.5, j as f32 + 0.5, p.z), p.m))
     }
 }
+impl Materials {
+    pub fn color(&self, m: u8) -> Color32 {
+        let [r, g, b] = self.rgb(m);
+        Color32::from_rgb(r, g, b)
+    }
+}
 pub fn color(m: u8) -> Color32 {
-    let c = MAT[m as usize].1;
-    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    Materials::default().color(m)
 }
 pub fn render(
     vol: &Volume,
@@ -613,7 +625,7 @@ pub fn render(
                         factor += 0.11
                     }
                 }
-                let [r, g, b, _] = color(px.m).to_array();
+                let [r, g, b, _] = vol.materials.color(px.m).to_array();
                 let tune = |v: u8| ((v as f32 * factor) + (factor - 1.).max(0.) * 32.) as u8;
                 *dst = Color32::from_rgb(tune(r), tune(g), tune(b))
             }

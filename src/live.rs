@@ -418,8 +418,8 @@ fn section_image(now: &Volume, old: &Volume, cut: Slice, mode: usize) -> ColorIm
                 0
             };
             *pixel = match mode {
-                0 => color(new),
-                1 => color(prior),
+                0 => now.materials.color(new),
+                1 => old.materials.color(prior),
                 _ => difference(prior, new),
             };
         }
@@ -690,6 +690,7 @@ pub(super) fn additions(prev: &Volume, now: &Volume) -> Option<Arc<Volume>> {
     Some(Arc::new(Volume {
         ids,
         stacks,
+        materials: now.materials.clone(),
         w: now.w,
         d: now.d,
         unit: now.unit,

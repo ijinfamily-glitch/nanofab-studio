@@ -219,7 +219,7 @@ impl Studio {
                                 * ny as f32) as usize;
                             let m = s.visible(s.raw(v, x.min(nx - 1), y.min(ny - 1)));
                             if m != 0 {
-                                *p = color(m);
+                                *p = v.materials.color(m);
                             }
                         }
                         f.texture =
@@ -240,7 +240,7 @@ impl Studio {
                         let [x, y, z] = value;
                         ui.label(sub(format!(
                             "{}   ({x:.1}, {y:.1}, {z:.1})    ·    {width:.1} × {height:.1} nm",
-                            MAT[m as usize].0
+                            v.materials.name(m as usize)
                         )));
                         if response.clicked() && !response.double_clicked() {
                             point = Some(value);

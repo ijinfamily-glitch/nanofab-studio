@@ -493,7 +493,7 @@ fn transparent_top_view_keeps_first_surface_pick() {
         el: std::f32::consts::FRAC_PI_2,
         ..Camera::default()
     };
-    let mut opacity = [100; 20];
+    let mut opacity = [100; MATERIAL_CAP];
     opacity[2] = 40;
     let transparent = Mesh::with_opacity(&v, s, opacity).unwrap();
     let (image, f) = render(&v, &transparent, camera, 320, 240, false);
@@ -733,7 +733,15 @@ fn update_mesh_matches_rebuild() {
     let first = Mesh::build(&v, s).unwrap();
     p.masks[0].rects[0][0] += 2;
     let updated = run(&p);
-    let m = Mesh::update(&updated, s, [100; 20], None, None, Some((&v, &first))).unwrap();
+    let m = Mesh::update(
+        &updated,
+        s,
+        [100; MATERIAL_CAP],
+        None,
+        None,
+        Some((&v, &first)),
+    )
+    .unwrap();
     let full = Mesh::build(&updated, s).unwrap();
     let draw = |mesh| render(&updated, mesh, Camera::default(), 300, 220, true).0;
     assert_eq!(m.len(), full.len());
@@ -749,11 +757,11 @@ fn ray_clip_oblique_and_box() {
         az: 0.,
         ..Default::default()
     };
-    let m = Mesh::update(&v, s, [100; 20], Some([0, 0, 19, 19]), None, None).unwrap();
+    let m = Mesh::update(&v, s, [100; MATERIAL_CAP], Some([0, 0, 19, 19]), None, None).unwrap();
     let (_, f) = render(&v, &m, cam, 180, 180, false);
     assert!(f.pick(0.25, 0.25).is_some());
     assert!(f.pick(0.75, 0.75).is_none());
-    let m = Mesh::update(&v, s, [100; 20], None, Some([1, 2, 5, 10]), None).unwrap();
+    let m = Mesh::update(&v, s, [100; MATERIAL_CAP], None, Some([1, 2, 5, 10]), None).unwrap();
     let (_, f) = render(&v, &m, cam, 180, 180, false);
     let (q, _) = f.pick(0.5, 0.5).unwrap();
     assert!((1.0..5.).contains(&q[0]) && (2.0..10.).contains(&q[1]));
@@ -871,7 +879,7 @@ fn anisotropic_slices_and_both_renderers() {
         };
         assert!((diag.span(&v, 1, 1).1 - 20.).abs() < 0.01);
         for alpha in [100, 80] {
-            let m = Mesh::with_opacity(&v, s, [alpha; 20]).unwrap();
+            let m = Mesh::with_opacity(&v, s, [alpha; MATERIAL_CAP]).unwrap();
             let (_, f) = render(
                 &v,
                 &m,
@@ -1175,4 +1183,189 @@ fn bundled_cmp_example_matches_stop_and_absolute_modes() {
     assert_eq!(stopped.stats(), e.run(&p, 23).unwrap().stats());
     p.steps[23].params.remove("stopMat");
     assert_eq!(heights(&e.run(&p, 23).unwrap()), [260., 260.]);
+}
+
+fn with_materials() -> Project {
+    let mut p = sample();
+    p.materials.0 = vec![
+        Material {
+            name: "Ru".into(),
+            rgb: [220, 55, 122],
+            kind: Kind::Conductor,
+        },
+        Material {
+            name: "Al₂O₃".into(),
+            rgb: [95, 49, 217],
+            kind: Kind::Insulator,
+        },
+    ];
+    p
+}
+
+#[test]
+fn project_materials_validate_names_ids_and_old_format() {
+    let mut p = with_materials();
+    assert_eq!(p.materials.find("al2o3"), Some(21));
+    assert!(!serde_json::to_string(&sample())
+        .unwrap()
+        .contains("customMaterials"));
+    for name in ["", "sio2", "RU", "x,y", "bad\trow", "=SUM()", "21"] {
+        p.materials.0[1].name = name.into();
+        assert!(p.validate().is_err(), "{name}");
+    }
+    let mut p = with_materials();
+    p.steps.push(Step::new("deposit", 22, 3., -1));
+    assert!(p.validate().is_err());
+    p.steps[1].mat = 20;
+    p.materials.0.remove(1);
+    while p.materials.len() <= MATERIAL_CAP {
+        p.validate().unwrap();
+        p.materials.0.push(Material {
+            name: format!("Metal {}", p.materials.len()),
+            ..Default::default()
+        });
+    }
+    assert!(p.validate().is_err());
+}
+
+#[test]
+fn material_palette_roundtrips_inspects_and_invalidates_cache() {
+    let mut p = with_materials();
+    p.steps.extend([
+        Step::new("deposit", 21, 2., -1),
+        Step::new("deposit", 20, 3., -1),
+    ]);
+    let json = serde_json::to_string(&p).unwrap();
+    let q: Project = serde_json::from_str(&json).unwrap();
+    assert_eq!(q, p);
+    let mut e = Engine::default();
+    let v = e.run(&q, 2).unwrap();
+    let a = [0, 0, 13];
+    let b = [19, 19, 14];
+    assert!(crate::inspect::connected(&v, a, b).unwrap());
+    assert_eq!(v.stats()[20], 1200);
+    assert!(crate::audit::thinnest(&v, 21, 3.).unwrap().bad);
+    assert_eq!(v.materials.name(v.at(3, 3, 13) as usize), "Ru");
+    assert_eq!(v.materials.rgb(20), [220, 55, 122]);
+    let image = |v: &Volume, alpha| {
+        let mesh = Mesh::with_opacity(v, Slice::default(), [alpha; MATERIAL_CAP]).unwrap();
+        render(v, &mesh, Camera::default(), 128, 96, false).0.pixels
+    };
+    p.materials.0[0].rgb = [20, 190, 35];
+    p.materials.0[0].kind = Kind::Other;
+    let changed = e.run(&p, 2).unwrap();
+    assert!(crate::inspect::connected(&changed, a, b).is_err());
+    for alpha in [100, 50] {
+        assert_ne!(image(&v, alpha), image(&changed, alpha));
+    }
+    assert_eq!(p.region([0, 0, 10, 10], 1.).unwrap().materials, p.materials);
+}
+
+#[test]
+fn highest_material_id_supports_growth_stop_and_visibility() {
+    let mut p = with_materials();
+    while p.materials.len() < MATERIAL_CAP {
+        p.materials.0.push(Material {
+            name: format!("M-{}", p.materials.len()),
+            ..Default::default()
+        });
+    }
+    let mut stack = Step::new("stack", 20, 2., -1);
+    stack.params.insert("secondMat".into(), 31.);
+    stack.params.insert("secondNm".into(), 1.);
+    let mut epi = Step::new("selective", 21, 3., -1);
+    epi.params.insert("seedMat".into(), 31.);
+    let mut cmp = Step::new("cmp", 21, 0., -1);
+    cmp.params.insert("stopMat".into(), 31.);
+    p.steps.extend([stack, epi, cmp]);
+    let mut e = Engine::default();
+    assert_eq!(e.run(&p, 2).unwrap().height(), 19);
+    let v = e.run(&p, 3).unwrap();
+    assert_eq!(v.height(), 16);
+    assert_eq!(v.stats()[31], 800);
+    let s = Slice {
+        hidden: 1 << 31,
+        ..Default::default()
+    };
+    assert_eq!(s.visible(31), 0);
+    assert!(Mesh::build(&v, s).is_ok());
+}
+
+#[test]
+fn vertical_and_profile_etch_obey_custom_stop_after_intermediate_film() {
+    let mut p = with_materials();
+    p.steps.extend([
+        Step::new("deposit", 20, 2., -1),
+        Step::new("deposit", 21, 3., -1),
+        Step::new("deposit", 2, 4., -1),
+    ]);
+    for op in ["etch", "hole", "multi"] {
+        let mut s = Step::new(op, 2, 20., -1);
+        if op == "multi" {
+            for i in [1, 2, 20, 21] {
+                s.rates.insert(i.to_string(), 20.);
+            }
+        } else {
+            s.params.insert("selectivity".into(), 1.);
+        }
+        p.steps.truncate(4);
+        p.steps.push(s);
+        let mut e = Engine::default();
+        assert_eq!(e.run(&p, 4).unwrap().height(), 0);
+        p.steps[4].params.insert("stopMat".into(), 20.);
+        assert_eq!(e.run(&p, 4).unwrap().height(), 12);
+        if op != "multi" {
+            p.steps[4].params.insert("angle".into(), 85.);
+            p.steps[4].params.insert("arde".into(), 0.1);
+            assert_eq!(run(&p).height(), 12);
+        }
+    }
+}
+
+#[test]
+fn recess_modes_and_mask_respect_local_material() {
+    let mut p = sample();
+    p.steps.extend([
+        Step::new("deposit", 8, 6., -1),
+        Step::new("deposit", 8, 4., 0),
+        Step::new("recess", 8, 7., 0),
+    ]);
+    let v = run(&p);
+    assert_eq!((v.col(7, 7).len(), v.col(0, 0).len()), (13, 16));
+    p.steps[3].params.insert("recessTarget".into(), 1.);
+    p.steps[3].nm = 13.;
+    assert_eq!(run(&p).stats(), v.stats());
+    p.steps[3].nm = 0.;
+    let v = run(&p);
+    assert_eq!((v.col(7, 7).len(), v.col(0, 0).len()), (10, 16));
+}
+
+#[test]
+fn bundled_ru_stop_example_limits_only_patterned_conductor() {
+    let mut p: Project = serde_json::from_str(include_str!("../examples/Ru-Stop.json")).unwrap();
+    let v = run(&p);
+    assert_eq!(v.materials.name(20), "Ru");
+    assert_eq!(v.materials.kind(21), Kind::Insulator);
+    let mut masked = p.steps[4].clone();
+    masked.params.remove("stopMat");
+    p.steps[4] = masked;
+    let without = run(&p);
+    let sites = crate::engine::pattern(&p, &p.steps[4]);
+    let mut counts = [0; 3];
+    for (i, &open) in sites.iter().enumerate() {
+        let (x, y) = (i % v.w, i / v.w);
+        let col = v.col(x, y);
+        if !open {
+            assert_eq!(col.last(), Some(&21));
+            counts[0] += 1;
+        } else if col.last() == Some(&20) {
+            assert_eq!(col.len(), 52);
+            assert_eq!(without.col(x, y).len(), 48);
+            counts[1] += 1;
+        } else {
+            assert_eq!(col.len(), 40);
+            counts[2] += 1;
+        }
+    }
+    assert!(counts.into_iter().all(|n| n > 0));
 }

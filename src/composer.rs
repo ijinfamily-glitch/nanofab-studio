@@ -4,6 +4,8 @@ pub(super) struct Composer {
     after: usize,
     query: String,
     focus: bool,
+    materials: Materials,
+    material_dialog: Option<materials::Dialog>,
     draft: Step,
     saved: std::collections::HashMap<String, Step>,
     live: live::Preview,
@@ -120,6 +122,8 @@ impl Studio {
             after,
             query: String::new(),
             focus: true,
+            materials: self.p.materials.clone(),
+            material_dialog: None,
             draft: preset("deposit", !self.p.masks.is_empty()),
             saved: Default::default(),
             live: Default::default(),
@@ -134,6 +138,14 @@ impl Studio {
         let Some(mut c) = self.composer.take() else {
             return;
         };
+        if let Some(d) = &mut c.material_dialog {
+            if d.show(ctx, &mut c.materials, &mut c.draft) {
+                c.material_dialog = None;
+                ctx.request_repaint();
+            }
+            self.composer = Some(c);
+            return;
+        }
         if let Some(pair) = c.drawing.as_deref_mut() {
             let (draft, ed) = pair;
             match ed.show(ctx, draft, c.after + 1) {
@@ -273,7 +285,16 @@ impl Studio {
                         .max_height(h - 157.)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.label(title("공정 설정"));
+                            ui.horizontal(|ui| {
+                                ui.label(title("공정 설정"));
+                                if ui
+                                    .link("+ 재료")
+                                    .on_hover_text("이 공정을 추가할 때 프로젝트에 저장됩니다")
+                                    .clicked()
+                                {
+                                    c.material_dialog = Some(materials::Dialog::new(&c.materials));
+                                }
+                            });
                             let prior = p.steps[..=c.after]
                                 .iter()
                                 .rev()
@@ -310,6 +331,7 @@ impl Studio {
                             );
                             conditions::basic(
                                 ui,
+                                &c.materials,
                                 s,
                                 p.die.axes()[2],
                                 c.live.before.as_ref().map(|v| v.coordinate(2, v.height())),
@@ -345,10 +367,11 @@ impl Studio {
                                     draw = true;
                                 }
                             }
-                            conditions::advanced(ui, s);
+                            conditions::advanced(ui, &c.materials, s);
                         });
                     c.live.ui(ui, c.after + 1, || {
                         let mut draft = p.clone();
+                        draft.materials = c.materials.clone();
                         insert(&mut draft, c.after, c.draft.clone())?;
                         Ok(draft)
                     });
@@ -385,6 +408,7 @@ impl Studio {
         }
         if draw {
             let mut draft = self.p.clone();
+            draft.materials = c.materials.clone();
             let mut step = c.draft.clone();
             conditions::choose_mask(&mut step, -1);
             match insert(&mut draft, c.after, step) {
@@ -396,6 +420,7 @@ impl Studio {
                 Err(e) => c.error = e,
             }
         } else if add {
+            let old = std::mem::replace(&mut self.p.materials, c.materials.clone());
             match self.insert_after(c.after, c.draft.clone()) {
                 Ok(()) => {
                     if keep {
@@ -403,7 +428,10 @@ impl Studio {
                     }
                     return;
                 }
-                Err(e) => c.error = e,
+                Err(e) => {
+                    self.p.materials = old;
+                    c.error = e;
+                }
             }
         }
         self.composer = Some(c);
@@ -420,6 +448,8 @@ mod tests {
             after: 0,
             query: String::new(),
             focus: false,
+            materials: Default::default(),
+            material_dialog: None,
             draft: preset("ald", true),
             saved: Default::default(),
             live: Default::default(),

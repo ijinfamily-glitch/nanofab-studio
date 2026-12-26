@@ -9,6 +9,7 @@ const MAX_SURFACE_CELLS: usize = 32_000_000;
 const AIR: u8 = 255;
 #[derive(Clone)]
 pub struct Volume {
+    pub materials: Materials,
     pub w: usize,
     pub d: usize,
     pub unit: f32,
@@ -50,12 +51,12 @@ impl Volume {
             + self.stacks.capacity() * 24
             + self.stacks.iter().map(Vec::capacity).sum::<usize>()
     }
-    pub fn stats(&self) -> [u64; 20] {
+    pub fn stats(&self) -> [u64; MATERIAL_CAP] {
         let mut n = vec![0u64; self.stacks.len()];
         for &i in &self.ids {
             n[i as usize] += 1
         }
-        let mut a = [0; 20];
+        let mut a = [0; MATERIAL_CAP];
         for (col, k) in self.stacks.iter().zip(n) {
             for &m in col {
                 a[m as usize] += k
@@ -87,6 +88,7 @@ impl Volume {
     }
     fn new(d: &Die) -> Self {
         Self {
+            materials: Default::default(),
             w: d.w,
             d: d.d,
             unit: d.axes()[2],
@@ -714,17 +716,22 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
         "etch" | "hole" | "clean" | "spacer" | "recess" | "multi" => {
             let mut t = if op == "multi" {
                 s.param("seconds", 60.) as f64
+            } else if s.recess_target() {
+                c.len().saturating_sub(n) as f64
             } else {
                 n as f64
             };
             let tolerance = (t * f32::EPSILON as f64 * 0.5).min(0.001);
-            let limit = if op == "recess" {
+            let limit = if s.recess_target() {
+                n
+            } else if op == "recess" {
                 h.saturating_sub(n)
             } else {
                 0
             };
+            let stop = s.param("stopMat", 0.) as u8;
             let mut hit = false;
-            let mut rates = [0.; 20];
+            let mut rates = [0.; MATERIAL_CAP];
             if op == "multi" {
                 for (k, v) in &s.rates {
                     rates[k.parse::<usize>().unwrap()] = *v
@@ -736,6 +743,9 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
                     break;
                 }
                 let a = *c.last().unwrap();
+                if a == stop {
+                    break;
+                }
                 let cost = if op == "multi" {
                     60. * u as f64 / rates[a as usize] as f64
                 } else if a == m {
@@ -820,6 +830,7 @@ impl Checkpoint {
             v: Arc::new(Volume {
                 ids: Vec::new(),
                 stacks: v.stacks.clone(),
+                materials: v.materials.clone(),
                 w: v.w,
                 d: v.d,
                 unit: v.unit,
@@ -888,7 +899,7 @@ impl Engine {
         let same = self
             .prev
             .as_ref()
-            .filter(|q| p.die.same_grid(&q.die))
+            .filter(|q| p.die.same_grid(&q.die) && p.materials == q.materials)
             .map_or(0, |q| {
                 p.steps
                     .iter()
@@ -936,6 +947,7 @@ impl Engine {
             Some((i, a)) => (*i + 1, Arc::unwrap_or_clone(a.restore())),
             None => (0, Volume::new(&p.die)),
         };
+        v.materials = p.materials.clone();
         for i in start..=end {
             crate::runtime::check()?;
             v.apply(p, &p.steps[i])
@@ -1010,6 +1022,7 @@ fn grow_columns(old: &Project, p: &Project, end: usize, prior: &Volume) -> Optio
     }
     const DIRTY: u32 = 1 << 31;
     let mut v = Volume::new(d);
+    v.materials = p.materials.clone();
     v.peak = prior.peak;
     for (y, row) in v.ids.chunks_mut(d.w).enumerate() {
         if (bottom..bottom + prior.d).contains(&y) {

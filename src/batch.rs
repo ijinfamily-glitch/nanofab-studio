@@ -39,17 +39,7 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
         let mat = cells[2]
             .parse::<u8>()
             .ok()
-            .or_else(|| {
-                MAT.iter()
-                    .position(|(n, _)| {
-                        n.eq_ignore_ascii_case(cells[2])
-                            || n.replace('₂', "2")
-                                .replace('₃', "3")
-                                .replace('₄', "4")
-                                .eq_ignore_ascii_case(cells[2])
-                    })
-                    .map(|i| i as u8)
-            })
+            .or_else(|| p.materials.find(cells[2]).map(|i| i as u8))
             .ok_or_else(err)?;
         let nm = if !has_nm(op) && cells[3].is_empty() {
             p.die.axes()[2]
@@ -77,12 +67,30 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
             .filter(|a| !a.is_empty())
         {
             let (k, v) = opt.split_once('=').ok_or_else(err)?;
-            let f = v.trim().parse::<f32>().map_err(|_| err())?;
+            let k = k.trim();
+            let value = v.trim();
+            let f = if matches!(k, "stopMat" | "secondMat" | "seedMat") {
+                value
+                    .parse::<u8>()
+                    .ok()
+                    .map(usize::from)
+                    .or_else(|| p.materials.find(value))
+                    .ok_or_else(err)? as f32
+            } else {
+                value.parse::<f32>().map_err(|_| err())?
+            };
             if !f.is_finite() {
                 return Err(err());
             }
             if let Some(m) = k.strip_prefix("rate.") {
-                step.rates.insert(m.into(), f);
+                let id = m
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .map(usize::from)
+                    .or_else(|| p.materials.find(m))
+                    .ok_or_else(err)?;
+                step.rates.insert(id.to_string(), f);
             } else if k == "invert" {
                 step.invert = f != 0.;
             } else {
@@ -304,6 +312,14 @@ mod tests {
         assert_eq!(s[1].param("bottomPct", 0.), 20.);
         p.steps.extend(s);
         p.validate().unwrap();
+        let named = parse("개구\tmulti\tW\t\t-1\trate.W=10,stopMat=SiO2", &p).unwrap();
+        assert_eq!(named[0].param("stopMat", 0.), 2.);
+        assert_eq!(named[0].rates["7"], 10.);
         assert!(parse("X\tpvd\tW\tabc", &p).is_err());
+        p.materials.0.push(Material {
+            name: "Ru".into(),
+            ..Default::default()
+        });
+        assert_eq!(parse("Metal\tdeposit\tru\t20", &p).unwrap()[0].mat, 20);
     }
 }

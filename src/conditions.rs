@@ -1,34 +1,51 @@
 use super::*;
 
-fn material(ui: &mut Ui, mat: &mut u8, base: bool) {
-    material_picker(ui, mat, base, false);
+fn material(ui: &mut Ui, list: &Materials, mat: &mut u8, base: bool) {
+    material_picker(ui, list, mat, base, false, 0);
 }
-fn material_picker(ui: &mut Ui, mat: &mut u8, base: bool, stop: bool) {
+fn material_picker(
+    ui: &mut Ui,
+    list: &Materials,
+    mat: &mut u8,
+    base: bool,
+    stop: bool,
+    exclude: u8,
+) {
     ComboBox::from_id_salt(("material", stop))
         .width(100.)
+        .truncate()
         .selected_text(if stop && *mat == 0 {
             "없음"
         } else {
-            MAT[*mat as usize].0
+            list.name(*mat as usize)
         })
         .show_ui(ui, |ui| {
             if stop {
                 ui.selectable_value(mat, 0, "없음");
             }
-            for (i, m) in MAT.iter().enumerate().skip(1) {
-                if i == 14 || base && !matches!(i, 1 | 3 | 12 | 13) {
+            for i in (MAT.len()..list.len()).chain(1..MAT.len()) {
+                if i == exclude as usize
+                    || i == 14
+                    || base && i < MAT.len() && !matches!(i, 1 | 3 | 12 | 13)
+                {
                     continue;
                 }
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
-                    ui.painter().rect_filled(r, 3, color(i as u8));
-                    ui.selectable_value(mat, i as u8, m.0);
+                    ui.painter().rect_filled(r, 3, list.color(i as u8));
+                    ui.selectable_value(mat, i as u8, list.name(i));
                 });
             }
         });
 }
 
-pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
+pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Option<f32>) {
+    let restricted = matches!(s.op.as_str(), "etch" | "hole");
+    let stop_id = if restricted {
+        s.param("stopMat", 0.) as u8
+    } else {
+        0
+    };
     let editable = fixed_mat(&s.op).is_none() && !matches!(s.op.as_str(), "multi" | "flip");
     ui.horizontal(|ui| {
         ui.label(sub(if s.op == "cmp" {
@@ -38,9 +55,9 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
         }));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if editable {
-                material(ui, &mut s.mat, s.op == "base");
+                material_picker(ui, list, &mut s.mat, s.op == "base", false, stop_id);
             } else if fixed_mat(&s.op).is_some() {
-                ui.label(MAT[s.mat as usize].0);
+                ui.label(list.name(s.mat as usize));
             }
         });
     });
@@ -73,55 +90,71 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
                 p.rect_filled(
                     Rect::from_center_size(r.center() + vec2(0., 9.), vec2(width * 0.6, 4.)),
                     2,
-                    color(m),
+                    list.color(m),
                 );
                 if resp.hovered() || on {
                     p.rect_stroke(r, 6, Stroke::new(1., BLUE), StrokeKind::Inside);
                 }
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if m == stop_id {
+                    p.rect_filled(r, 6, Color32::from_white_alpha(140));
+                    resp.on_hover_text("현재 정지층입니다. 먼저 정지층을 바꾸세요.");
+                } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     s.mat = m;
                 }
             }
         });
     }
-    if s.op == "cmp" {
+    if matches!(s.op.as_str(), "cmp" | "etch" | "hole" | "multi") {
         let mut stop = s.param("stopMat", 0.) as u8;
         ui.horizontal(|ui| {
-            ui.label("정지층 · Stop").on_hover_text("STOP LAYER · 각 위치에서 위부터 처음 만난 정지층을 보존합니다. 정지층이 없는 곳은 설정한 높이까지 연마합니다.");
-            ui.with_layout(Layout::right_to_left(Align::Center),|ui| material_picker(ui,&mut stop,false,true));
+            ui.label("정지층 · Stop").on_hover_text("STOP LAYER · 각 위치에서 위부터 처음 만난 정지층을 보존합니다. 정지층이 없는 곳은 원래 공정 조건을 따릅니다.");
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui| material_picker(ui,list,&mut stop,false,true,if restricted {s.mat}else{0}));
         });
         if stop == 0 {
             s.params.remove("stopMat");
         } else {
             s.params.insert("stopMat".into(), stop as f32);
         }
-        let mut mode = usize::from(s.cmp_removal());
+    }
+    let relative = s.cmp_removal() || (s.op == "recess" && !s.recess_target());
+    if matches!(s.op.as_str(), "cmp" | "recess") {
+        let mut mode = usize::from(relative);
         segment(
             ui,
             &["목표 높이", "제거 두께"],
             &mut mode,
             (ui.available_width() - 6.) / 2.,
         );
-        if (mode == 1) != s.cmp_removal() {
+        if (mode == 1) != relative {
             if let Some(h) = top {
                 s.nm = crate::grid::snap((h - s.nm).clamp(0., 10000.), u);
             }
-            if mode == 1 {
-                s.params.insert("cmpRemoval".into(), 1.);
+            let (key, enabled) = if s.op == "cmp" {
+                ("cmpRemoval", mode == 1)
             } else {
-                s.params.remove("cmpRemoval");
+                ("recessTarget", mode == 0)
+            };
+            if enabled {
+                s.params.insert(key.into(), 1.);
+            } else {
+                s.params.remove(key);
             }
         }
     }
     if has_nm(&s.op) {
         let text = match s.op.as_str() {
+            "recess" if s.recess_target() => "목표 높이",
             "cmp" if s.cmp_removal() => "제거 두께",
             "fill" | "cmp" => "목표 높이",
             "etch" | "hole" | "recess" | "wet" | "lateral" | "release" => "식각 깊이",
             "base" => "기판 두께",
             _ => "막 두께",
         };
-        let lo = if s.op == "cmp" { 0. } else { u };
+        let lo = if matches!(s.op.as_str(), "cmp" | "recess") {
+            0.
+        } else {
+            u
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             ui.spacing_mut().button_padding.x = 4.;
@@ -157,7 +190,7 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             let width = (ui.available_width() + 3.) / 5. - 3.;
-            let target = matches!(s.op.as_str(), "fill" | "cmp");
+            let target = matches!(s.op.as_str(), "fill" | "cmp" | "recess");
             let numbers = if target {
                 [-20., -5., 5., 10., 20.]
             } else {
@@ -190,17 +223,28 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
             }
         });
     }
-    if s.op == "cmp" {
+    if matches!(s.op.as_str(), "cmp" | "recess") {
         if let Some(h) = top {
-            let target = if s.cmp_removal() {
+            let target = if s.cmp_removal() || (s.op == "recess" && !s.recess_target()) {
                 crate::grid::snap((h - s.nm).max(0.), u)
             } else {
                 s.nm
             };
-            ui.label(sub(format!("최고 {h} → 연마 기준 {target} nm")).color(BLUE))
-                .on_hover_text("정지층과 디싱·침식을 반영하기 전의 연마 기준면입니다.");
-        } else if s.cmp_removal() {
-            ui.label(sub("직전 최고 표면에서 아래로 연마"));
+            let (name, tip) = if s.op == "cmp" {
+                (
+                    "연마",
+                    "정지층과 디싱·침식을 반영하기 전의 연마 기준면입니다.",
+                )
+            } else {
+                (
+                    "식각",
+                    "전체 최고점 기준입니다. 지정된 영역에서 노출된 대상 재료만 식각합니다.",
+                )
+            };
+            ui.label(sub(format!("최고 {h} → {name} 기준 {target} nm")).color(BLUE))
+                .on_hover_text(tip);
+        } else if s.cmp_removal() || (s.op == "recess" && !s.recess_target()) {
+            ui.label(sub("직전 최고 표면을 기준으로 제거"));
         }
     }
     if s.op == "stack" {
@@ -208,7 +252,7 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
         let mut mat = original;
         ui.horizontal(|ui| {
             ui.label("두 번째 막");
-            ui.push_id("second", |ui| material(ui, &mut mat, false));
+            ui.push_id("second", |ui| material(ui, list, &mut mat, false));
         });
         if mat != original {
             s.params.insert("secondMat".into(), mat as f32);
@@ -245,7 +289,7 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
         ui.checkbox(&mut s.negative, "음성 PR");
     }
 }
-pub(super) fn advanced(ui: &mut Ui, s: &mut Step) {
+pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
     if s.mask >= 0
         || matches!(
             s.op.as_str(),
@@ -299,7 +343,7 @@ pub(super) fn advanced(ui: &mut Ui, s: &mut Step) {
                     let mut seed = original;
                     ui.horizontal(|ui| {
                         ui.label("시드 재료");
-                        ui.push_id("seed", |ui| material(ui, &mut seed, false));
+                        ui.push_id("seed", |ui| material(ui, list, &mut seed, false));
                     });
                     if seed != original {
                         s.params.insert("seedMat".into(), seed as f32);
@@ -329,9 +373,13 @@ pub(super) fn advanced(ui: &mut Ui, s: &mut Step) {
                 "multi" => {
                     param("seconds", "시간 (초)", 60., 0.01, 36000.);
                     ui.label(sub("재료별 속도 · nm/min"));
-                    for (i, m) in MAT.iter().enumerate().skip(1) {
+                    for i in (MAT.len()..list.len()).chain(1..MAT.len()) {
                         ui.horizontal(|ui| {
-                            ui.label(m.0);
+                            ui.label(list.name(i));
+                            if s.param("stopMat", 0.) == i as f32 {
+                                ui.label(sub("정지층 · 속도 무시").color(BLUE));
+                                return;
+                            }
                             let mut rate = s.rates.get(&i.to_string()).copied().unwrap_or(0.);
                             if ui
                                 .add(DragValue::new(&mut rate).range(0.0..=10000.))

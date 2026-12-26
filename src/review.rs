@@ -1,11 +1,11 @@
 use super::*;
 use crate::audit::{self, Finding, Net};
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Bookmark {
     cam: Camera,
     #[serde(default)]
-    opacity: Option<[u8; 20]>,
+    opacity: Option<Vec<u8>>,
     s: Slice,
     ab: Option<[usize; 4]>,
     zoom: f32,
@@ -164,16 +164,18 @@ impl Studio {
     }
     pub(super) fn electrical(&mut self, ui: &mut Ui, v: &Volume) {
         ui.collapsing("절연막 두께 · 배선 규칙", |ui| {
-            if ![2, 4, 6].contains(&self.review.material) {
+            if v.materials.kind(self.review.material) != Kind::Insulator {
                 self.review.material = 2;
             }
             ui.horizontal(|ui| {
                 ComboBox::from_id_salt("insulator")
                     .width(74.)
-                    .selected_text(MAT[self.review.material].0)
+                    .selected_text(v.materials.name(self.review.material))
                     .show_ui(ui, |ui| {
-                        for i in [2, 4, 6] {
-                            ui.selectable_value(&mut self.review.material, i, MAT[i].0);
+                        for i in (1..v.materials.len())
+                            .filter(|&i| v.materials.kind(i) == Kind::Insulator)
+                        {
+                            ui.selectable_value(&mut self.review.material, i, v.materials.name(i));
                         }
                     });
                 ui.add(
@@ -191,7 +193,7 @@ impl Studio {
                     self.report.push("해당 막이 없습니다".into());
                 }
             }
-            ui.label(sub("단면에서 두 금속을 선택한 뒤 예상 연결을 등록하세요."));
+            ui.label(sub("단면에서 두 도체를 선택한 뒤 예상 연결을 등록하세요."));
             ui.horizontal(|ui| {
                 for (text, expected) in [("+ 연결", true), ("+ 분리", false)] {
                     if ui
@@ -207,7 +209,7 @@ impl Studio {
                         };
                         let [a, b] = self.point_cells.map(|[x, y]| plane.xyz(x, y));
                         if [a, b].iter().all(|&[x, y, z]| {
-                            x < v.w && y < v.d && crate::inspect::conductive(v.at(x, y, z))
+                            x < v.w && y < v.d && crate::inspect::conductive(v, v.at(x, y, z))
                         }) && a != b
                         {
                             self.review.nets.push(Net { a, b, expected });
@@ -215,7 +217,7 @@ impl Studio {
                             self.review.clear();
                             self.review.findings = audit::wiring(v, &self.review.nets);
                         } else {
-                            self.report = vec!["서로 다른 금속 위치를 선택하세요".into()];
+                            self.report = vec!["서로 다른 도체 위치를 선택하세요".into()];
                         }
                     }
                 }
@@ -252,7 +254,7 @@ impl Studio {
             {
                 marks.push(Bookmark {
                     cam: self.cam,
-                    opacity: Some(self.opacity),
+                    opacity: Some(self.opacity.to_vec()),
                     s: self.slice,
                     ab: self.ab,
                     zoom: self.section_zoom,
@@ -292,8 +294,10 @@ impl Studio {
                     {
                         self.set_line(m.ab);
                         self.cam = m.cam;
-                        if let Some(opacity) = m.opacity {
-                            self.opacity = opacity.map(|n| n.clamp(1, 100));
+                        if let Some(opacity) = &m.opacity {
+                            self.opacity = std::array::from_fn(|i| {
+                                opacity.get(i).copied().unwrap_or(100).clamp(1, 100)
+                            });
                             if let Some(ws) = &mut self.view {
                                 ws.mesh = None;
                                 ws.frame = None;
@@ -401,7 +405,7 @@ impl Studio {
                             let m =
                                 s.s.visible(s.raw(v, (k % w) * nx / w, (h - 1 - k / w) * ny / h));
                             if m != 0 {
-                                *p = color(m);
+                                *p = v.materials.color(m);
                             }
                         }
                         *slot = Some((
