@@ -3,6 +3,11 @@
 use crate::{engine::Volume, model::Step};
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
+// These transient markers never leave a surface operation.
+const CAP: u8 = 253;
+const PLATED: u8 = 252;
+const INNER: u8 = 251;
+const WALL: u8 = 250;
 const OPEN: u8 = 255;
 const STRIP: u8 = 254;
 type Result<T> = std::result::Result<T, String>;
@@ -110,7 +115,12 @@ fn flood(pool: &mut Pool, ids: &mut [u32], w: usize) -> Result<()> {
     }
     Ok(())
 }
-fn exterior(v: &Volume, strip: Option<u8>, mask: &[bool]) -> Result<(Pool, Vec<u32>)> {
+fn exterior(
+    v: &Volume,
+    strip: Option<u8>,
+    mask: &[bool],
+    roofs: &[u32],
+) -> Result<(Pool, Vec<u32>)> {
     let mut pool = Pool::default();
     let mut keys = vec![[0; 2]; v.stacks.len()];
     for (id, col) in v.stacks.iter().enumerate() {
@@ -137,6 +147,28 @@ fn exterior(v: &Volume, strip: Option<u8>, mask: &[bool]) -> Result<(Pool, Vec<u
         .enumerate()
         .map(|(i, &id)| keys[id as usize][usize::from(mask.is_empty() || mask[i])])
         .collect();
+    // Hold the access mask at its original height as material recedes below it.
+    if !roofs.is_empty() {
+        // Cover step edges too. A single voxel cap would let etchant enter
+        // through the side of a tall feature even with a fully closed mask.
+        let ceiling = v.height() + 1;
+        let mut caps = HashMap::new();
+        for (id, &roof) in ids.iter_mut().zip(roofs) {
+            if roof == u32::MAX {
+                continue;
+            }
+            let key = (*id, roof);
+            if let Some(&k) = caps.get(&key) {
+                *id = k;
+                continue;
+            }
+            let mut col = pool.cols[*id as usize].clone();
+            col.resize(roof as usize, 0);
+            col.resize(ceiling.max(roof as usize + 1), CAP);
+            *id = pool.add(col)?;
+            caps.insert(key, *id);
+        }
+    }
     if pool.cols.iter().any(|c| c.iter().any(|&m| air(m))) {
         flood(&mut pool, &mut ids, v.w)?;
     }
@@ -144,20 +176,68 @@ fn exterior(v: &Volume, strip: Option<u8>, mask: &[bool]) -> Result<(Pool, Vec<u
 }
 pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> Result<()> {
     let strip = s.op == "strip";
+    let oxide = s.op == "oxide";
+    let plated = s.has_plating_conditions();
+    let scheduled = plated || (s.op == "ald" && s.param("deepPct", 100.) != 100.);
+    let seed = s.param("seedMat", 0.) as u8;
+    let h = v.height();
+    let roofs: Vec<u32> = if s.op == "release" && s.param("undercut", 0.) == 1. && !mask.is_empty()
+    {
+        v.ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                if mask[i] {
+                    u32::MAX
+                } else {
+                    v.stacks[id as usize].len() as u32
+                }
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    // XY, field, recess and recessed XY can advance at independent rates.
+    let counts = |nm: f32| v.pitch.map(|u| (nm / u).round() as usize);
+    let pitch = v.pitch.map(crate::grid::ticks);
+    let [mut x, mut y, mut top] = pitch.map(|d| (n * pitch[2] + d / 2) / d);
+    let (mut bottom, mut dx, mut dy) = (top, x, y);
+    if plated {
+        let nm = |key: &str| n as f32 * v.unit * s.param(key, 100.) / 100.;
+        [x, y, _] = counts(nm("side"));
+        [dx, dy] = [x, y];
+        top = counts(nm("topPct"))[2];
+        bottom = counts(nm("bottomPct"))[2];
+    } else if scheduled {
+        [dx, dy, bottom] = counts(n as f32 * v.unit * s.param("deepPct", 100.) / 100.);
+    } else if oxide {
+        let wall = s.param("wallNm", 0.);
+        [x, y, _] = counts(wall);
+        [dx, dy, _] = counts(wall * s.param("consumePct", 44.) / 100.);
+        x = x.saturating_sub(dx);
+        y = y.saturating_sub(dy);
+        top = 0;
+        bottom = 0;
+    }
+    let rates = [x, y, top, bottom, dx, dy];
+    let rounds = if strip {
+        1
+    } else {
+        rates.into_iter().max().unwrap().max(1)
+    };
     let horizontal = matches!(s.op.as_str(), "cvd" | "pvd")
-        && (s.params.contains_key("topPct") || s.params.contains_key("bottomPct"));
+        && (s.params.contains_key("topPct")
+            || s.params.contains_key("bottomPct")
+            || s.param("tilt", 0.) > 0.);
     let grow = matches!(
         s.op.as_str(),
         "ald" | "coat" | "metal" | "spacer" | "cvd" | "pvd"
     );
-    let steps = if strip {
-        vec![[true; 3]]
-    } else {
-        v.layers(n).collect::<Vec<_>>()
-    };
     let cubic = v.pitch == [v.unit; 3];
-    for axes in steps {
-        let (pool, ids) = exterior(v, strip.then_some(s.mat), mask)?;
+    for step in 1..=rounds {
+        crate::runtime::check()?;
+        let axes = rates.map(|r| step * r / rounds != (step - 1) * r / rounds);
+        let (pool, ids) = exterior(v, strip.then_some(s.mat), mask, &roofs)?;
         let mut dest = Pool::default();
         let mut lookup = HashMap::new();
         let mut last = None;
@@ -167,18 +247,20 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
                 crate::runtime::check()?;
             }
             let center = ids[i];
-            let active = mask.is_empty() || mask[i];
+            let active = !roofs.is_empty() || mask.is_empty() || mask[i];
             let mut key = [center; 5];
             if active && !strip {
                 for (k, j) in crate::engine::neighbors(i, v.w, ids.len())
                     .iter()
                     .enumerate()
                 {
-                    if axes[k / 2] {
+                    if axes[k / 2] || axes[4 + k / 2] {
                         key[k + 1] = j.map_or(center, |j| ids[j]);
                     }
                 }
-                key[1..].sort_unstable();
+                if !oxide && !scheduled {
+                    key[1..].sort_unstable();
+                }
             }
             let k = (key, active);
             if let Some((prev, x)) = last {
@@ -194,38 +276,105 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
                 let mut c = src.clone();
                 if active && !strip {
                     let near = key[1..].iter().map(|&id| &pool.cols[id as usize]);
-                    if grow {
+                    if grow || oxide {
                         c.resize(
                             (src.len() + 1).max(near.clone().map(Vec::len).max().unwrap_or(0)),
                             OPEN,
                         );
                     }
                     for (z, m) in c.iter_mut().enumerate() {
+                        let at = |a: &[u8], i| a.get(i).copied().unwrap_or(OPEN);
+                        if oxide {
+                            let si = |a| matches!(a, 1 | 3 | 12 | 13);
+                            let air_side = *m == OPEN;
+                            if (air_side || si(*m))
+                                && near.clone().enumerate().any(|(k, col)| {
+                                    let other = at(col, z);
+                                    if air_side {
+                                        axes[k / 2] && (si(other) || matches!(other, INNER | WALL))
+                                    } else {
+                                        axes[4 + k / 2] && matches!(other, OPEN | WALL | INNER)
+                                    }
+                                })
+                            {
+                                *m = if air_side { WALL } else { INNER };
+                            }
+                            continue;
+                        }
                         if *m != if grow { OPEN } else { s.mat } {
                             continue;
                         }
-                        let touches = |x: u8| if grow { !air(x) } else { x == OPEN };
-                        let at = |a: &[u8], i| a.get(i).copied().unwrap_or(OPEN);
-                        if (axes[2]
+                        let touches = |x: u8| {
+                            if plated && seed != 0 {
+                                x == seed || x == PLATED
+                            } else if grow {
+                                !air(x)
+                            } else {
+                                x == OPEN
+                            }
+                        };
+                        let deep = scheduled && z < h;
+                        if (axes[if deep { 3 } else { 2 }]
                             && !horizontal
                             && s.op != "lateral"
-                            && (touches(at(src, z + 1)) || z > 0 && touches(at(src, z - 1))))
-                            || near.clone().any(|other| touches(at(other, z)))
+                            && ((!plated && touches(at(src, z + 1)))
+                                || z > 0 && touches(at(src, z - 1))))
+                            || (plated && axes[2] && touches(at(src, z + 1)))
+                            || near.clone().enumerate().any(|(k, other)| {
+                                (!scheduled || axes[if deep { 4 + k / 2 } else { k / 2 }])
+                                    && touches(at(other, z))
+                            })
                         {
-                            *m = if grow { s.mat } else { OPEN };
+                            *m = if plated {
+                                PLATED
+                            } else if grow {
+                                s.mat
+                            } else {
+                                OPEN
+                            };
                             changed = true;
                         }
                     }
                 }
                 for m in &mut c {
                     match *m {
-                        OPEN => *m = 0,
+                        OPEN | CAP => *m = 0,
                         STRIP => *m = s.mat,
                         _ => {}
                     }
                 }
                 while c.last() == Some(&0) {
                     c.pop();
+                }
+                if step == rounds && oxide && active {
+                    // Superpose vertical oxidation on the original Si surface.
+                    let mut original = c.clone();
+                    for m in &mut original {
+                        match *m {
+                            WALL => *m = 0,
+                            INNER => *m = 1,
+                            _ => {}
+                        }
+                    }
+                    while original.last() == Some(&0) {
+                        original.pop();
+                    }
+                    crate::engine::modify(&mut original, s, n, 0, h, v.unit);
+                    if original.len() > c.len() {
+                        c.resize(original.len(), 0);
+                    }
+                    for (m, t) in c.iter_mut().zip(original) {
+                        if t == s.mat {
+                            *m = t;
+                        }
+                    }
+                }
+                if step == rounds && (oxide || plated) {
+                    for m in &mut c {
+                        if matches!(*m, WALL | INNER | PLATED) {
+                            *m = s.mat;
+                        }
+                    }
                 }
                 if c.len() > max {
                     return Err("측벽 높이 한도 초과".into());
@@ -239,7 +388,7 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
             last = Some((k, *out));
         }
         v.stacks = dest.cols;
-        if !changed && cubic {
+        if !changed && cubic && !scheduled && !oxide {
             break;
         }
     }
@@ -249,12 +398,23 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
 // Surface-connected air is excluded. Report enclosed voxels and single-cell
 // vertical gaps, without expanding repeated layer stacks.
 pub fn voids(v: &Volume) -> Result<(u64, u64)> {
+    void_report(v).map(|(n, thin, _)| (n, thin))
+}
+type VoidReport = (u64, u64, Option<[usize; 3]>);
+pub fn void_report(v: &Volume) -> Result<VoidReport> {
     if v.stacks.iter().all(|c| !c.contains(&0)) {
-        return Ok((0, 0));
+        return Ok((0, 0, None));
     }
-    let (pool, ids) = exterior(v, None, &[])?;
+    let (pool, ids) = exterior(v, None, &[], &[])?;
     let mut counts = vec![0u64; pool.cols.len()];
-    for id in ids {
+    let mut first = None;
+    for (i, id) in ids.into_iter().enumerate() {
+        if first.is_none() && counts[id as usize] == 0 {
+            first = pool.cols[id as usize]
+                .iter()
+                .position(|&m| m == 0)
+                .map(|z| [i % v.w, i / v.w, z]);
+        }
         counts[id as usize] += 1
     }
     let mut total = 0;
@@ -269,5 +429,5 @@ pub fn voids(v: &Volume) -> Result<(u64, u64)> {
             }
         }
     }
-    Ok((total, thin))
+    Ok((total, thin, first))
 }

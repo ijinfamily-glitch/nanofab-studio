@@ -15,6 +15,8 @@ mod focus;
 mod live;
 #[path = "materials.rs"]
 mod materials;
+#[path = "outcome.rs"]
+mod outcome;
 #[path = "probe.rs"]
 mod probe;
 #[path = "quick.rs"]
@@ -193,6 +195,7 @@ type Computed = Result<Arc<Volume>, String>;
 struct Analysis {
     added: Option<Arc<Volume>>,
     effect: Option<live::Effect>,
+    outcome: outcome::Outcome,
     trace: Option<Result<usize, String>>,
 }
 type Reply = (u64, Computed, f32, Option<Computed>, Analysis);
@@ -219,6 +222,7 @@ struct Workspace {
     v: Arc<Volume>,
     stats: [u64; MATERIAL_CAP],
     effect: Option<(bool, String)>,
+    outcome: outcome::Outcome,
     previous_top: Option<f32>,
     mesh: Option<(Slice, Mesh)>,
     frame: Option<(Camera, bool, render::Frame, TextureHandle)>,
@@ -314,6 +318,11 @@ impl Studio {
                     let prev = engine.run(&job.project, job.end - 1).ok()?;
                     Some(live::Effect::measure(&job.project, job.end, prev, v))
                 });
+                let outcome = effect
+                    .as_ref()
+                    .zip(result.as_ref().ok())
+                    .map(|(e, v)| outcome::Outcome::measure(&job.project, job.end, &e.previous, v))
+                    .unwrap_or_default();
                 let added = if job.compare && job.project.die.w * job.project.die.d <= 1_048_576 {
                     effect
                         .as_ref()
@@ -342,6 +351,7 @@ impl Studio {
                         start.elapsed().as_secs_f32() * 1000.,
                         detail,
                         Analysis {
+                            outcome,
                             effect,
                             trace,
                             added,
@@ -753,6 +763,7 @@ impl Studio {
                         });
                     }
                     self.view = Some(Workspace {
+                        outcome: analysis.outcome,
                         added: analysis.added,
                         only_added: false,
                         previous_top,
@@ -1237,9 +1248,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.10"
+                            "1.11"
                         } else {
-                            "NanoFab Studio    1.10"
+                            "NanoFab Studio    1.11"
                         }));
                     });
                 });
@@ -1499,6 +1510,12 @@ impl Studio {
                             );
                             let suffix = if s.op == "stack" && !s.off {
                                 format!("{}회 반복", s.param("cycles", 2.))
+                            } else if s.op == "ald" && !s.off && s.params.contains_key("cycles") {
+                                format!(
+                                    "{}회 × {} nm",
+                                    s.param("cycles", 1.),
+                                    s.param("gpcNm", 0.1)
+                                )
                             } else if s.off {
                                 "비활성".into()
                             } else if s.recess_target() {
@@ -1603,6 +1620,7 @@ impl Studio {
             });
     }
     fn inspector(&mut self, ctx: &Context) {
+        let mut goto = None;
         let width = if ctx.screen_rect().width() < 1220. {
             240.
         } else {
@@ -1704,6 +1722,57 @@ impl Studio {
                                         "정지층, 디싱과 침식을 반영한 연마 후 최저·최고 표면입니다."
                                     } else {
                                         "적용 영역의 공정 직전 높이와 전체 재료 변화 여부"
+                                    },
+                                );
+                            }
+                        }
+                        if let Some(work) = self.view.as_ref().filter(|_| at_step) {
+                            let report = &work.outcome;
+                            if !report.text.is_empty() {
+                                ui.label(sub(&report.text).color(if report.site.is_some() {
+                                    Color32::from_rgb(172, 83, 0)
+                                } else {
+                                    BLUE
+                                }));
+                            }
+                            if let Some(site) = report.site {
+                                if ui.small_button("첫 위치 단면 보기").clicked() {
+                                    goto = Some(site);
+                                }
+                            }
+                            if !report.openings.is_empty() {
+                                ui.collapsing(
+                                    format!("개구 {}개 · 측방 거리", report.openings.len()),
+                                    |ui| {
+                                        ui.label(sub("가장 가까운 개구 기준 XY 격자 거리"));
+                                        ScrollArea::vertical().max_height(120.).show_rows(
+                                            ui,
+                                            22.,
+                                            report.openings.len(),
+                                            |ui, range| {
+                                                for j in range {
+                                                    let (i, dist) = report.openings[j];
+                                                    if ui
+                                                        .link(format!(
+                                                            "개구 {}   {} nm",
+                                                            j + 1,
+                                                            dist as f32 / 10.
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        let (x, y) = (i % work.v.w, i / work.v.w);
+                                                        goto = Some([
+                                                            x,
+                                                            y,
+                                                            work.v
+                                                                .col(x, y)
+                                                                .len()
+                                                                .saturating_sub(1),
+                                                        ]);
+                                                    }
+                                                }
+                                            },
+                                        );
                                     },
                                 );
                             }
@@ -1932,6 +2001,9 @@ impl Studio {
                         }
                     });
             });
+        if let Some(site) = goto {
+            self.through(1, site);
+        }
     }
     fn center(&mut self, ui: &mut Ui) {
         if !self.error.is_empty() {

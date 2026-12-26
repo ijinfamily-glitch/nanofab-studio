@@ -82,7 +82,7 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
             if !f.is_finite() {
                 return Err(err());
             }
-            if let Some(m) = k.strip_prefix("rate.") {
+            if let Some(m) = k.strip_prefix("rate.").or_else(|| k.strip_prefix("ratio.")) {
                 let id = m
                     .trim()
                     .parse::<u8>()
@@ -90,7 +90,11 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
                     .map(usize::from)
                     .or_else(|| p.materials.find(m))
                     .ok_or_else(err)?;
-                step.rates.insert(id.to_string(), f);
+                if k.starts_with("ratio.") {
+                    step.ratios.insert(id as u8, f);
+                } else {
+                    step.rates.insert(id.to_string(), f);
+                }
             } else if k == "invert" {
                 step.invert = f != 0.;
             } else {

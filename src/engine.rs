@@ -104,7 +104,7 @@ impl Volume {
             return Ok(());
         }
         let op = s.op.as_str();
-        let n = (s.nm / self.unit).round() as usize;
+        let n = s.depth_cells(self.unit);
         // Relative CMP uses one plane for the whole die, including density CMP.
         let n = if s.cmp_removal() {
             self.height().saturating_sub(n)
@@ -121,6 +121,13 @@ impl Volume {
                 .round() as usize,
             _ => 0,
         };
+        if (op == "ald" && s.param("deepPct", 100.) != 100.)
+            || s.has_plating_conditions()
+            || (op == "release" && s.param("undercut", 0.) == 1.)
+            || (op == "oxide" && s.param("wallNm", 0.) > 0.)
+        {
+            return crate::compressed::apply(self, s, n, &mask, max);
+        }
         if profile::enabled(s) {
             return self.profile(s, n, side, &mask, max);
         }
@@ -639,17 +646,31 @@ fn polish(c: &mut Vec<u8>, s: &Step, target: usize, dish: usize) {
     } else {
         c.iter().rposition(|&m| m == stop).map_or(0, |z| z + 1)
     };
-    c.truncate(target.max(floor));
+    if s.ratios.is_empty() {
+        c.truncate(target.max(floor));
+    } else {
+        // The nominal plane defines a budget at 100% removal rate.
+        let mut budget = c.len().saturating_sub(target) as f64;
+        while c.len() > floor && budget > 0. {
+            let rate = s.ratios.get(c.last().unwrap()).copied().unwrap_or(100.);
+            let cost = 100. / rate as f64;
+            if rate <= 0. || cost > budget + 1e-8 {
+                break;
+            }
+            budget -= cost;
+            c.pop();
+        }
+    }
     trim(c);
     for _ in 0..dish {
-        if c.len() <= floor || c.last() != Some(&s.mat) {
+        if c.len() <= floor || c.last() != Some(&s.mat) || s.ratios.get(&s.mat) == Some(&0.) {
             break;
         }
         c.pop();
     }
 }
 
-fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
+pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
     let op = s.op.as_str();
     let m = s.mat;
     let top = c.last().copied().unwrap_or(0);
@@ -660,11 +681,22 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
             let thick = (s.param("secondNm", 10.) / u).round() as usize;
             for _ in 0..s.param("cycles", 2.) as usize {
                 c.resize(c.len() + n, m);
-                c.resize(c.len() + thick, b)
+                c.resize(c.len() + thick, b);
+                for f in &s.films {
+                    c.resize(c.len() + (f.nm / u).round() as usize, f.mat);
+                }
+            }
+            if let Some(f) = &s.cap {
+                c.resize(c.len() + (f.nm / u).round() as usize, f.mat);
             }
         }
         "base" => *c = vec![m; n],
-        "deposit" | "resist" | "cvd" | "pvd" => c.resize(c.len() + n - side, m),
+        "resist" => {
+            let extra = (h.saturating_sub(c.len()) as f32 * s.param("planarPct", 0.) / 100.).round()
+                as usize;
+            c.resize(c.len() + n + extra, m)
+        }
+        "deposit" | "cvd" | "pvd" => c.resize(c.len() + n - side, m),
         "fill" => {
             if c.len() < n {
                 c.resize(n, m)
@@ -681,7 +713,7 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
         "oxide" | "silicide" => {
             if silicon(top) {
                 let take = if op == "oxide" {
-                    (0.44 * n as f32).round() as usize
+                    (s.param("consumePct", 44.) / 100. * n as f32).round() as usize
                 } else {
                     n
                 };
@@ -692,7 +724,16 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
                     .take_while(|&&a| silicon(a))
                     .count();
                 c.truncate(c.len() - k);
-                c.resize(c.len() + if op == "oxide" { n } else { k }, m)
+                let grown = if op != "oxide" {
+                    k
+                } else if k < take
+                    && (s.params.contains_key("consumePct") || s.params.contains_key("wallNm"))
+                {
+                    n * k / take
+                } else {
+                    n
+                };
+                c.resize(c.len() + grown, m)
             }
         }
         "expose" => {
@@ -701,6 +742,7 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
             }
         }
         "ash" | "develop" => {
+            let before = c.len();
             while c
                 .last()
                 .is_some_and(|&a| matches!(a, 9 | 14) && (op == "ash" || (a == 14) != s.negative))
@@ -708,6 +750,8 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
                 c.pop();
             }
             if op == "develop" {
+                let remain = (s.param("residueNm", 0.) / u).round() as usize;
+                c.resize(before.min(c.len() + remain), 9);
                 for a in c.iter_mut().rev().take_while(|a| **a == 14) {
                     *a = 9
                 }
@@ -754,7 +798,10 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
                 } else if matches!(op, "hole" | "etch") && matches!(a, 9 | 14) {
                     s.param("prRatio", 0.) as f64
                 } else if hit {
-                    s.param("selectivity", 0.) as f64
+                    s.ratios
+                        .get(&a)
+                        .copied()
+                        .unwrap_or_else(|| s.param("selectivity", 0.)) as f64
                 } else {
                     0.
                 };
@@ -990,6 +1037,8 @@ fn local(s: &Step) -> bool {
             | "silicide"
             | "clean"
     ) && !s.cmp_removal()
+        && s.param("planarPct", 0.) == 0.
+        && s.param("wallNm", 0.) == 0.
         && !profile::enabled(s)
         && s.param("angle", 90.) == 90.
 }
@@ -1074,7 +1123,7 @@ fn grow_columns(old: &Project, p: &Project, end: usize, prior: &Volume) -> Optio
                             continue;
                         }
                     }
-                    modify(&mut col, s, (s.nm / v.unit).round() as usize, 0, 0, v.unit);
+                    modify(&mut col, s, s.depth_cells(v.unit), 0, 0, v.unit);
                     trim(&mut col);
                     if col.len() > d.z_limit() {
                         return None;
@@ -1120,19 +1169,10 @@ fn patch_columns(
             && a.nm == b.nm
             && a.negative == b.negative
             && a.rates == b.rates
-            && [
-                "prRatio",
-                "selectivity",
-                "dish",
-                "stopMat",
-                "seedMat",
-                "seconds",
-                "cycles",
-                "secondNm",
-                "secondMat",
-            ]
-            .iter()
-            .all(|k| a.params.get(*k) == b.params.get(*k));
+            && a.params == b.params
+            && a.films == b.films
+            && a.cap == b.cap
+            && a.ratios == b.ratios;
         dirty.par_iter_mut().enumerate().for_each(|(i, d)| {
             let x = !a.off && (ma.is_empty() || ma[i]);
             let y = !b.off && (mb.is_empty() || mb[i]);
@@ -1171,14 +1211,7 @@ fn patch_columns(
             }
             let mut col = cols[*id].clone();
             if key.1 {
-                modify(
-                    &mut col,
-                    s,
-                    (s.nm / input.unit).round() as usize,
-                    0,
-                    0,
-                    input.unit,
-                );
+                modify(&mut col, s, s.depth_cells(input.unit), 0, 0, input.unit);
                 trim(&mut col)
             }
             if col.len() > p.die.z_limit() {

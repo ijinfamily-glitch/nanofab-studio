@@ -141,7 +141,41 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             }
         }
     }
-    if has_nm(&s.op) {
+    if s.op == "ald" {
+        let mut cycles = s.params.contains_key("cycles");
+        if ui.checkbox(&mut cycles, "사이클로 두께 설정").changed() {
+            if cycles {
+                s.params.insert("cycles".into(), (s.nm * 10.).round());
+            } else {
+                s.nm = crate::grid::snap((s.depth_cells(u) as f32 * u).clamp(u, 10000.), u);
+                s.params.remove("cycles");
+                s.params.remove("gpcNm");
+            }
+        }
+        if cycles {
+            let mut count = s.param("cycles", 1.) as usize;
+            ui.horizontal(|ui| {
+                ui.label("반복 횟수");
+                if ui
+                    .add(DragValue::new(&mut count).range(1..=100000))
+                    .changed()
+                {
+                    s.params.insert("cycles".into(), count as f32);
+                }
+            });
+            number(ui, s, "gpcNm", "회당 성장 nm", 0.1, 0.001, 10.);
+            let nm = count as f32 * s.param("gpcNm", 0.1);
+            ui.label(
+                sub(format!(
+                    "합계 {nm:.3} → 격자 {} nm",
+                    crate::grid::snap(nm, u)
+                ))
+                .color(BLUE),
+            );
+        }
+        number(ui, s, "deepPct", "단차 아래 피복 %", 100., 0., 100.);
+    }
+    if has_nm(&s.op) && !(s.op == "ald" && s.params.contains_key("cycles")) {
         let text = match s.op.as_str() {
             "recess" if s.recess_target() => "목표 높이",
             "cmp" if s.cmp_removal() => "제거 두께",
@@ -283,11 +317,238 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
                 s.params.insert("cycles".into(), count as f32);
             }
         });
-        ui.label(sub(format!("총 {} nm", (s.nm + thick) * count as f32)));
+        let mut remove = None;
+        for (i, f) in s.films.iter_mut().enumerate() {
+            ui.push_id(("film", i), |ui| {
+                film(ui, list, f, u, &format!("막 {}", i + 3), &mut remove, i);
+            });
+        }
+        if let Some(i) = remove {
+            s.films.remove(i);
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(s.films.len() < 30, Button::new("+ 반복막"))
+                .clicked()
+            {
+                s.films.push(Film { mat: 6, nm: 10. });
+            }
+            if s.cap.is_none() && ui.button("+ 마감막").clicked() {
+                s.cap = Some(Film { mat: 2, nm: 10. });
+            }
+        });
+        if let Some(f) = s.cap.as_mut() {
+            let mut remove = None;
+            ui.push_id("cap", |ui| film(ui, list, f, u, "마감 ×1", &mut remove, 0));
+            if remove.is_some() {
+                s.cap = None;
+            }
+        }
+        ui.label(
+            sub(format!(
+                "{}개 막 × {count}회 · 총 {} nm",
+                s.films.len() + 2,
+                crate::grid::snap(s.stack_cells(u) as f32 * u, u)
+            ))
+            .color(BLUE),
+        );
     }
-    if s.op == "develop" {
-        ui.checkbox(&mut s.negative, "음성 PR");
+    match s.op.as_str() {
+        "develop" => {
+            ui.checkbox(&mut s.negative, "음성 PR");
+            number(ui, s, "residueNm", "현상 잔막 nm", 0., 0., 500.);
+        }
+        "resist" => number(ui, s, "planarPct", "평탄화 %", 0., 0., 100.),
+        "oxide" => {
+            number(ui, s, "consumePct", "Si 소모율 %", 44., 0., 100.);
+            number(ui, s, "wallNm", "측벽 산화 nm", 0., 0., 500.);
+        }
+        "etch" | "hole" => {
+            number(ui, s, "overPct", "추가 식각 %", 0., 0., 500.);
+            if s.param("overPct", 0.) > 0. {
+                ui.label(
+                    sub(format!(
+                        "총 식각 깊이 {} nm",
+                        crate::grid::snap(s.depth_cells(u) as f32 * u, u)
+                    ))
+                    .color(BLUE),
+                );
+            }
+        }
+        "metal" => {
+            ui.horizontal(|ui| {
+                if ui.button("등각 성장").clicked() {
+                    for k in ["topPct", "bottomPct", "side"] {
+                        s.params.remove(k);
+                    }
+                }
+                if ui
+                    .button("바닥 우선")
+                    .on_hover_text("바닥 150% · 상면 20% · 측벽 10%")
+                    .clicked()
+                {
+                    for (k, v) in [("topPct", 20.), ("bottomPct", 150.), ("side", 10.)] {
+                        s.params.insert(k.into(), v);
+                    }
+                }
+            });
+            let mut seed = s.param("seedMat", 0.) as u8;
+            ui.horizontal(|ui| {
+                ui.label("시드 접촉").on_hover_text(
+                    "선택한 재료 또는 이번 단계에서 자란 금속에 닿은 곳만 성장합니다.",
+                );
+                material_picker(ui, list, &mut seed, false, true, 0);
+            });
+            if seed == 0 {
+                s.params.remove("seedMat");
+            } else {
+                s.params.insert("seedMat".into(), seed as f32);
+            }
+            number(ui, s, "bottomPct", "바닥 성장 %", 100., 0., 200.);
+            number(ui, s, "topPct", "상면 성장 %", 100., 0., 200.);
+            number(ui, s, "side", "측벽 성장 %", 100., 0., 100.);
+        }
+        "pvd" => {
+            number(ui, s, "tilt", "입사각 °", 0., 0., 85.);
+            if s.param("tilt", 0.) > 0. {
+                ui.horizontal(|ui| {
+                    ui.label("입사원");
+                    let mut d = s.param("direction", 0.) as usize;
+                    for (i, k) in ["−X", "+X", "−Y", "+Y"].iter().enumerate() {
+                        if ui.selectable_value(&mut d, i, *k).clicked() {
+                            s.params.insert("direction".into(), d as f32);
+                        }
+                    }
+                });
+            }
+        }
+        "spacer" => {
+            number(ui, s, "cornerNm", "모서리 절삭 nm", 0., 0., 500.);
+            if s.param("footNm", 0.) > s.nm {
+                s.params.insert("footNm".into(), s.nm);
+            }
+            number(ui, s, "footNm", "하단 잔막 nm", 0., 0., s.nm);
+        }
+        "release" if s.mask >= 0 => {
+            let mut on = s.param("undercut", 0.) == 1.;
+            if ui
+                .checkbox(&mut on, "개구에서 측방 제거")
+                .on_hover_text("마스크 밖의 윗면을 보호하고, 개구에서 연결된 영역으로 파고듭니다.")
+                .changed()
+            {
+                if on {
+                    s.params.insert("undercut".into(), 1.);
+                } else {
+                    s.params.remove("undercut");
+                }
+            }
+        }
+        _ => {}
     }
+}
+fn number(ui: &mut Ui, s: &mut Step, k: &str, label: &str, default: f32, lo: f32, hi: f32) {
+    let mut val = s.param(k, default);
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    DragValue::new(&mut val)
+                        .range(lo..=hi)
+                        .max_decimals(3)
+                        .speed(if k == "gpcNm" {
+                            0.001
+                        } else if k.ends_with("Nm") {
+                            0.1
+                        } else {
+                            0.5
+                        }),
+                )
+                .changed()
+            {
+                if val == default {
+                    s.params.remove(k);
+                } else {
+                    s.params.insert(k.into(), val);
+                }
+            }
+        });
+    });
+}
+fn film(
+    ui: &mut Ui,
+    list: &Materials,
+    f: &mut Film,
+    u: f32,
+    label: &str,
+    remove: &mut Option<usize>,
+    i: usize,
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        material(ui, list, &mut f.mat, false);
+        if ui.small_button("삭제").clicked() {
+            *remove = Some(i);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("두께");
+        if ui
+            .add(
+                DragValue::new(&mut f.nm)
+                    .range(u..=10000.)
+                    .speed(u)
+                    .suffix(" nm"),
+            )
+            .changed()
+        {
+            f.nm = crate::grid::snap(f.nm, u);
+        }
+    });
+}
+fn ratios(ui: &mut Ui, list: &Materials, s: &mut Step) {
+    let cmp = s.op == "cmp";
+    ui.collapsing(
+        if cmp {
+            "재료별 연마율 %"
+        } else {
+            "재료별 하부 선택비"
+        },
+        |ui| {
+            ui.label(sub(if cmp {
+                "기준 100% · 0은 정지"
+            } else {
+                "체크 해제 시 공통값 적용"
+            }));
+            for i in (MAT.len()..list.len()).chain(1..MAT.len()) {
+                let m = i as u8;
+                if m == 14 || s.param("stopMat", 0.) == i as f32 || (!cmp && (m == s.mat || m == 9))
+                {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    let mut on = s.ratios.contains_key(&m);
+                    if ui.checkbox(&mut on, list.name(i)).changed() {
+                        if on {
+                            s.ratios.insert(
+                                m,
+                                if cmp {
+                                    100.
+                                } else {
+                                    s.param("selectivity", 0.)
+                                },
+                            );
+                        } else {
+                            s.ratios.remove(&m);
+                        }
+                    }
+                    if let Some(val) = s.ratios.get_mut(&m) {
+                        ui.add(DragValue::new(val).range(0.0..=1000.).speed(0.1));
+                    }
+                });
+            }
+        },
+    );
 }
 pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
     if s.mask >= 0
@@ -333,6 +594,7 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     param("selectivity", "하부 선택비", 0., 0., 1000.);
                     param("prRatio", "PR 선택비", 0., 0., 1000.);
                     ui.label(sub("0은 해당 막에서 식각 정지"));
+                    ratios(ui, list, s);
                 }
                 "selective" | "epi" => {
                     if s.op == "epi" {
@@ -369,6 +631,7 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     param("windowNm", "밀도 반경 nm", 0., 0., 1000.);
                     param("densityDish", "밀도 디싱 nm", 0., 0., 1000.);
                     param("erosion", "침식 nm", 0., 0., 1000.);
+                    ratios(ui, list, s);
                 }
                 "multi" => {
                     param("seconds", "시간 (초)", 60., 0.01, 36000.);
@@ -410,7 +673,7 @@ pub(super) fn choose_mask(s: &mut Step, id: i32) {
     s.mask = id;
     if id < 0 {
         s.invert = false;
-        for k in ["bias", "dx", "dy", "corner"] {
+        for k in ["bias", "dx", "dy", "corner", "undercut"] {
             s.params.remove(k);
         }
     }

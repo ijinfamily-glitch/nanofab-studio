@@ -170,6 +170,11 @@ pub fn has_nm(op: &str) -> bool {
 }
 type Extra = BTreeMap<String, serde_json::Value>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Film {
+    pub mat: u8,
+    pub nm: f32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Step {
     pub name: String,
     pub op: String,
@@ -186,6 +191,12 @@ pub struct Step {
     pub params: BTreeMap<String, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rates: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ratios: BTreeMap<u8, f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub films: Vec<Film>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<Film>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -202,8 +213,34 @@ impl Step {
             negative: false,
             params: BTreeMap::new(),
             rates: BTreeMap::new(),
+            ratios: BTreeMap::new(),
+            films: vec![],
+            cap: None,
             extra: Extra::new(),
         }
+    }
+    pub fn has_plating_conditions(&self) -> bool {
+        self.op == "metal"
+            && ["seedMat", "side", "bottomPct", "topPct"]
+                .iter()
+                .any(|k| self.params.contains_key(*k))
+    }
+    pub fn depth_cells(&self, u: f32) -> usize {
+        let nm = match self.op.as_str() {
+            "ald" if self.params.contains_key("cycles") => {
+                self.param("cycles", 1.) * self.param("gpcNm", 0.1)
+            }
+            "etch" | "hole" => self.nm * (1. + self.param("overPct", 0.) / 100.),
+            _ => self.nm,
+        };
+        (nm / u).round() as usize
+    }
+    pub fn stack_cells(&self, u: f32) -> usize {
+        let cells = |nm: f32| (nm / u).round() as usize;
+        let period = cells(self.nm)
+            + cells(self.param("secondNm", 10.))
+            + self.films.iter().map(|f| cells(f.nm)).sum::<usize>();
+        period * self.param("cycles", 2.) as usize + self.cap.as_ref().map_or(0, |f| cells(f.nm))
     }
     pub fn recess_target(&self) -> bool {
         self.op == "recess" && self.param("recessTarget", 0.) == 1.
@@ -370,10 +407,24 @@ impl Project {
                 let valid = match key.as_str() {
                     "dx" | "dy" | "bias" => s.mask >= 0 && v.abs() <= 1000.,
                     "corner" => s.mask >= 0 && (0.0..=1000.).contains(v),
+                    "overPct" => matches!(op, "etch" | "hole") && (0.0..=500.).contains(v),
+                    "planarPct" => op == "resist" && (0.0..=100.).contains(v),
+                    "residueNm" => op == "develop" && (0.0..=500.).contains(v),
+                    "undercut" => op == "release" && s.mask >= 0 && matches!(*v, 0.0 | 1.0),
+                    "gpcNm" => {
+                        op == "ald" && s.params.contains_key("cycles") && (0.001..=10.).contains(v)
+                    }
+                    "deepPct" => op == "ald" && (0.0..=100.).contains(v),
+                    "tilt" => op == "pvd" && (0.0..=85.).contains(v),
+                    "direction" => op == "pvd" && v.fract() == 0. && (0.0..=3.).contains(v),
+                    "consumePct" => op == "oxide" && (0.0..=100.).contains(v),
+                    "wallNm" => op == "oxide" && (0.0..=500.).contains(v),
+                    "footNm" => op == "spacer" && (0.0..=s.nm).contains(v),
+                    "cornerNm" => op == "spacer" && (0.0..=500.).contains(v),
                     "bow" | "notch" => matches!(op, "etch" | "hole") && (0.0..=500.).contains(v),
                     "arde" => matches!(op, "etch" | "hole") && (0.0..=2.).contains(v),
                     "topPct" | "bottomPct" => {
-                        matches!(op, "cvd" | "pvd") && (0.0..=200.).contains(v)
+                        matches!(op, "cvd" | "pvd" | "metal") && (0.0..=200.).contains(v)
                     }
                     "wallLoss" => op == "spacer" && (0.0..=500.).contains(v),
                     "clearPct" => op == "spacer" && (0.0..=300.).contains(v),
@@ -386,9 +437,10 @@ impl Project {
                     "prRatio" | "selectivity" => {
                         matches!(op, "hole" | "etch") && (0.0..=1000.).contains(v)
                     }
-                    "side" => matches!(op, "cvd" | "pvd") && (0.0..=100.).contains(v),
+                    "side" => matches!(op, "cvd" | "pvd" | "metal") && (0.0..=100.).contains(v),
                     "seedMat" => {
-                        matches!(op, "selective" | "epi")
+                        matches!(op, "selective" | "epi" | "metal")
+                            && (op != "metal" || *v != 14.)
                             && *v >= 1.
                             && *v < count as f32
                             && v.fract() == 0.
@@ -412,7 +464,13 @@ impl Project {
                     "secondNm" => {
                         op == "stack" && (z..=10000.).contains(v) && crate::grid::aligned(*v, z)
                     }
-                    "cycles" => op == "stack" && (1.0..=4096.).contains(v) && v.fract() == 0.,
+                    "cycles" => {
+                        (if op == "ald" {
+                            (1.0..=100000.).contains(v)
+                        } else {
+                            op == "stack" && (1.0..=4096.).contains(v)
+                        }) && v.fract() == 0.
+                    }
                     "seconds" => op == "multi" && (0.01..=36000.).contains(v),
                     _ => false,
                 };
@@ -420,11 +478,32 @@ impl Project {
                     return Err(format!("{}단계 {} 옵션 미지원 또는 범위 초과", i + 1, key));
                 }
             }
-            if op == "stack"
-                && crate::grid::ticks(s.nm + s.param("secondNm", 10.))
-                    * s.param("cycles", 2.) as usize
-                    > d.z_limit() * crate::grid::ticks(z)
+            if !s.ratios.is_empty()
+                && (!matches!(op, "cmp" | "hole" | "etch")
+                    || s.ratios.iter().any(|(&m, r)| {
+                        !(1..count).contains(&(m as usize)) || m == 14 || !(0.0..=1000.).contains(r)
+                    }))
             {
+                return Err(format!("{}단계 재료별 비율 오류", i + 1));
+            }
+            if op == "ald" && !(1..=d.z_limit()).contains(&s.depth_cells(z)) {
+                return Err(format!(
+                    "{}단계 ALD 총 두께가 격자 범위를 벗어납니다",
+                    i + 1
+                ));
+            }
+            if s.films.len() > 30
+                || s.films.iter().chain(&s.cap).any(|f| {
+                    op != "stack"
+                        || !(1..count).contains(&(f.mat as usize))
+                        || f.mat == 14
+                        || !(z..=10000.).contains(&f.nm)
+                        || !crate::grid::aligned(f.nm, z)
+                })
+            {
+                return Err(format!("{}단계 추가 막 재료·두께 오류", i + 1));
+            }
+            if op == "stack" && s.stack_cells(z) > d.z_limit() {
                 return Err("반복 적층 높이가 격자 한도를 넘습니다".into());
             }
             if op == "multi"

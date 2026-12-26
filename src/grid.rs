@@ -137,7 +137,9 @@ impl Project {
             }
         }
         for s in &mut next.steps {
-            if !has_nm(&s.op) && !aligned(s.nm, z) {
+            if (!has_nm(&s.op) || s.op == "ald" && s.params.contains_key("cycles"))
+                && !aligned(s.nm, z)
+            {
                 s.nm = z;
             }
             if !aligned(s.nm, z) || s.op == "stack" && !aligned(s.param("secondNm", 10.), z) {
@@ -223,7 +225,20 @@ impl Project {
         let mut height = 0usize;
         let mut unique = std::collections::BTreeSet::new();
         for s in self.steps.iter().filter(|s| !s.off) {
-            let n = (s.nm / z).round() as usize;
+            let mut n = s.depth_cells(z);
+            if matches!(s.op.as_str(), "metal" | "cvd" | "pvd") {
+                n = (n as f32
+                    * s.param("bottomPct", 100.)
+                        .max(s.param("topPct", 100.))
+                        .max(100.)
+                    / 100.)
+                    .ceil() as usize;
+            }
+            if s.param("wallNm", 0.) > 0. {
+                passes += 6. * (s.param("wallNm", 0.) / x.min(y)) as f64;
+                per_site = per_site.max(48);
+                combinations = (combinations * 32).min(area);
+            }
             if s.mask >= 0
                 && unique.insert((
                     s.mask,
@@ -286,11 +301,7 @@ impl Project {
                 combinations = (combinations * 32).min(area);
             }
             height = match s.op.as_str() {
-                "stack" => {
-                    height
-                        + ((s.nm + s.param("secondNm", 10.)) * s.param("cycles", 2.) / z).round()
-                            as usize
-                }
+                "stack" => height + s.stack_cells(z),
                 "fill" => height.max(n),
                 "deposit" | "resist" | "epi" | "selective" | "oxide" | "base" => height + n,
                 _ if surface => height + n,

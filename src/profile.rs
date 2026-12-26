@@ -1,7 +1,12 @@
 // Optional geometry models, in grid cells. Disabled defaults preserve v1 recipes.
 use super::*;
 pub(super) fn enabled(s: &Step) -> bool {
+    if s.param("tilt", 0.) > 0. {
+        return true;
+    }
     [
+        "footNm",
+        "cornerNm",
         "bow",
         "notch",
         "arde",
@@ -68,6 +73,37 @@ impl Volume {
         let pct = |k: &str| (n as f32 * s.param(k, 100.) / 100.).round() as usize;
         match s.op.as_str() {
             "cvd" | "pvd" => {
+                // Sweep from the source, retaining the highest projected obstacle.
+                let tilt = s.param("tilt", 0.);
+                let mut visible = vec![];
+                if tilt > 0. {
+                    visible.resize(count, false);
+                    let dir = s.param("direction", 0.) as usize;
+                    let (lines, len, stride, base, pitch) = if dir < 2 {
+                        (self.d, w, 1, w, sx)
+                    } else {
+                        (w, self.d, w, 1, sy)
+                    };
+                    let fall = pitch as f64 / sz as f64 / (tilt as f64).to_radians().tan();
+                    for j in 0..lines {
+                        crate::runtime::check()?;
+                        let mut horizon = 0f64;
+                        for k in 0..len {
+                            let i = j * base
+                                + stride
+                                    * if dir.is_multiple_of(2) {
+                                        k
+                                    } else {
+                                        len - 1 - k
+                                    };
+                            let z = self.stacks[self.ids[i] as usize].len() as f64;
+                            visible[i] = active(i) && z + 1e-8 >= horizon;
+                            horizon = horizon.max(z) - fall;
+                        }
+                    }
+                }
+                let mask = if visible.is_empty() { mask } else { &visible };
+                let active = |i: usize| mask.is_empty() || mask[i];
                 let (top, bottom) = (pct("topPct"), pct("bottomPct"));
                 let targets: Vec<_> = self
                     .ids
@@ -94,14 +130,32 @@ impl Volume {
                 )
             }
             "spacer" => {
+                let foot = nm("footNm").min(n);
+                let recessed: Vec<_> = if foot == 0 {
+                    vec![]
+                } else {
+                    self.ids
+                        .iter()
+                        .map(|&id| self.stacks[id as usize].len() < h)
+                        .collect()
+                };
                 self.surface(s, n, mask, max)?;
                 let clear = pct("clearPct");
                 self.rewrite(
                     max,
-                    |i, _| (usize::from(active(i)), 0),
-                    |c, on, _| {
+                    |i, _| {
+                        (
+                            usize::from(active(i)),
+                            if foot > 0 && recessed[i] {
+                                clear.min(n - foot)
+                            } else {
+                                clear
+                            },
+                        )
+                    },
+                    |c, on, depth| {
                         if on > 0 {
-                            modify(c, s, clear, 0, h, u)
+                            modify(c, s, depth, 0, h, u)
                         }
                     },
                 )?;
@@ -110,6 +164,42 @@ impl Volume {
                 let loss = nm("wallLoss");
                 if loss > 0 {
                     self.surface(&lateral, loss, mask, max)?;
+                }
+                // Bevel only exposed spacer edges. Propagate the bevel in physical XY increments.
+                let corner = nm("cornerNm");
+                if corner > 0 {
+                    let heights: Vec<_> = self
+                        .ids
+                        .iter()
+                        .map(|&id| self.stacks[id as usize].len())
+                        .collect();
+                    let mut rim = vec![0usize; count];
+                    for (lines, len, stride, base, pitch) in
+                        [(self.d, w, 1, w, sx), (w, self.d, w, 1, sy)]
+                    {
+                        for j in 0..lines {
+                            crate::runtime::check()?;
+                            for rev in [false, true] {
+                                let mut distance = usize::MAX;
+                                let mut last = usize::MAX;
+                                for k in 0..len {
+                                    let i = j * base + stride * if rev { len - 1 - k } else { k };
+                                    if heights[i] > last {
+                                        distance = 0;
+                                    }
+                                    let cut = corner.saturating_sub(distance / sz);
+                                    rim[i] = rim[i].max(cut);
+                                    distance = distance.saturating_add(pitch);
+                                    last = heights[i];
+                                }
+                            }
+                        }
+                    }
+                    self.rewrite(
+                        max,
+                        |i, _| (if active(i) { rim[i] } else { 0 }, 0),
+                        |c, depth, _| modify(c, s, depth, 0, h, u),
+                    )?;
                 }
                 Ok(())
             }

@@ -1369,3 +1369,265 @@ fn bundled_ru_stop_example_limits_only_patterned_conductor() {
     }
     assert!(counts.into_iter().all(|n| n > 0));
 }
+
+fn tuned(op: &str, m: u8, nm: f32, mask: i32, params: &[(&str, f32)]) -> Step {
+    let mut s = Step::new(op, m, nm, mask);
+    for &(k, v) in params {
+        s.params.insert(k.into(), v);
+    }
+    s
+}
+#[test]
+fn metal_bottom_growth_requires_seed_and_can_avoid_pinch_off() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Cu-Fill.json")).unwrap();
+    let v = run(&p);
+    assert_eq!(v.col(24, 60).len(), 66);
+    assert_eq!(v.col(80, 60).len(), 28);
+    assert_eq!(v.at(24, 60, 65), 8);
+    assert_eq!(v.at(80, 60, 65), 0);
+    assert_eq!(crate::compressed::voids(&v).unwrap(), (0, 0));
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 8., 0));
+    p.steps.push(tuned(
+        "metal",
+        8,
+        4.,
+        -1,
+        &[("bottomPct", 150.), ("topPct", 25.), ("side", 0.)],
+    ));
+    let v = run(&p);
+    assert_eq!((v.col(0, 0).len(), v.col(10, 10).len()), (16, 19));
+    // A previously deposited Cu layer alone is not an active seed.
+    p.steps.push(tuned("metal", 8, 2., -1, &[("seedMat", 18.)]));
+    assert_eq!(v.stats(), run(&p).stats());
+}
+#[test]
+fn release_enters_only_by_windows_and_recedes_under_cap() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 4., -1));
+    p.steps
+        .push(tuned("release", 2, 3., 0, &[("undercut", 1.)]));
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 11);
+    assert_eq!(v.col(4, 10).len(), 12);
+    assert_eq!(v.col(3, 10).len(), 13);
+    assert_eq!(v.col(2, 10).len(), 14);
+    p.steps[2].params.clear();
+    assert_eq!(run(&p).col(4, 10).len(), 14);
+    let p: Project = serde_json::from_str(include_str!("../examples/Release.json")).unwrap();
+    let v = run(&p);
+    assert_eq!(v.at(23, 60, 38), 0);
+    assert_eq!(v.at(23, 60, 41), 6);
+    assert_eq!(v.at(150, 60, 38), 2);
+    assert_eq!(crate::compressed::voids(&v).unwrap(), (0, 0));
+}
+#[test]
+fn resist_planarity_development_scum_and_pr_loss() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 6., 0));
+    p.steps
+        .push(tuned("resist", 9, 3., -1, &[("planarPct", 100.)]));
+    let v = run(&p);
+    assert_eq!((v.col(0, 0).len(), v.col(10, 10).len()), (19, 19));
+    p.steps.push(Step::new("expose", 9, 1., 0));
+    p.steps
+        .push(tuned("develop", 9, 1., -1, &[("residueNm", 1.)]));
+    let v = run(&p);
+    assert_eq!((v.col(0, 0).len(), v.col(10, 10).len()), (19, 17));
+    assert_eq!(v.at(10, 10, 16), 9);
+    p.steps.push(tuned(
+        "hole",
+        2,
+        4.,
+        -1,
+        &[("prRatio", 2.), ("overPct", 50.)],
+    ));
+    let v = run(&p);
+    assert_eq!((v.col(0, 0).len(), v.col(10, 10).len()), (16, 12));
+    p.steps[4].negative = true;
+    p.steps.truncate(5);
+    let v = run(&p);
+    assert_eq!((v.col(0, 0).len(), v.col(10, 10).len()), (11, 19));
+}
+#[test]
+fn material_selectivity_overetch_stop_and_incremental_replay() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 6, 4., 0));
+    p.steps.push(Step::new("deposit", 2, 2., -1));
+    let mut etch = tuned("etch", 2, 4., -1, &[("overPct", 50.), ("selectivity", 1.)]);
+    etch.ratios.insert(6, 2.);
+    etch.ratios.insert(1, 4.);
+    p.steps.push(etch);
+    let mut engine = Engine::default();
+    let v = engine.run(&p, 3).unwrap();
+    assert_eq!((v.col(0, 0).len(), v.col(10, 10).len()), (9, 12));
+    p.steps[3].ratios.insert(6, 1.);
+    assert_eq!(engine.run(&p, 3).unwrap().col(10, 10).len(), 10);
+    p.steps[3].params.insert("stopMat".into(), 6.);
+    assert_eq!(engine.run(&p, 3).unwrap().col(10, 10).len(), 14);
+    assert_eq!(
+        serde_json::from_str::<Project>(&serde_json::to_string(&p).unwrap()).unwrap(),
+        p
+    );
+}
+#[test]
+fn polish_ratios_compete_for_budget_and_respect_stop() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 6, 2., -1));
+    p.steps.push(Step::new("deposit", 8, 4., -1));
+    let mut cmp = tuned("cmp", 8, 12., -1, &[("stopMat", 6.)]);
+    cmp.ratios.insert(8, 50.);
+    p.steps.push(cmp);
+    assert_eq!(run(&p).height(), 14);
+    p.steps[3].ratios.insert(8, 200.);
+    assert_eq!(run(&p).height(), 12);
+    p.steps[3].params.clear();
+    p.steps[3].ratios.insert(6, 50.);
+    assert_eq!(run(&p).height(), 11);
+    p.steps[3].ratios.insert(6, 0.);
+    assert_eq!(run(&p).height(), 12);
+}
+#[test]
+fn ald_rounds_once_and_limits_recess_growth() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 8., 0));
+    p.steps.push(tuned(
+        "ald",
+        4,
+        1.,
+        -1,
+        &[("cycles", 40.), ("gpcNm", 0.1), ("deepPct", 50.)],
+    ));
+    let v = run(&p);
+    assert_eq!((v.col(0, 0).len(), v.col(10, 10).len()), (12, 22));
+    assert_eq!(v.at(3, 10, 14), 4);
+    assert_eq!(v.at(2, 10, 14), 0);
+    p.steps[2].params.insert("cycles".into(), 1.);
+    assert!(p.validate().is_err());
+}
+#[test]
+fn tilted_pvd_shadows_reverse_with_source() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 6., 0));
+    p.steps
+        .push(tuned("pvd", 8, 2., -1, &[("tilt", 45.), ("side", 0.)]));
+    for (dir, lit, dark) in [
+        (0., (4, 10), (15, 10)),
+        (1., (15, 10), (4, 10)),
+        (2., (10, 4), (10, 15)),
+        (3., (10, 15), (10, 4)),
+    ] {
+        p.steps[2].params.insert("direction".into(), dir);
+        let v = run(&p);
+        assert_eq!(v.col(lit.0, lit.1).len(), 12);
+        assert_eq!(v.col(dark.0, dark.1).len(), 10);
+    }
+}
+#[test]
+fn thermal_oxide_expands_and_consumes_both_faces() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 1, 8., 0));
+    p.steps.push(tuned(
+        "oxide",
+        2,
+        4.,
+        -1,
+        &[("consumePct", 50.), ("wallNm", 4.)],
+    ));
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 20);
+    assert_eq!(v.at(10, 10, 15), 1);
+    assert_eq!(v.at(10, 10, 16), 2);
+    assert_eq!(v.at(2, 10, 14), 0);
+    for x in 3..7 {
+        assert_eq!(v.at(x, 10, 14), 2);
+    }
+    assert_eq!(v.at(7, 10, 14), 1);
+    assert_eq!(v.at(0, 0, 8), 2);
+    assert_eq!(v.col(0, 0).len(), 12);
+}
+#[test]
+fn spacer_foot_and_rim_are_independent() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 8., 0));
+    p.steps.push(tuned("spacer", 6, 3., -1, &[("footNm", 1.)]));
+    let a = run(&p);
+    assert_eq!(a.col(0, 0).len(), 11);
+    assert_eq!(a.col(10, 10).len(), 18);
+    p.steps[2].params.insert("cornerNm".into(), 2.);
+    let b = run(&p);
+    assert!(b.stats()[6] < a.stats()[6]);
+    assert_eq!(b.col(0, 0).len(), 11);
+}
+#[test]
+fn three_film_period_and_single_cap_survive_json_and_replay() {
+    let mut p = sample();
+    let mut s = tuned(
+        "stack",
+        2,
+        2.,
+        0,
+        &[("secondMat", 6.), ("secondNm", 1.), ("cycles", 2.)],
+    );
+    s.films.push(Film { mat: 5, nm: 1. });
+    s.cap = Some(Film { mat: 8, nm: 2. });
+    p.steps.push(s);
+    let mut p: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    let mut e = Engine::default();
+    let v = e.run(&p, 1).unwrap();
+    assert_eq!(&v.col(10, 10)[10..], &[2, 2, 6, 5, 2, 2, 6, 5, 8, 8]);
+    assert_eq!(v.col(0, 0).len(), 10);
+    p.steps[1].films[0].mat = 4;
+    assert_eq!(e.run(&p, 1).unwrap().at(10, 10, 13), 4);
+    p.steps[1].films[0].nm = 0.5;
+    assert!(p.validate().is_err());
+    p.steps[1].films[0].nm = 500.;
+    assert!(p.validate().is_err());
+}
+
+#[test]
+fn covered_side_of_isolated_feature_is_protected_during_release() {
+    let mut p = sample();
+    p.masks.push(Mask {
+        name: "edge".into(),
+        rects: vec![[0, 0, 2, 2]],
+        ..Default::default()
+    });
+    p.steps.push(Step::new("deposit", 2, 6., 0));
+    p.steps
+        .push(tuned("release", 2, 3., 1, &[("undercut", 1.)]));
+    assert_eq!(run(&p).stats()[2], 600);
+}
+
+#[test]
+fn unseeded_mouth_closure_and_bottom_up_void_control() {
+    let mut p = sample();
+    // Etch through a small hole in the cap, then remove the wider sacrificial layer.
+    p.steps.push(Step::new("deposit", 2, 6., -1));
+    p.steps.push(Step::new("deposit", 6, 2., -1));
+    p.masks[0].rects[0] = [8, 8, 12, 12];
+    p.steps.push(Step::new("etch", 6, 2., 0));
+    p.steps.push(Step::new("release", 2, 30., -1));
+    p.steps.push(tuned(
+        "metal",
+        8,
+        2.,
+        -1,
+        &[("bottomPct", 0.), ("topPct", 0.), ("side", 100.)],
+    ));
+    let v = run(&p);
+    let (n, _, site) = crate::compressed::void_report(&v).unwrap();
+    let [x, y, z] = site.unwrap();
+    assert!(n > 0);
+    assert_eq!(v.at(x, y, z), 0);
+    p.steps[5] = tuned(
+        "metal",
+        8,
+        4.,
+        -1,
+        &[("bottomPct", 200.), ("topPct", 0.), ("side", 0.)],
+    );
+    let v = run(&p);
+    assert_eq!(crate::compressed::void_report(&v).unwrap(), (0, 0, None));
+    assert_eq!(v.at(10, 10, 17), 8);
+}
