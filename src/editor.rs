@@ -859,7 +859,7 @@ impl Editor {
             self.drawing = old
         }
     }
-    fn canvas(&mut self, ui: &mut Ui, area: Rect, d: &Die) {
+    fn canvas(&mut self, ui: &mut Ui, area: Rect, d: &Die) -> Option<Item> {
         let resp = ui.interact(
             area,
             ui.id().with("mask-working-area"),
@@ -1140,10 +1140,12 @@ impl Editor {
                 StrokeKind::Inside,
             );
         }
+        let mut pending = None;
         if let Some(Gesture::Draw(a)) = self.gesture {
             if let Some(item) = make(self.tool, a, q, d) {
                 let sz = item.bounds().size() * d.unit;
                 paint_item(&dp, &item, map, true, false);
+                pending = Some(item);
                 let badge = Rect::from_center_size(
                     area.shrink2(vec2(83., 22.)).clamp(pos + vec2(72., -23.)),
                     vec2(154., 28.),
@@ -1223,6 +1225,19 @@ impl Editor {
             true,
             MUTED,
         );
+        if let Some((axis, nm)) = self.live.guide() {
+            let mut a = world.min;
+            let mut b = world.max;
+            a[axis] = (nm - world_origin[axis]) / d.unit;
+            b[axis] = a[axis];
+            dp.add(Shape::dashed_line(
+                &[map.screen(a), map.screen(b)],
+                Stroke::new(1.4, Color32::from_rgb(234, 88, 57)),
+                6.,
+                4.,
+            ));
+        }
+        pending
     }
 }
 fn nm(ui: &mut Ui, label: &str, v: &mut f32, u: f32, min: f32, max: f32) -> bool {
@@ -1633,7 +1648,7 @@ impl Editor {
         layout.auto = self.auto;
         let d = &layout;
         let mut action = Outcome::Editing;
-        let size = (ctx.screen_rect().size() - vec2(64., 68.)).min(vec2(1280., 850.));
+        let size = (ctx.screen_rect().size() - vec2(64., 68.)).min(vec2(1520., 910.));
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         if esc {
             if self.gesture.is_some() {
@@ -1835,8 +1850,13 @@ impl Editor {
             });
         });
         let body = Rect::from_min_max(ui.cursor().min, ui.max_rect().min + size - vec2(0., 42.));
-        let canvas = Rect::from_min_max(body.min, body.max - vec2(259., 0.));
-        self.canvas(ui, canvas, d);
+        let preview_w = (body.width() * 0.285).clamp(244., 410.);
+        let canvas = Rect::from_min_max(body.min, body.max - vec2(266. + preview_w, 0.));
+        let pending = self.canvas(ui, canvas, d);
+        let preview = Rect::from_min_size(
+            canvas.right_top() + vec2(12., 0.),
+            vec2(preview_w, body.height()),
+        );
         let sidebar = Rect::from_min_max(body.right_top() - vec2(242., 0.), body.max);
         ui.scope_builder(
             UiBuilder::new()
@@ -1845,7 +1865,7 @@ impl Editor {
             |ui| {
                 ui.set_clip_rect(sidebar);
                 panel_scroll(ui);
-                ScrollArea::vertical().max_height(sidebar.height()-154.)
+                ScrollArea::vertical().max_height(sidebar.height())
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.tool == Tool::Wire {
@@ -1889,9 +1909,32 @@ impl Editor {
                         }
                         self.properties(ui, d);
                     });
-                let mut live=std::mem::take(&mut self.live);
-                live.ui(ui,step,||self.commit(p,step));
-                self.live=live;
+            },
+        );
+        // Include an in-progress drag in the disposable project only. Undo and
+        // Apply still see precisely the drawing committed on pointer release.
+        let selected = pending
+            .as_ref()
+            .map(Item::bounds)
+            .or_else(|| self.drawing.bounds())
+            .or_else(|| self.drawing.items.first().map(Item::bounds));
+        let center = selected.map(|r| {
+            let c = r.center();
+            pos2(c.x * d.unit + d.offset(0), c.y * d.unit + d.offset(1))
+        });
+        let draft = if let Some(item) = pending {
+            self.drawing.items.push(item);
+            let draft = self.commit(p, step);
+            self.drawing.items.pop();
+            draft
+        } else {
+            self.commit(p, step)
+        };
+        ui.scope_builder(
+            UiBuilder::new().id_salt("live-mask").max_rect(preview),
+            |ui| {
+                ui.set_clip_rect(preview);
+                self.live.mask_panel(ui, p, step, draft, center);
             },
         );
         let hint=match self.tool {

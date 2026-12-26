@@ -114,6 +114,9 @@ impl Step {
             extra: Extra::new(),
         }
     }
+    pub fn cmp_removal(&self) -> bool {
+        self.op == "cmp" && self.param("cmpRemoval", 0.) == 1.
+    }
     pub fn param(&self, k: &str, d: f32) -> f32 {
         *self.params.get(k).unwrap_or(&d)
     }
@@ -284,6 +287,13 @@ impl Project {
                     "side" => matches!(op, "cvd" | "pvd") && (0.0..=100.).contains(v),
                     "seedMat" => {
                         matches!(op, "selective" | "epi") && *v >= 1. && *v < 20. && v.fract() == 0.
+                    }
+                    "cmpRemoval" => op == "cmp" && (*v == 0. || *v == 1.),
+                    "stopMat" => {
+                        op == "cmp"
+                            && (1.0..MAT.len() as f32).contains(v)
+                            && v.fract() == 0.
+                            && *v != 14.
                     }
                     "dish" => op == "cmp" && (0.0..=500.).contains(v),
                     "secondMat" => {

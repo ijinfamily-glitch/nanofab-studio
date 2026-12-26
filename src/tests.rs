@@ -1091,3 +1091,88 @@ fn dram_example_replays_intermediate_edits_and_mask_inversion() {
         Engine::default().run(&p, 22).unwrap().stats()
     );
 }
+
+#[test]
+fn cmp_removes_from_global_top_and_recomputes_after_mask_change() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 8, 5., 0));
+    let mut cmp = Step::new("cmp", 8, 3., -1);
+    cmp.params.insert("cmpRemoval".into(), 1.);
+    p.steps.push(cmp);
+    let mut engine = Engine::default();
+    engine.run(&p, 0).unwrap();
+    let v = engine.run(&p, 2).unwrap();
+    assert_eq!((v.col(0, 0).len(), v.col(8, 8).len()), (10, 12));
+    p.masks[0].rects.clear();
+    let v = engine.run(&p, 2).unwrap();
+    assert_eq!(v.stats(), run(&p).stats());
+    assert_eq!(v.col(0, 0).len(), 7);
+    p.steps[2].nm = 100.;
+    assert_eq!(run(&p).height(), 0);
+}
+
+#[test]
+fn cmp_first_stop_film_limits_erosion_and_dishing_only_where_present() {
+    let mut p = sample();
+    p.steps.extend([
+        Step::new("deposit", 6, 2., 0),
+        Step::new("deposit", 8, 4., -1),
+        Step::new("deposit", 6, 1., 0),
+        Step::new("deposit", 8, 5., -1),
+        Step::new("cmp", 6, 9., -1),
+    ]);
+    let mut engine = Engine::default();
+    engine.run(&p, 4).unwrap();
+    assert_eq!(engine.run(&p, 5).unwrap().height(), 9);
+    p.steps[5].params.insert("stopMat".into(), 6.);
+    p.steps[5].params.insert("dish".into(), 3.);
+    let v = engine.run(&p, 5).unwrap();
+    assert_eq!((v.col(7, 7).len(), v.col(0, 0).len()), (17, 9));
+    assert_eq!(v.at(7, 7, 16), 6);
+    p.steps[5].params.insert("cmpRemoval".into(), 1.);
+    p.steps[5].nm = 5.;
+    for (k, x) in [("densityDish", 3.), ("erosion", 4.), ("windowNm", 1.)] {
+        p.steps[5].params.insert(k.into(), x);
+    }
+    let b: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(b, p);
+    let v = run(&b);
+    assert_eq!((v.col(7, 7).len(), v.col(0, 0).len()), (17, 17));
+    p.steps[5].params.remove("stopMat");
+    assert_eq!(run(&p).col(7, 7).len(), 13);
+}
+
+#[test]
+fn cmp_options_are_validated() {
+    for (key, n) in [
+        ("cmpRemoval", 2.),
+        ("stopMat", 0.),
+        ("stopMat", 1.5),
+        ("stopMat", 14.),
+        ("stopMat", 20.),
+    ] {
+        let mut p = sample();
+        p.steps.push(Step::new("cmp", 8, 10., -1));
+        p.steps[1].params.insert(key.into(), n);
+        assert!(p.validate().is_err());
+        p.steps[1].params.insert(key.into(), 1.);
+        assert!(p.validate().is_ok());
+        p.steps[1].op = "deposit".into();
+        assert!(p.validate().is_err());
+    }
+}
+
+#[test]
+fn bundled_cmp_example_matches_stop_and_absolute_modes() {
+    let mut p: Project = serde_json::from_str(include_str!("../examples/CMP-Stop.json")).unwrap();
+    let mut e = Engine::default();
+    let heights = |v: &Volume| [37, 100].map(|x| v.coordinate(2, v.col(x, 48).len()));
+    assert_eq!(heights(&e.run(&p, 22).unwrap()), [320., 320.]);
+    let stopped = e.run(&p, 23).unwrap();
+    assert_eq!(heights(&stopped), [260., 305.]);
+    p.steps[23].params.remove("cmpRemoval");
+    p.steps[23].nm = 260.;
+    assert_eq!(stopped.stats(), e.run(&p, 23).unwrap().stats());
+    p.steps[23].params.remove("stopMat");
+    assert_eq!(heights(&e.run(&p, 23).unwrap()), [260., 260.]);
+}

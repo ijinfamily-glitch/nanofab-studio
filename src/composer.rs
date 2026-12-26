@@ -20,6 +20,9 @@ pub(super) fn preset(op: &str, has_masks: bool) -> Step {
         _ => 2,
     };
     let mut s = Step::new(op, mat, 20., -1);
+    if op == "cmp" {
+        s.params.insert("cmpRemoval".into(), 1.);
+    }
     if op == "multi" {
         s.rates.insert("2".into(), 100.);
     }
@@ -305,7 +308,12 @@ impl Studio {
                                     .char_limit(50)
                                     .margin(Margin::symmetric(9, 6)),
                             );
-                            conditions::basic(ui, s, p.die.axes()[2]);
+                            conditions::basic(
+                                ui,
+                                s,
+                                p.die.axes()[2],
+                                c.live.before.as_ref().map(|v| v.coordinate(2, v.height())),
+                            );
                             if has_mask(&s.op) {
                                 ui.separator();
                                 let counts = conditions::usage(&p.steps, p.masks.len());
@@ -451,6 +459,7 @@ mod tests {
             }
         }
         assert_eq!(preset("expose", true).mask, 0);
+        assert!(preset("cmp", false).cmp_removal());
     }
 
     #[test]

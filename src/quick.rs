@@ -190,6 +190,12 @@ impl Studio {
         self.detail = self.focus.target.map_or(self.p.die.axes(), |(_, a)| a);
         self.grid = true;
     }
+    pub(super) fn edit_mask_at(&mut self, i: usize) {
+        if i != self.index {
+            self.jump(i);
+        }
+        self.execute(Go::Edit);
+    }
     fn execute(&mut self, go: Go) {
         self.play = None;
         match go {

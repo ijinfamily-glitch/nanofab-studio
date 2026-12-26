@@ -217,6 +217,7 @@ struct Workspace {
     v: Arc<Volume>,
     stats: [u64; 20],
     effect: Option<(bool, String)>,
+    previous_top: Option<f32>,
     mesh: Option<(Slice, Mesh)>,
     frame: Option<(Camera, bool, render::Frame, TextureHandle)>,
     section: Option<(SectionKey, TextureHandle)>,
@@ -734,6 +735,10 @@ impl Studio {
                             .map(|m| (*s, m))
                     });
                     let effect = analysis.effect.as_ref().map(|e| (e.changed, e.label()));
+                    let previous_top = analysis
+                        .effect
+                        .as_ref()
+                        .and_then(|e| e.surface.map(|(_, h)| h));
                     if self.sequence.mode == 2 {
                         self.reference = analysis.effect.map(|e| {
                             (
@@ -745,6 +750,7 @@ impl Studio {
                     self.view = Some(Workspace {
                         added: analysis.added,
                         only_added: false,
+                        previous_top,
                         effect,
                         stats: v.stats(),
                         v,
@@ -1038,6 +1044,54 @@ impl Studio {
                     {
                         self.open_search(false);
                     }
+                    if has_mask(&self.p.steps[self.index].op) {
+                        if button(ui, "마스크 편집", true)
+                            .on_hover_text("M · 현재 단계의 마스크 편집 또는 새로 그리기")
+                            .clicked()
+                        {
+                            self.edit_mask_at(self.index);
+                        }
+                    } else {
+                        ui.scope(|ui| {
+                            ui.visuals_mut().widgets.inactive.weak_bg_fill = PALE;
+                            ui.menu_button(
+                                RichText::new("마스크 편집").font(bold(13.)).color(BLUE),
+                                |ui| {
+                                    self.play = None;
+                                    ui.label(sub("편집할 공정 선택"));
+                                    ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                                        for i in (1..self.p.steps.len()).rev() {
+                                            let s = &self.p.steps[i];
+                                            if !has_mask(&s.op) {
+                                                continue;
+                                            }
+                                            let mask = self
+                                                .p
+                                                .masks
+                                                .get(s.mask as usize)
+                                                .map_or("새 마스크", |m| m.name.as_str());
+                                            if ui
+                                                .button(format!(
+                                                    "{}  {}  ·  {}",
+                                                    i + 1,
+                                                    s.name,
+                                                    mask
+                                                ))
+                                                .clicked()
+                                            {
+                                                ui.close_menu();
+                                                self.edit_mask_at(i);
+                                            }
+                                        }
+                                    });
+                                    if ui.button("+ 공정 추가 후 그리기").clicked() {
+                                        ui.close_menu();
+                                        self.open_composer(self.index);
+                                    }
+                                },
+                            );
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, "저장", true)
                             .on_hover_text(self.docs.current.as_ref().map_or_else(
@@ -1168,9 +1222,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.8"
+                            "1.9"
                         } else {
-                            "NanoFab Studio    1.8"
+                            "NanoFab Studio    1.9"
                         }));
                     });
                 });
@@ -1432,6 +1486,8 @@ impl Studio {
                                 format!("{}회 반복", s.param("cycles", 2.))
                             } else if s.off {
                                 "비활성".into()
+                            } else if s.cmp_removal() {
+                                format!("{} nm 제거", s.nm)
                             } else if has_nm(&s.op) {
                                 format!("{} nm", s.nm)
                             } else {
@@ -1593,9 +1649,16 @@ impl Studio {
                                 .char_limit(50)
                                 .margin(Margin::symmetric(9, 6)),
                         );
-                        conditions::basic(ui, s, u);
-                        if !self.pending && (self.sequence.mode != 1 || idx + 1 == total) && !s.off
-                        {
+                        let at_step = !self.pending
+                            && (self.sequence.mode != 1 || idx + 1 == total)
+                            && !s.off;
+                        let top = self
+                            .view
+                            .as_ref()
+                            .filter(|_| at_step)
+                            .and_then(|v| v.previous_top);
+                        conditions::basic(ui, s, u, top);
+                        if at_step {
                             if let Some((changed, label)) = self
                                 .view
                                 .as_ref()
@@ -1607,7 +1670,13 @@ impl Studio {
                                 } else {
                                     Color32::from_rgb(182, 77, 0)
                                 }))
-                                .on_hover_text("적용 영역의 공정 직전 높이와 전체 재료 변화 여부");
+                                .on_hover_text(
+                                    if s.op == "cmp" {
+                                        "정지층, 디싱과 침식을 반영한 연마 후 최저·최고 표면입니다."
+                                    } else {
+                                        "적용 영역의 공정 직전 높이와 전체 재료 변화 여부"
+                                    },
+                                );
                             }
                         }
                         if has_mask(&s.op) {
@@ -2468,13 +2537,7 @@ impl Studio {
                     let m = s.raw(v, i, j);
                     if let Some((old, _)) = &self.reference {
                         let prior = s.raw(old, i, j);
-                        *pixel = match (prior, m) {
-                            (0, 0) => Color32::TRANSPARENT,
-                            (0, _) => Color32::from_rgb(0, 177, 123),
-                            (_, 0) => Color32::from_rgb(231, 70, 97),
-                            (a, b) if a != b => Color32::from_rgb(243, 157, 38),
-                            _ => Color32::from_gray(215),
-                        };
+                        *pixel = live::difference(prior, m);
                     } else if m != 0 && s.s.visible(m) != 0 {
                         *pixel = color(m)
                     }

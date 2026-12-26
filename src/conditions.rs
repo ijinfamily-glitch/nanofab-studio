@@ -1,10 +1,20 @@
 use super::*;
 
 fn material(ui: &mut Ui, mat: &mut u8, base: bool) {
-    ComboBox::from_id_salt("material")
+    material_picker(ui, mat, base, false);
+}
+fn material_picker(ui: &mut Ui, mat: &mut u8, base: bool, stop: bool) {
+    ComboBox::from_id_salt(("material", stop))
         .width(100.)
-        .selected_text(MAT[*mat as usize].0)
+        .selected_text(if stop && *mat == 0 {
+            "없음"
+        } else {
+            MAT[*mat as usize].0
+        })
         .show_ui(ui, |ui| {
+            if stop {
+                ui.selectable_value(mat, 0, "없음");
+            }
             for (i, m) in MAT.iter().enumerate().skip(1) {
                 if i == 14 || base && !matches!(i, 1 | 3 | 12 | 13) {
                     continue;
@@ -18,10 +28,14 @@ fn material(ui: &mut Ui, mat: &mut u8, base: bool) {
         });
 }
 
-pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32) {
+pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32, top: Option<f32>) {
     let editable = fixed_mat(&s.op).is_none() && !matches!(s.op.as_str(), "multi" | "flip");
     ui.horizontal(|ui| {
-        ui.label(sub(label(&s.op)));
+        ui.label(sub(if s.op == "cmp" {
+            "디싱 대상"
+        } else {
+            label(&s.op)
+        }));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if editable {
                 material(ui, &mut s.mat, s.op == "base");
@@ -70,8 +84,38 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32) {
             }
         });
     }
+    if s.op == "cmp" {
+        let mut stop = s.param("stopMat", 0.) as u8;
+        ui.horizontal(|ui| {
+            ui.label("정지층 · Stop").on_hover_text("STOP LAYER · 각 위치에서 위부터 처음 만난 정지층을 보존합니다. 정지층이 없는 곳은 설정한 높이까지 연마합니다.");
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui| material_picker(ui,&mut stop,false,true));
+        });
+        if stop == 0 {
+            s.params.remove("stopMat");
+        } else {
+            s.params.insert("stopMat".into(), stop as f32);
+        }
+        let mut mode = usize::from(s.cmp_removal());
+        segment(
+            ui,
+            &["목표 높이", "제거 두께"],
+            &mut mode,
+            (ui.available_width() - 6.) / 2.,
+        );
+        if (mode == 1) != s.cmp_removal() {
+            if let Some(h) = top {
+                s.nm = crate::grid::snap((h - s.nm).clamp(0., 10000.), u);
+            }
+            if mode == 1 {
+                s.params.insert("cmpRemoval".into(), 1.);
+            } else {
+                s.params.remove("cmpRemoval");
+            }
+        }
+    }
     if has_nm(&s.op) {
         let text = match s.op.as_str() {
+            "cmp" if s.cmp_removal() => "제거 두께",
             "fill" | "cmp" => "목표 높이",
             "etch" | "hole" | "recess" | "wet" | "lateral" | "release" => "식각 깊이",
             "base" => "기판 두께",
@@ -145,6 +189,19 @@ pub(super) fn basic(ui: &mut Ui, s: &mut Step, u: f32) {
                 }
             }
         });
+    }
+    if s.op == "cmp" {
+        if let Some(h) = top {
+            let target = if s.cmp_removal() {
+                crate::grid::snap((h - s.nm).max(0.), u)
+            } else {
+                s.nm
+            };
+            ui.label(sub(format!("최고 {h} → 연마 기준 {target} nm")).color(BLUE))
+                .on_hover_text("정지층과 디싱·침식을 반영하기 전의 연마 기준면입니다.");
+        } else if s.cmp_removal() {
+            ui.label(sub("직전 최고 표면에서 아래로 연마"));
+        }
     }
     if s.op == "stack" {
         let original = s.param("secondMat", 7.) as u8;

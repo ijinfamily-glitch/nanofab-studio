@@ -165,16 +165,7 @@ impl Volume {
                             nm("dish") + (nm("densityDish") as f32 * (1. - f)).round() as usize,
                         )
                     },
-                    |c, loss, dish| {
-                        c.truncate(n.saturating_sub(loss));
-                        trim(c);
-                        for _ in 0..dish {
-                            if c.last() != Some(&s.mat) {
-                                break;
-                            }
-                            c.pop();
-                        }
-                    },
+                    |c, loss, dish| polish(c, s, n.saturating_sub(loss), dish),
                 )
             }
             "epi" => {

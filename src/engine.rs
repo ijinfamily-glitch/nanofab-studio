@@ -103,6 +103,12 @@ impl Volume {
         }
         let op = s.op.as_str();
         let n = (s.nm / self.unit).round() as usize;
+        // Relative CMP uses one plane for the whole die, including density CMP.
+        let n = if s.cmp_removal() {
+            self.height().saturating_sub(n)
+        } else {
+            n
+        };
         let mask = pattern(p, s);
         crate::runtime::check()?;
         let max = p.die.z_limit();
@@ -623,6 +629,24 @@ pub(crate) fn raster(d: &Die, mask: &Mask, s: &Step, [w, h]: [usize; 2]) -> Vec<
     }
     a
 }
+fn polish(c: &mut Vec<u8>, s: &Step, target: usize, dish: usize) {
+    // Never cross the first stop film encountered from the top, even during dishing.
+    let stop = s.param("stopMat", 0.) as u8;
+    let floor = if stop == 0 {
+        0
+    } else {
+        c.iter().rposition(|&m| m == stop).map_or(0, |z| z + 1)
+    };
+    c.truncate(target.max(floor));
+    trim(c);
+    for _ in 0..dish {
+        if c.len() <= floor || c.last() != Some(&s.mat) {
+            break;
+        }
+        c.pop();
+    }
+}
+
 fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
     let op = s.op.as_str();
     let m = s.mat;
@@ -645,15 +669,7 @@ fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
             }
         }
         "cmp" => {
-            c.truncate(n);
-            trim(c);
-            let dish = (s.param("dish", 0.) / u).round() as usize;
-            for _ in 0..dish {
-                if c.last() != Some(&m) {
-                    break;
-                }
-                c.pop();
-            }
+            polish(c, s, n, (s.param("dish", 0.) / u).round() as usize);
         }
         "selective" | "epi" => {
             if top == s.param("seedMat", 1.) as u8 {
@@ -961,7 +977,8 @@ fn local(s: &Step) -> bool {
             | "oxide"
             | "silicide"
             | "clean"
-    ) && !profile::enabled(s)
+    ) && !s.cmp_removal()
+        && !profile::enabled(s)
         && s.param("angle", 90.) == 90.
 }
 
@@ -1094,6 +1111,7 @@ fn patch_columns(
                 "prRatio",
                 "selectivity",
                 "dish",
+                "stopMat",
                 "seedMat",
                 "seconds",
                 "cycles",
