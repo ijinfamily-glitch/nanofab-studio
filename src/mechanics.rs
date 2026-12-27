@@ -28,6 +28,12 @@ impl Volume {
             .collect();
         let mut integral = vec![0f64; (w + 1) * (d + 1)];
         let mut pressure = vec![0f32; n];
+        let density = s.param("densityPct", 0.) * 0.01;
+        let mut exposed = if density == 0. {
+            Vec::new()
+        } else {
+            vec![0f64; integral.len()]
+        };
         let [rx, ry] = [0, 1].map(|i| (s.param("windowNm", 50.) / self.pitch[i]).round() as usize);
         let compliance = s.param("compliance", 10.);
         let coeff: [f32; MATERIAL_CAP] = std::array::from_fn(|i| {
@@ -50,12 +56,22 @@ impl Volume {
             if rounds >= 25000 || rounds * n > 500_000_000 {
                 return Err("CMP 계산 한도 · 시간이나 ROI를 줄이세요".into());
             }
+            // Track the actual exposed pattern as polishing reveals buried materials.
             for y in 0..d {
+                let mut exposed_row = 0.;
                 let mut sum = 0.;
                 for x in 0..w {
                     sum += height[y * w + x] as f64;
                     let i = (y + 1) * (w + 1) + x + 1;
                     integral[i] = integral[i - w - 1] + sum;
+                    if !exposed.is_empty() {
+                        let j = y * w + x;
+                        let z = (height[j] / self.unit - 0.00001).ceil() as usize;
+                        if z > 0 && self.stacks[self.ids[j] as usize].get(z - 1) == Some(&s.mat) {
+                            exposed_row += 1.;
+                        }
+                        exposed[i] = exposed[i - w - 1] + exposed_row;
+                    }
                 }
             }
             let mut total = 0f64;
@@ -67,6 +83,12 @@ impl Volume {
                 let mean = ((at(r, t) + at(l, b) - at(l, t) - at(r, b))
                     / ((r - l) * (t - b)) as f64) as f32;
                 *p = (1. + (height[i] - mean) / compliance).max(0.);
+                if !exposed.is_empty() {
+                    let count = |a: usize, b: usize| exposed[b * (w + 1) + a];
+                    let area = count(r, t) + count(l, b) - count(l, t) - count(r, b);
+                    let fraction = (area / ((r - l) * (t - b)) as f64) as f32;
+                    *p *= (1. + density * fraction).max(0.01);
+                }
                 total += *p as f64;
             }
             let mut peak = 0f32;

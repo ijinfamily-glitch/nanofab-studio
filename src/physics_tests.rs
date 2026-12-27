@@ -264,3 +264,80 @@ fn precision_hole_and_real_spacer() {
     p.steps[2] = physical("hole", 2, 5., -1);
     assert!(run(&p).col(10, 10).len() < 16);
 }
+#[test]
+fn thermal_flow_preserves_material_after_shrink() {
+    let mut p = sample();
+    p.steps.extend([
+        Step::new("deposit", 2, 4., -1),
+        Step::new("deposit", 2, 6., 0),
+    ]);
+    let v = run(&p);
+    p.steps
+        .push(tuned("anneal", 2, 1., -1, &[("flowPasses", 10.)]));
+    let b = run(&p);
+    assert_eq!(b.stats(), v.stats());
+    assert!(b.height() < v.height());
+    p.steps[3].params.insert("shrinkPct".into(), 50.);
+    assert_eq!(run(&p).stats()[2], v.stats()[2] / 2);
+}
+#[test]
+fn exposure_rounding_and_nucleation_delay() {
+    let mut p = sample();
+    p.steps.extend([
+        Step::new("resist", 9, 3., -1),
+        Step::new("expose", 9, 1., 0),
+    ]);
+    assert_eq!(run(&p).stats()[14], 300);
+    p.steps[2].params.insert("blurNm".into(), 2.);
+    let n = run(&p).stats()[14];
+    assert!(n > 0 && n < 300);
+    p.steps.truncate(1);
+    p.steps
+        .push(tuned("selective", 2, 6., -1, &[("seedDelayNm", 2.)]));
+    assert_eq!(run(&p).height(), 14);
+}
+
+#[test]
+fn stair_contacts_land_on_distinct_word_lines() {
+    let p: Project = serde_json::from_str(include_str!("../examples/NAND-Stairs.json")).unwrap();
+    let mut engine = Engine::default();
+    let v = engine.run(&p, 7).unwrap();
+    assert_eq!(v.stats()[6], 0);
+    let contacts = engine.run(&p, 14).unwrap();
+    for i in 0..6 {
+        let col = contacts.col(34 + i * 20, 24);
+        assert_eq!(col.last(), Some(&7));
+        assert_eq!(col.len(), 60 - i * 8);
+    }
+    let v = engine.run(&p, 15).unwrap();
+    for i in 0..5 {
+        let x = 34 + i * 20;
+        assert!(!crate::inspect::connected(&v, [x, 24, 71], [x + 20, 24, 71]).unwrap());
+        assert!(crate::inspect::connected(&v, [x, 24, 71], [x, 24, 59 - 8 * i]).unwrap());
+    }
+}
+#[test]
+fn polish_pressure_tracks_exposed_density() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 10., 0));
+    let mut s = Step::new("deposit", 6, 10., 0);
+    s.invert = true;
+    p.steps.push(s);
+    p.steps.push(tuned(
+        "cmp",
+        2,
+        5.,
+        -1,
+        &[
+            ("physics", 1.),
+            ("windowNm", 1.),
+            ("compliance", 500.),
+            ("stopMat", 6.),
+        ],
+    ));
+    let a = run(&p);
+    p.steps[3].params.insert("densityPct".into(), 100.);
+    let b = run(&p);
+    assert!(b.col(10, 10).len() < a.col(10, 10).len());
+    assert_eq!(b.col(1, 1).len(), 20);
+}

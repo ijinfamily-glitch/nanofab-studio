@@ -14,6 +14,7 @@ pub(super) struct Row {
     pub hit: usize,
     pub depth: [usize; 2],
     center: [f32; 2],
+    pub center_reached: bool,
     probe: [usize; 2],
 }
 impl Row {
@@ -139,6 +140,7 @@ impl Apertures {
             let mut site = [0; 3];
             let mut probe = [0; 2];
             let mut nearest = f32::INFINITY;
+            let mut center_reached = false;
             for &i in &queue {
                 let (x, y) = (i % v.w, i / v.w);
                 let d = ((x as f32 - center[0]) * v.pitch[0]).powi(2)
@@ -146,6 +148,10 @@ impl Apertures {
                 if d < nearest {
                     nearest = d;
                     probe = [x, y];
+                    center_reached = reached(i);
+                } else if d == nearest {
+                    // Even widths have two or four equally central voxels.
+                    center_reached &= reached(i);
                 }
                 if hit < area && reached(i) {
                     continue;
@@ -163,6 +169,7 @@ impl Apertures {
                 depth,
                 center,
                 probe,
+                center_reached,
             };
             out.counts[row.status()] += 1;
             out.rows.push(row);

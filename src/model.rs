@@ -160,6 +160,7 @@ pub const OPS: &[(&str, &str)] = &[
     ("flip", "웨이퍼 뒤집기"),
     ("coat", "등각 증착"),
     ("stack", "반복 적층"),
+    ("anneal", "열처리 · 수축과 리플로우"),
 ];
 pub fn label(op: &str) -> &'static str {
     OPS.iter().find(|x| x.0 == op).map_or("미지원", |x| x.1)
@@ -181,7 +182,7 @@ pub fn fixed_mat(op: &str) -> Option<u8> {
 pub fn has_nm(op: &str) -> bool {
     !matches!(
         op,
-        "expose" | "develop" | "ash" | "strip" | "flip" | "multi"
+        "expose" | "develop" | "ash" | "strip" | "flip" | "multi" | "anneal"
     )
 }
 type Extra = BTreeMap<String, serde_json::Value>;
@@ -473,6 +474,13 @@ impl Project {
                             && v.fract() == 0.
                             && *v != 14.
                     }
+                    "blurNm" => op == "expose" && (0.0..=1000.).contains(v),
+                    "thresholdPct" => op == "expose" && (1.0..=100.).contains(v),
+                    "seedDelayNm" | "otherDelayNm" => {
+                        op == "selective" && (0.0..=10000.).contains(v)
+                    }
+                    "shrinkPct" => op == "anneal" && (0.0..=100.).contains(v),
+                    "flowPasses" => op == "anneal" && v.fract() == 0. && (0.0..=100.).contains(v),
                     "leakPct" => op == "selective" && (0.0..=100.).contains(v),
                     "roundRim" => op == "spacer" && matches!(*v, 0. | 1.),
                     "epiX" | "epiY" => op == "epi" && (0.0..=200.).contains(v),

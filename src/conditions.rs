@@ -404,6 +404,19 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             ui.checkbox(&mut s.negative, "음성 PR");
             number(ui, s, "residueNm", "현상 잔막 nm", 0., 0., 500.);
         }
+        "anneal" => {
+            number(ui, s, "shrinkPct", "수축률 %", 0., 0., 100.);
+            let mut passes = s.param("flowPasses", 4.) as usize;
+            if ui
+                .add(Slider::new(&mut passes, 0..=100).text("평탄화 반복"))
+                .changed()
+            {
+                s.params.insert("flowPasses".into(), passes as f32);
+            }
+            ui.label(sub(
+                "선택한 표면막 안에서만 이동합니다. 0회는 수축만 적용합니다.",
+            ));
+        }
         "resist" => {
             number(ui, s, "planarPct", "평탄화 %", 0., 0., 100.);
             number(ui, s, "minPrNm", "최소 PR 기준 nm", 0., 0., 10000.);
@@ -476,6 +489,8 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             } else {
                 s.params.insert("extraSeed".into(), seed as f32);
             }
+            number(ui, s, "seedDelayNm", "시드 핵생성 지연 nm", 0., 0., 10000.);
+            number(ui, s, "otherDelayNm", "비선택면 지연 nm", 0., 0., 10000.);
             number(ui, s, "leakPct", "비선택면 성장 %", 0., 0., 100.);
         }
         "cvd" => {
@@ -648,6 +663,10 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
         }
     }
     if s.op == "expose" {
+        number(ui, s, "blurNm", "노광 번짐 반경 nm", 0., 0., 1000.);
+        if s.param("blurNm", 0.) > 0. {
+            number(ui, s, "thresholdPct", "감광 문턱 %", 50., 1., 100.);
+        }
         number(ui, s, "prAngle", "PR 개구 측벽각 °", 90., 45., 135.);
     }
     if matches!(s.op.as_str(), "cvd" | "metal") {

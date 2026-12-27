@@ -317,6 +317,19 @@ pub(super) fn show(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Opt
                 ratios(ui, list, s);
             }
         }
+        if dry && s.param("stopMat", 0.) > 0. {
+            knob(
+                ui,
+                s,
+                "stopLateral",
+                "정지층 인접 측방 반응 ×",
+                0.,
+                [0., 5.],
+            );
+        }
+        if op == "cvd" {
+            knob(ui, s, "overhangPct", "입구 측벽 추가 %", 0., [0., 200.]);
+        }
         if dry || op == "pvd" {
             knob(
                 ui,
@@ -383,6 +396,14 @@ pub(super) fn show(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Opt
                     [0., 100.],
                 );
                 knob(ui, s, "compliance", "패드 변형 nm", 10., [0.1, 10000.]);
+                knob(
+                    ui,
+                    s,
+                    "densityPct",
+                    "노출 밀도별 압력 보정 %",
+                    0.,
+                    [-100., 100.],
+                );
                 knob(ui, s, "windowNm", "평균 반경 nm", 50., [0., 1000.]);
                 ratios(ui, list, s);
             }

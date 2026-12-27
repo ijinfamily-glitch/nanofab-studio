@@ -9,6 +9,8 @@ mod calibrate;
 mod composer;
 #[path = "conditions.rs"]
 mod conditions;
+#[path = "design.rs"]
+mod design;
 #[path = "documents.rs"]
 mod documents;
 #[path = "editor.rs"]
@@ -208,6 +210,7 @@ struct Analysis {
     report: metrics::Report,
     costs: Vec<Option<crate::engine::StageCost>>,
     cache_bytes: usize,
+    removed: Option<Arc<Volume>>,
     added: Option<Arc<Volume>>,
     effect: Option<live::Effect>,
     outcome: outcome::Outcome,
@@ -241,8 +244,9 @@ struct Workspace {
     motion_scale: f32,
     last_draw: f32,
     quad: [Option<(Slice, TextureHandle)>; 3],
+    removed: Option<Arc<Volume>>,
     added: Option<Arc<Volume>>,
-    only_added: bool,
+    part: usize,
     v: Arc<Volume>,
     stats: [u64; MATERIAL_CAP],
     effect: Option<(bool, String)>,
@@ -262,6 +266,7 @@ pub struct Studio {
     grid_state: Die,
     review: review::Review,
     batch: batch::Batch,
+    design: Option<design::Panel>,
     sweep: Option<sweep::Sweep>,
     margins: Option<margins::Margins>,
     cal: Option<calibrate::Overlay>,
@@ -367,6 +372,14 @@ impl Studio {
                 } else {
                     None
                 };
+                let removed = if job.compare && job.project.die.w * job.project.die.d <= 1_048_576 {
+                    effect
+                        .as_ref()
+                        .filter(|e| e.changed)
+                        .and_then(|e| live::additions(result.as_ref().ok()?, &e.previous))
+                } else {
+                    None
+                };
                 let trace = job
                     .trace
                     .map(|xyz| Volume::last_change(&job.project, job.end, xyz));
@@ -393,6 +406,7 @@ impl Studio {
                             outcome,
                             effect,
                             trace,
+                            removed,
                             added,
                         },
                     ))
@@ -428,6 +442,7 @@ impl Studio {
             docs: documents::Documents::load(),
             search: Default::default(),
             probe: None,
+            design: None,
             sweep: None,
             margins: None,
             cal: None,
@@ -815,7 +830,7 @@ impl Studio {
                     }
                     let mesh = self.view.as_ref().and_then(|old| {
                         let (s, m) = old.mesh.as_ref()?;
-                        if old.only_added
+                        if old.part != 0
                             || m.ray
                             || v.w != old.v.w
                             || v.d != old.v.d
@@ -853,7 +868,8 @@ impl Studio {
                         quad: Default::default(),
                         outcome: analysis.outcome,
                         added: analysis.added,
-                        only_added: false,
+                        part: 0,
+                        removed: analysis.removed,
                         previous_top,
                         effect,
                         stats: v.stats(),
@@ -896,6 +912,7 @@ impl Studio {
         }
         let modal = self.margins.is_some()
             || self.cal.is_some()
+            || self.design.is_some()
             || self.sweep.is_some()
             || self.material_dialog.is_some()
             || self.search.open
@@ -961,6 +978,7 @@ impl Studio {
         CentralPanel::default()
             .frame(egui::Frame::NONE.fill(WHITE))
             .show(ctx, |ui| self.center(ui));
+        self.design_dialog(ctx);
         self.sweep_dialog(ctx);
         self.margin_dialog(ctx);
         self.cal_dialog(ctx);
@@ -1153,6 +1171,10 @@ impl Studio {
                                 "NAND · 채널 홀 피복",
                                 include_str!("../examples/Physics-NAND.json"),
                             ),
+                            (
+                                "NAND · 게이트 치환과 계단형 접속",
+                                include_str!("../examples/NAND-Stairs.json"),
+                            ),
                         ] {
                             if ui.button(name).clicked() {
                                 ui.close_menu();
@@ -1203,6 +1225,12 @@ impl Studio {
                     .clicked()
                     {
                         self.open_search(false);
+                    }
+                    if button(ui, "설계 도구", false)
+                        .on_hover_text("목표 탐색 · 변수 연동 · 이상 추적 · 공정 묶음")
+                        .clicked()
+                    {
+                        self.design = Some(design::Panel::new(&self.p, self.index, self.probe));
                     }
                     if has_mask(&self.p.steps[self.index].op) {
                         if button(ui, "마스크 편집", true)
@@ -1382,9 +1410,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.15"
+                            "1.16"
                         } else {
-                            "NanoFab Studio    1.15"
+                            "NanoFab Studio    1.16"
                         }));
                     });
                 });
@@ -2262,25 +2290,15 @@ impl Studio {
                         .max_rect(bar.shrink2(vec2(15., 0.)))
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        if ws.added.is_some() && self.sequence.mode == 2 {
-                            if ui
-                                .toggle_value(&mut ws.only_added, "추가분")
-                                .on_hover_text(
-                                    "이 단계에서 추가되거나 재료가 바뀐 부분만 3D로 표시",
-                                )
-                                .clicked()
-                            {
-                                ws.full = None;
-                                ws.mesh = None;
-                                ws.frame = None;
+                        let old_part=ws.part;
+                        if (ws.added.is_some() || ws.removed.is_some()) && self.sequence.mode==2{
+                            for (idx,text,visible) in [(1,"추가분",ws.added.is_some()),(2,"제거분",ws.removed.is_some())]{
+                                if visible && ui.selectable_label(ws.part==idx,text).on_hover_text("현재 공정에서 해당 재료만 분리해 표시 · 다시 누르면 전체 보기").clicked(){
+                                    ws.part=if ws.part==idx{0}else{idx};
+                                }
                             }
-                        } else {
-                            if ws.only_added {
-                                ws.only_added = false;
-                                ws.full = None;
-                                ws.mesh = None;
-                                ws.frame = None;
-                            }
+                        }else{
+                            ws.part=0;
                             ui.label(title(if self.sequence.mode == 1 {
                                 "3D 최종"
                             } else if r.width() < 320. {
@@ -2289,6 +2307,7 @@ impl Studio {
                                 "3D 구조"
                             }));
                         }
+                        if ws.part!=old_part{ws.full=None;ws.mesh=None;ws.frame=None;}
                         ui.add_space(3.);
                         if self.mode == 1 {
                             let old_axis = self.slice.axis;
@@ -2533,10 +2552,10 @@ impl Studio {
         if resp.double_clicked() {
             self.cam = Camera::default()
         }
-        let displayed = if ws.only_added {
-            ws.added.as_ref().unwrap_or(&ws.v)
-        } else {
-            &ws.v
+        let displayed = match ws.part {
+            1 => ws.added.as_ref().unwrap_or(&ws.v),
+            2 => ws.removed.as_ref().unwrap_or(&ws.v),
+            _ => &ws.v,
         };
         let mut key = self.slice;
         key.pos = key.pos.min(key.dims(displayed)[key.axis] - 1);
@@ -2967,6 +2986,19 @@ impl Studio {
                     "{}  {width:.1} × {height:.1} nm",
                     v.materials.name(m as usize)
                 );
+            }
+            if m == 0 && s.ab.is_none() && s.s.axis < 2 {
+                if let Some(hole) = crate::inspect::opening_axis(v, x, s.s.pos, s.s.axis == 0) {
+                    let [a, b, c] = hole.cd;
+                    if y as f32 * v.unit >= hole.floor
+                        && (y as f32 * v.unit) < hole.depth + hole.floor
+                    {
+                        text = format!(
+                            "상·중·하 CD  {a:.1} / {b:.1} / {c:.1}    깊이 {:.1} nm",
+                            hole.depth
+                        );
+                    }
+                }
             }
             line(
                 &clipped,

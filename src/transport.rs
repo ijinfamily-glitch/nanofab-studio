@@ -39,6 +39,9 @@ struct Recipe {
     dose: f32,
     neutral: f32,
     pass: f32,
+    stop: u8,
+    notch: f32,
+    lip: f32,
     chemical: f32,
     reflect: f32,
     enhancement: f32,
@@ -134,6 +137,9 @@ impl Recipe {
             dose,
             neutral: s.param("neutralFlux", 1.),
             pass: s.param("passivation", 1.8),
+            stop: s.param("stopMat", 0.) as u8,
+            notch: s.param("stopLateral", 0.),
+            lip: s.param("overhangPct", 0.) * 0.01,
             chemical: s.param("chemical", 0.08),
             reflect: s.param("reflect", 0.12),
             enhancement: s.param("enhance", 0.8),
@@ -648,13 +654,26 @@ impl Grid {
                 let protection = r.pass * neutrals / (0.03 + ions + r.pass * neutrals);
                 let ref_free = (1.03 + r.pass) / 1.03;
                 let physical = ions * (0.22 + 0.78 * neutrals);
-                let chemical = r.chemical * neutrals;
+                let boundary = if horizontal && r.stop > 0 && self.cells[k - self.area] == r.stop {
+                    r.notch
+                } else {
+                    0.
+                };
+                let chemical = (r.chemical + boundary) * neutrals;
                 r.rates[m] * ref_free * (1. - protection) * (physical * axial + chemical * normal)
                     / (1. + r.chemical)
             }
             Mode::Wet => r.rates[self.cells[k] as usize] * c * normal,
             Mode::Ald => -(-r.dose * c).exp_m1() * normal,
-            Mode::Cvd => c * normal,
+            Mode::Cvd => {
+                let depth = (self.top - k / self.area) as f32 * self.pitch[2];
+                let rim = if horizontal && r.lip > 0. {
+                    r.lip * (-depth / self.width[k].max(self.pitch[2])).exp()
+                } else {
+                    0.
+                };
+                (1. + rim) * c * normal
+            }
             Mode::Pvd => {
                 (flux[k] * (1. - r.stick) * axial + r.stick * c * normal) * (1. - r.sputter)
             }
@@ -918,6 +937,117 @@ impl Grid {
         Ok(())
     }
 }
+// Only fold exact repeats in a flat, solid input. A masked rim that stays
+// solid separates every pair of tiles throughout a removal-only process.
+fn period(n: usize, equal: impl Fn(usize, usize) -> bool) -> usize {
+    let mut prefix = vec![0; n];
+    for i in 1..n {
+        let mut a = prefix[i - 1];
+        while a > 0 && !equal(i, a) {
+            a = prefix[a - 1];
+        }
+        if equal(i, a) {
+            a += 1
+        }
+        prefix[i] = a;
+    }
+    let k = n - prefix[n - 1];
+    if k >= 3 && n.is_multiple_of(k) {
+        k
+    } else {
+        n
+    }
+}
+impl Volume {
+    fn repeat_etch(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<bool> {
+        let (w, d) = (self.w, self.d);
+        if mask.is_empty()
+            || self.carry.as_ref().is_some_and(|c| !c.cells.is_empty())
+            || self.stacks.len() != 1
+            || self.stacks[0].contains(&0)
+            || w * d < 256
+        {
+            return Ok(false);
+        }
+        let h = period(d, |a, b| {
+            mask[a * w..(a + 1) * w] == mask[b * w..(b + 1) * w]
+        });
+        let l = period(w, |a, b| (0..h).all(|y| mask[y * w + a] == mask[y * w + b]));
+        if l == w && h == d {
+            return Ok(false);
+        }
+        let rim = |x: usize, y: usize| {
+            (l < w && (x == 0 || x + 1 == l)) || (h < d && (y == 0 || y + 1 == h))
+        };
+        let mut pattern = Vec::with_capacity(l * h);
+        for y in 0..h {
+            for x in 0..l {
+                if rim(x, y) && mask[y * w + x] {
+                    return Ok(false);
+                }
+                pattern.push(mask[y * w + x]);
+            }
+        }
+        let mut tile = Volume {
+            w: l,
+            d: h,
+            ids: vec![0; l * h],
+            stacks: self.stacks.clone(),
+            materials: self.materials.clone(),
+            unit: self.unit,
+            pitch: self.pitch,
+            origin: self.origin,
+            peak: self.peak,
+            seal_nm: None,
+            carry: None,
+            physics_note: String::new(),
+        };
+        tile.solve_surface(s, &pattern, max)?;
+        for y in 0..h {
+            for x in 0..l {
+                if rim(x, y) && tile.col(x, y) != self.stacks[0] {
+                    return Ok(false);
+                }
+            }
+        }
+        let count = w / l * (d / h);
+        let mut next = Carry {
+            mat: s.mat,
+            ..Default::default()
+        };
+        if let Some(c) = &tile.carry {
+            let n = c.cells.len() * count;
+            if n > 20_000_000 {
+                return Ok(false);
+            }
+            next.cells.reserve(n);
+            if n > 0 {
+                for y in (0..d).step_by(h) {
+                    runtime::check()?;
+                    for x in (0..w).step_by(l) {
+                        for &(j, z, f) in &c.cells {
+                            let k = j as usize;
+                            next.cells
+                                .push((((y + k / l) * w + x + k % l) as u32, z, f));
+                        }
+                    }
+                }
+            }
+        }
+        runtime::check()?;
+        self.ids.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let start = (y % h) * l;
+            for part in row.chunks_exact_mut(l) {
+                part.copy_from_slice(&tile.ids[start..start + l]);
+            }
+        });
+        self.stacks = tile.stacks;
+        self.carry = Some(Arc::new(next));
+        self.physics_note = format!("{} · 동일 셀 {count}개", tile.physics_note);
+        Ok(true)
+    }
+}
+
 impl Volume {
     pub(super) fn physical(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<()> {
         if !mask.is_empty() && !mask.iter().any(|&v| v) {
@@ -926,6 +1056,12 @@ impl Volume {
         if !s.nominal().is_finite() || s.nominal() > 100000. {
             return Err(LIMIT.into());
         }
+        if matches!(s.op.as_str(), "etch" | "multi") && self.repeat_etch(s, mask, max)? {
+            return Ok(());
+        }
+        self.solve_surface(s, mask, max)
+    }
+    fn solve_surface(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<()> {
         let mode = match s.op.as_str() {
             "etch" | "hole" | "multi" => Mode::Dry,
             "wet" | "release" => Mode::Wet,
@@ -1005,4 +1141,34 @@ fn distance_axes_match_padded_storage() {
     assert_eq!(d[origin + g.stride], 1.);
     assert_eq!(d[origin + g.area], 2.);
     assert_eq!(d[origin + 2 + 2 * g.stride + g.area], 3.);
+}
+#[test]
+fn repeating_etch_matches_whole_field() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Physics-Etch.json")).unwrap();
+    let mut e = Engine::default();
+    let v = e.run(&p, 2).unwrap();
+    let mut mask = vec![false; v.w * v.d];
+    for (i, a) in mask.iter_mut().enumerate() {
+        *a = (6..16).contains(&(i % 22)) && (9..19).contains(&(i / v.w % 28));
+    }
+    let s = &p.steps[3];
+    let mut tile = (*v).clone();
+    let mut full = tile.clone();
+    let t = std::time::Instant::now();
+    tile.physical(s, &mask, 800).unwrap();
+    let t1 = t.elapsed();
+    assert!(tile.physics_note.contains("동일 셀 12개"));
+    full.solve_surface(s, &mask, 800).unwrap();
+    println!("tile {t1:?} full {:?}", t.elapsed() - t1);
+    for i in 0..mask.len() {
+        assert_eq!(tile.col(i % v.w, i / v.w), full.col(i % v.w, i / v.w));
+    }
+    let progress = |v: &Volume| {
+        let mut c = v.carry.as_ref().unwrap().cells.clone();
+        c.sort_by_key(|&(i, z, _)| (i, z));
+        c
+    };
+    assert_eq!(progress(&tile), progress(&full));
+    mask[0] = true;
+    assert!(!(*v).clone().repeat_etch(s, &mask, 800).unwrap());
 }

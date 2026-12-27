@@ -20,6 +20,7 @@ pub fn valid(op: &str, key: &str, v: f32) -> bool {
         "stick" if !matches!(op, "cmp" | "epi" | "oxide") => (0., 1.),
         "dose" if matches!(op, "ald" | "spacer") => (0., 200.),
         "purge" if matches!(op, "ald" | "spacer") => (0., 100.),
+        "stopLateral" if dry => (0., 5.),
         "ionEv" if dry => (0., 2000.),
         "thresholdEv" if dry => (0., 1000.),
         "ionFlux" | "neutralFlux" if dry => (0., 10.),

@@ -1,0 +1,307 @@
+{
+  "name": "NAND · 게이트 치환과 계단형 접속",
+  "version": 3,
+  "die": {
+    "W": 144,
+    "D": 48,
+    "unit": 2.5,
+    "maxZ": 500,
+    "autoExpand": true
+  },
+  "masks": [
+    {
+      "name": "Slit",
+      "rects": [
+        [
+          6,
+          0,
+          14,
+          48
+        ]
+      ]
+    },
+    {
+      "name": "계단 1",
+      "rects": [
+        [
+          44,
+          0,
+          144,
+          48
+        ]
+      ]
+    },
+    {
+      "name": "계단 2",
+      "rects": [
+        [
+          64,
+          0,
+          144,
+          48
+        ]
+      ]
+    },
+    {
+      "name": "계단 3",
+      "rects": [
+        [
+          84,
+          0,
+          144,
+          48
+        ]
+      ]
+    },
+    {
+      "name": "계단 4",
+      "rects": [
+        [
+          104,
+          0,
+          144,
+          48
+        ]
+      ]
+    },
+    {
+      "name": "계단 5",
+      "rects": [
+        [
+          124,
+          0,
+          144,
+          48
+        ]
+      ]
+    },
+    {
+      "name": "워드라인 접속",
+      "rects": [],
+      "circles": [
+        [
+          34,
+          24,
+          4
+        ],
+        [
+          54,
+          24,
+          4
+        ],
+        [
+          74,
+          24,
+          4
+        ],
+        [
+          94,
+          24,
+          4
+        ],
+        [
+          114,
+          24,
+          4
+        ],
+        [
+          134,
+          24,
+          4
+        ]
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "op": "base",
+      "name": "Si 기판",
+      "mat": 1,
+      "nm": 30,
+      "mask": -1,
+      "params": {}
+    },
+    {
+      "op": "stack",
+      "name": "산화막과 희생 질화막",
+      "mat": 2,
+      "nm": 10,
+      "mask": -1,
+      "params": {
+        "cycles": 6,
+        "secondNm": 10,
+        "secondMat": 6
+      },
+      "cap": {
+        "mat": 2,
+        "nm": 10
+      },
+      "nativeGroup": "게이트 치환"
+    },
+    {
+      "op": "multi",
+      "name": "Slit 개방",
+      "mat": 2,
+      "nm": 130,
+      "mask": 0,
+      "params": {
+        "seconds": 130,
+        "stopMat": 1
+      },
+      "rates": {
+        "2": 60,
+        "6": 60
+      },
+      "nativeGroup": "게이트 치환"
+    },
+    {
+      "op": "strip",
+      "name": "희생 질화막 제거",
+      "mat": 6,
+      "nm": 5,
+      "mask": -1,
+      "params": {},
+      "nativeGroup": "게이트 치환"
+    },
+    {
+      "op": "ald",
+      "name": "W 게이트 매립",
+      "mat": 7,
+      "nm": 5,
+      "mask": -1,
+      "params": {},
+      "nativeGroup": "게이트 치환"
+    },
+    {
+      "op": "etch",
+      "name": "상면 W 제거",
+      "mat": 7,
+      "nm": 5,
+      "mask": -1,
+      "params": {},
+      "nativeGroup": "게이트 치환"
+    },
+    {
+      "op": "etch",
+      "name": "Slit 내부 W 분리",
+      "mat": 7,
+      "nm": 150,
+      "mask": 0,
+      "params": {},
+      "nativeGroup": "게이트 치환"
+    },
+    {
+      "op": "fill",
+      "name": "Slit 절연",
+      "mat": 2,
+      "nm": 160,
+      "mask": 0,
+      "params": {},
+      "nativeGroup": "게이트 치환"
+    },
+    {
+      "op": "multi",
+      "name": "계단 1 · 한 쌍 제거",
+      "mat": 2,
+      "nm": 20,
+      "mask": 1,
+      "params": {
+        "seconds": 20
+      },
+      "rates": {
+        "2": 60,
+        "7": 60
+      },
+      "nativeGroup": "계단 형성"
+    },
+    {
+      "op": "multi",
+      "name": "계단 2 · 한 쌍 제거",
+      "mat": 2,
+      "nm": 20,
+      "mask": 2,
+      "params": {
+        "seconds": 20
+      },
+      "rates": {
+        "2": 60,
+        "7": 60
+      },
+      "nativeGroup": "계단 형성"
+    },
+    {
+      "op": "multi",
+      "name": "계단 3 · 한 쌍 제거",
+      "mat": 2,
+      "nm": 20,
+      "mask": 3,
+      "params": {
+        "seconds": 20
+      },
+      "rates": {
+        "2": 60,
+        "7": 60
+      },
+      "nativeGroup": "계단 형성"
+    },
+    {
+      "op": "multi",
+      "name": "계단 4 · 한 쌍 제거",
+      "mat": 2,
+      "nm": 20,
+      "mask": 4,
+      "params": {
+        "seconds": 20
+      },
+      "rates": {
+        "2": 60,
+        "7": 60
+      },
+      "nativeGroup": "계단 형성"
+    },
+    {
+      "op": "multi",
+      "name": "계단 5 · 한 쌍 제거",
+      "mat": 2,
+      "nm": 20,
+      "mask": 5,
+      "params": {
+        "seconds": 20
+      },
+      "rates": {
+        "2": 60,
+        "7": 60
+      },
+      "nativeGroup": "계단 형성"
+    },
+    {
+      "op": "fill",
+      "name": "층간 절연막",
+      "mat": 2,
+      "nm": 180,
+      "mask": -1,
+      "params": {},
+      "nativeGroup": "워드라인 접속"
+    },
+    {
+      "op": "etch",
+      "name": "워드라인 노출",
+      "mat": 2,
+      "nm": 150,
+      "mask": 6,
+      "params": {
+        "stopMat": 7
+      },
+      "nativeGroup": "워드라인 접속"
+    },
+    {
+      "op": "fill",
+      "name": "W 접속 플러그",
+      "mat": 7,
+      "nm": 180,
+      "mask": 6,
+      "params": {},
+      "nativeGroup": "워드라인 접속"
+    }
+  ]
+}

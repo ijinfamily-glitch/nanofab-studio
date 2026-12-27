@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
-fn assign(s: &mut Step, key: Option<&str>, v: f32) {
+pub(super) fn assign(s: &mut Step, key: Option<&str>, v: f32) {
     if let Some(k) = key {
         s.params.insert(k.to_string(), v);
     } else {
@@ -24,6 +24,7 @@ struct Candidate {
 type Output = Result<Vec<Candidate>, String>;
 pub(super) struct Sweep {
     values: [f32; 3],
+    final_step: bool,
     idx: usize,
     cut: Slice,
     step: f32,
@@ -68,6 +69,7 @@ impl Sweep {
         let delta = snap(value / 4., step).max(step);
         let middle = value.clamp(min + delta, max - delta);
         Self {
+            final_step: false,
             idx,
             cut,
             values: [middle - delta, middle, middle + delta].map(|v| snap(v, step)),
@@ -87,6 +89,11 @@ impl Sweep {
         self.result = None;
         let i = self.idx;
         let values = self.values;
+        let end = if self.final_step {
+            p.steps.len() - 1
+        } else {
+            i
+        };
         let key = self.key;
         let mut cut = self.cut;
         let ticket = self.ticket.clone();
@@ -109,7 +116,7 @@ impl Sweep {
                                 .into(),
                         );
                     }
-                    let v = engine.run(&p, i)?;
+                    let v = engine.run(&p, end)?;
                     height = height.max(v.height());
                     volumes.push(v);
                 }
@@ -186,10 +193,19 @@ impl Studio {
                     close = ui.button("닫기").clicked();
                 });
             });
-            ui.label(sub(
-                "선택 단계까지 계산합니다. 단면은 같은 축척이며 3D는 각 구조에 맞춰 표시합니다.",
-            ));
             let mut changed = false;
+            ui.horizontal(|ui| {
+                changed = ui
+                    .add_enabled(
+                        sweep.idx + 1 < self.p.steps.len(),
+                        Checkbox::new(&mut sweep.final_step, "최종 공정까지 비교"),
+                    )
+                    .changed();
+                ui.label(sub("단면은 같은 축척 · 3D는 같은 시점으로 각각 맞춤"));
+            });
+            if changed {
+                sweep.result = None;
+            }
             ui.columns(3, |cols| {
                 for (k, ui) in cols.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
@@ -223,7 +239,7 @@ impl Studio {
                             );
                         }
                         ui.label(sub(&c.summary));
-                        if button(ui, "이 조건 적용", true).clicked() {
+                        if button(ui, "이 조건 적용", true).clicked() && !changed {
                             assign(&mut self.p.steps[self.index], sweep.key, sweep.values[k]);
                             close = true;
                         }

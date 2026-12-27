@@ -6,6 +6,8 @@ mod mechanics;
 mod precision;
 #[path = "profile.rs"]
 mod profile;
+#[path = "thermal.rs"]
+mod thermal;
 #[path = "transport.rs"]
 mod transport;
 use crate::model::*;
@@ -127,6 +129,9 @@ impl Volume {
             return self.physical(&s.with_reaction(&p.materials), &mask, max);
         }
         self.carry = None;
+        if op == "anneal" {
+            return self.relax(s, &mask);
+        }
         let side = match op {
             "ald" | "coat" | "metal" | "spacer" | "wet" | "release" | "strip" | "lateral" => n,
             "cvd" | "pvd" => (n as f32 * s.param("side", if op == "cvd" { 60. } else { 10. })
@@ -635,6 +640,9 @@ pub(crate) fn raster(d: &Die, mask: &Mask, s: &Step, [w, h]: [usize; 2]) -> Vec<
             }
         }
     }
+    if s.op == "expose" {
+        thermal::exposure(&mut a, [w, h], [sx * d.unit, sy * d.unit], s);
+    }
     a
 }
 fn polish(c: &mut Vec<u8>, s: &Step, target: usize, dish: usize) {
@@ -829,10 +837,15 @@ pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize,
             if top == s.param("seedMat", 1.) as u8
                 || (top != 0 && top == s.param("extraSeed", 0.) as u8)
             {
-                c.resize(c.len() + n, m)
+                let delay = (s.param("seedDelayNm", 0.) / u).round() as usize;
+                c.resize(c.len() + n.saturating_sub(delay), m)
             } else if top != 0 && op == "selective" {
                 c.resize(
-                    c.len() + (n as f32 * s.param("leakPct", 0.) / 100.).round() as usize,
+                    c.len()
+                        + ((n as f32 - s.param("otherDelayNm", 0.) / u).max(0.)
+                            * s.param("leakPct", 0.)
+                            / 100.)
+                            .round() as usize,
                     m,
                 )
             }
@@ -1221,6 +1234,7 @@ fn local(s: &Step) -> bool {
             | "recess"
     ) && s.physics() == 0
         && !s.params.contains_key("profileCd")
+        && !s.params.contains_key("blurNm")
         && !s.params.contains_key("prAngle")
         && !s.params.contains_key("euclidean")
         && (s.op != "recess" || s.recess_target())
