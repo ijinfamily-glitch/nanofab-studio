@@ -1,0 +1,465 @@
+{
+  "version": 3,
+  "name": "DRAM · Pillar 1T1C",
+  "die": {
+    "W": 152,
+    "D": 96,
+    "unit": 2.5,
+    "maxZ": 700.0,
+    "autoExpand": true
+  },
+  "masks": [
+    {
+      "name": "실리콘 영역",
+      "rects": [
+        [
+          16,
+          24,
+          124,
+          72
+        ]
+      ]
+    },
+    {
+      "name": "스위치 홈",
+      "rects": [
+        [
+          54,
+          0,
+          74,
+          96
+        ]
+      ]
+    },
+    {
+      "name": "워드라인 중심",
+      "rects": [
+        [
+          57,
+          0,
+          71,
+          96
+        ]
+      ]
+    },
+    {
+      "name": "비트라인 연결 구멍",
+      "rects": [
+        [
+          29,
+          42,
+          41,
+          54
+        ]
+      ]
+    },
+    {
+      "name": "비트라인",
+      "rects": [
+        [
+          0,
+          41,
+          48,
+          55
+        ]
+      ]
+    },
+    {
+      "name": "저장부 연결 구멍",
+      "rects": [],
+      "circles": [
+        [
+          100,
+          48,
+          6
+        ]
+      ]
+    },
+    {
+      "name": "저장부 받침",
+      "rects": [],
+      "circles": [
+        [
+          100,
+          48,
+          15
+        ]
+      ]
+    },
+    {
+      "name": "Storage Node",
+      "rects": [],
+      "circles": [
+        [
+          100,
+          48,
+          14
+        ]
+      ]
+    },
+    {
+      "name": "Support · release",
+      "rects": [
+        [
+          0,
+          0,
+          152,
+          42
+        ],
+        [
+          0,
+          54,
+          152,
+          96
+        ]
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "name": "실리콘 바닥",
+      "op": "base",
+      "mat": 13,
+      "nm": 75,
+      "mask": -1,
+      "nativeGroup": "1 기판"
+    },
+    {
+      "name": "스위치 자리",
+      "op": "deposit",
+      "mat": 13,
+      "nm": 20,
+      "mask": 0,
+      "nativeGroup": "1 기판"
+    },
+    {
+      "name": "단자용 실리콘",
+      "op": "deposit",
+      "mat": 12,
+      "nm": 25,
+      "mask": 0,
+      "nativeGroup": "1 기판"
+    },
+    {
+      "name": "주변 절연",
+      "op": "fill",
+      "mat": 2,
+      "nm": 120,
+      "mask": -1,
+      "nativeGroup": "1 기판"
+    },
+    {
+      "name": "두 단자 나누기",
+      "op": "etch",
+      "mat": 12,
+      "nm": 25,
+      "mask": 1,
+      "nativeGroup": "2 스위치"
+    },
+    {
+      "name": "홈 깊이 만들기",
+      "op": "etch",
+      "mat": 13,
+      "nm": 20,
+      "mask": 1,
+      "nativeGroup": "2 스위치"
+    },
+    {
+      "name": "배선 길 내기",
+      "op": "etch",
+      "mat": 2,
+      "nm": 45,
+      "mask": 1,
+      "nativeGroup": "2 스위치"
+    },
+    {
+      "name": "홈 바닥 절연",
+      "op": "fill",
+      "mat": 2,
+      "nm": 82.5,
+      "mask": 1,
+      "nativeGroup": "2 스위치"
+    },
+    {
+      "name": "워드라인 넣기",
+      "op": "fill",
+      "mat": 7,
+      "nm": 110,
+      "mask": 2,
+      "nativeGroup": "2 스위치"
+    },
+    {
+      "name": "게이트 옆 절연",
+      "op": "fill",
+      "mat": 2,
+      "nm": 110,
+      "mask": 1,
+      "nativeGroup": "2 스위치"
+    },
+    {
+      "name": "윗면 덮기",
+      "op": "fill",
+      "mat": 6,
+      "nm": 120,
+      "mask": 1,
+      "nativeGroup": "2 스위치"
+    },
+    {
+      "name": "아래 절연막",
+      "op": "deposit",
+      "mat": 2,
+      "nm": 20,
+      "mask": -1,
+      "nativeGroup": "3 읽기선"
+    },
+    {
+      "name": "왼쪽 구멍",
+      "op": "etch",
+      "mat": 2,
+      "nm": 20,
+      "mask": 3,
+      "nativeGroup": "3 읽기선"
+    },
+    {
+      "name": "왼쪽 연결 기둥",
+      "op": "fill",
+      "mat": 7,
+      "nm": 140,
+      "mask": 3,
+      "nativeGroup": "3 읽기선"
+    },
+    {
+      "name": "비트라인 연결",
+      "op": "deposit",
+      "mat": 8,
+      "nm": 15,
+      "mask": 4,
+      "nativeGroup": "3 읽기선"
+    },
+    {
+      "name": "배선 덮기",
+      "op": "fill",
+      "mat": 2,
+      "nm": 170,
+      "mask": -1,
+      "nativeGroup": "4 저장선"
+    },
+    {
+      "name": "오른쪽 구멍",
+      "op": "etch",
+      "mat": 2,
+      "nm": 50,
+      "mask": 5,
+      "nativeGroup": "4 저장선"
+    },
+    {
+      "name": "오른쪽 연결 기둥",
+      "op": "fill",
+      "mat": 7,
+      "nm": 170,
+      "mask": 5,
+      "nativeGroup": "4 저장선"
+    },
+    {
+      "name": "전극 받침",
+      "op": "deposit",
+      "mat": 8,
+      "nm": 10,
+      "mask": 6,
+      "nativeGroup": "4 저장선"
+    },
+    {
+      "name": "받침 주변 절연",
+      "op": "fill",
+      "mat": 2,
+      "nm": 180,
+      "mask": -1,
+      "nativeGroup": "4 저장선"
+    },
+    {
+      "name": "Mold · 하부",
+      "op": "deposit",
+      "mat": 20,
+      "nm": 140,
+      "mask": -1,
+      "nativeGroup": "5 몰드 및 지지층",
+      "params": {}
+    },
+    {
+      "name": "SiN 중간 지지층",
+      "op": "deposit",
+      "mat": 6,
+      "nm": 10,
+      "mask": -1,
+      "nativeGroup": "5 몰드 및 지지층",
+      "params": {}
+    },
+    {
+      "name": "Mold · 상부",
+      "op": "deposit",
+      "mat": 20,
+      "nm": 140,
+      "mask": -1,
+      "nativeGroup": "5 몰드 및 지지층",
+      "params": {}
+    },
+    {
+      "name": "SiN 상부 지지층",
+      "op": "deposit",
+      "mat": 6,
+      "nm": 10,
+      "mask": -1,
+      "nativeGroup": "5 몰드 및 지지층",
+      "params": {}
+    },
+    {
+      "name": "Storage Node · HAR",
+      "op": "multi",
+      "mat": 20,
+      "nm": 300,
+      "mask": 7,
+      "nativeGroup": "5 몰드 및 지지층",
+      "params": {
+        "profileCd": 1,
+        "topCd": 70,
+        "midCd": 65,
+        "bottomCd": 55,
+        "seconds": 330,
+        "stopMat": 8,
+        "roundNm": 2.5
+      },
+      "rates": {
+        "20": 60,
+        "6": 60
+      }
+    },
+    {
+      "name": "TiN 전극 · ALD",
+      "op": "ald",
+      "mat": 5,
+      "nm": 7.5,
+      "mask": -1,
+      "nativeGroup": "6 하부 전극 분리",
+      "params": {
+        "euclidean": 1
+      }
+    },
+    {
+      "name": "TiN 코어 · 매립",
+      "op": "fill",
+      "mat": 5,
+      "nm": 490,
+      "mask": -1,
+      "nativeGroup": "6 하부 전극 분리",
+      "params": {}
+    },
+    {
+      "name": "전극 분리 · CMP",
+      "op": "cmp",
+      "mat": 5,
+      "nm": 480,
+      "mask": -1,
+      "nativeGroup": "6 하부 전극 분리",
+      "params": {
+        "stopMat": 6
+      }
+    },
+    {
+      "name": "지지층 개방",
+      "op": "etch",
+      "mat": 6,
+      "nm": 10,
+      "mask": 8,
+      "nativeGroup": "6 하부 전극 분리",
+      "params": {}
+    },
+    {
+      "name": "상부 몰드 제거",
+      "op": "strip",
+      "mat": 20,
+      "nm": 5,
+      "mask": -1,
+      "nativeGroup": "6 하부 전극 분리",
+      "params": {}
+    },
+    {
+      "name": "중간 지지층 개방",
+      "op": "etch",
+      "mat": 6,
+      "nm": 10,
+      "mask": 8,
+      "nativeGroup": "6 하부 전극 분리",
+      "params": {}
+    },
+    {
+      "name": "하부 몰드 제거",
+      "op": "strip",
+      "mat": 20,
+      "nm": 5,
+      "mask": -1,
+      "nativeGroup": "6 하부 전극 분리",
+      "params": {}
+    },
+    {
+      "name": "High-k · HfO₂",
+      "op": "ald",
+      "mat": 4,
+      "nm": 5,
+      "mask": -1,
+      "nativeGroup": "7 유전체와 플레이트",
+      "params": {
+        "euclidean": 1
+      }
+    },
+    {
+      "name": "상부 전극 · W",
+      "op": "ald",
+      "mat": 7,
+      "nm": 5,
+      "mask": -1,
+      "nativeGroup": "7 유전체와 플레이트",
+      "params": {
+        "euclidean": 1
+      }
+    },
+    {
+      "name": "Plate · Ru",
+      "op": "cvd",
+      "mat": 21,
+      "nm": 17.5,
+      "mask": -1,
+      "nativeGroup": "7 유전체와 플레이트",
+      "params": {
+        "side": 60,
+        "topPct": 100,
+        "bottomPct": 65,
+        "overhangPct": 40
+      }
+    }
+  ],
+  "customMaterials": [
+    {
+      "name": "Mold SiO₂",
+      "rgb": [
+        182,
+        213,
+        235
+      ],
+      "kind": "insulator"
+    },
+    {
+      "name": "Plate Ru",
+      "rgb": [
+        173,
+        126,
+        209
+      ],
+      "kind": "conductor"
+    }
+  ],
+  "nativeIsolation": [
+    5,
+    7,
+    4
+  ]
+}

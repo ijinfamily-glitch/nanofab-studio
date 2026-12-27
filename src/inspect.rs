@@ -79,13 +79,23 @@ pub struct Opening {
     pub floor: f32,
 }
 pub fn opening(v: &Volume, x: usize, y: usize) -> Option<Opening> {
-    if x >= v.w || y >= v.d {
+    opening_axis(v, x, y, false)
+}
+pub fn opening_axis(v: &Volume, x: usize, y: usize, yz: bool) -> Option<Opening> {
+    let (w, d, pitch) = if yz {
+        (v.d, v.w, v.pitch[1])
+    } else {
+        (v.w, v.d, v.pitch[0])
+    };
+    let col = |a| if yz { v.col(y, a) } else { v.col(a, y) };
+    let at = |a, z: usize| col(a).get(z).copied().unwrap_or(0);
+    if x >= w || y >= d {
         return None;
     }
-    let bottom = v.col(x, y).len();
+    let bottom = col(x).len();
     // A bounded opening needs material on both sides at the same Z.
-    let left = (0..x).map(|i| v.col(i, y).len()).max()?;
-    let right = (x + 1..v.w).map(|i| v.col(i, y).len()).max()?;
+    let left = (0..x).map(|i| col(i).len()).max()?;
+    let right = (x + 1..w).map(|i| col(i).len()).max()?;
     let height = left.min(right);
     if height <= bottom {
         return None;
@@ -93,16 +103,16 @@ pub fn opening(v: &Volume, x: usize, y: usize) -> Option<Opening> {
     let width = |z: usize| -> Option<f32> {
         let mut l = x;
         let mut r = x + 1;
-        while l > 0 && v.at(l - 1, y, z) == 0 {
+        while l > 0 && at(l - 1, z) == 0 {
             l -= 1
         }
-        while r < v.w && v.at(r, y, z) == 0 {
+        while r < w && at(r, z) == 0 {
             r += 1
         }
-        if l == 0 || r == v.w {
+        if l == 0 || r == w {
             None
         } else {
-            Some((r - l) as f32 * v.pitch[0])
+            Some((r - l) as f32 * pitch)
         }
     };
     let top = (bottom..height).rev().find(|&z| width(z).is_some())?;

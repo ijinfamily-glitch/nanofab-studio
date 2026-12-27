@@ -611,6 +611,54 @@ pub fn render(
     h: usize,
     high: bool,
 ) -> (ColorImage, Frame) {
+    render_surface(vol, mesh, cam, w, h, high, false)
+}
+// Interpolate the same-material occupancy between voxel centres. Estimate the
+// half-density surface normal while keeping the authoritative picking buffer.
+fn surface_shade(v: &Volume, mesh: &Mesh, point: V, px: Pixel, shade: [f32; 6]) -> f32 {
+    let normal = px.normal as usize;
+    let axis = normal / 2;
+    if point[axis] <= mesh.lo[axis] + 0.001 || point[axis] >= mesh.hi[axis] - 0.001 {
+        return shade[normal];
+    }
+    let base = point.map(|x| (x - 0.5).floor());
+    let t: V = std::array::from_fn(|i| point[i] - 0.5 - base[i]);
+    let mut grad = [0.; 3];
+    let mut fill = 0.;
+    for k in 0..8 {
+        let q: V = std::array::from_fn(|i| base[i] + ((k >> i) & 1) as f32);
+        if (0..3).any(|i| q[i] < mesh.lo[i] || q[i] >= mesh.hi[i])
+            || v.at(q[0] as usize, q[1] as usize, q[2] as usize) != px.m
+        {
+            continue;
+        }
+        let dir: V = std::array::from_fn(|i| if k & (1 << i) == 0 { 1. } else { -1. });
+        let weight: V = std::array::from_fn(|i| if dir[i] > 0. { 1. - t[i] } else { t[i] });
+        fill += weight[0] * weight[1] * weight[2];
+        for i in 0..3 {
+            grad[i] += dir[i] * weight[(i + 1) % 3] * weight[(i + 2) % 3] / mesh.stretch[i];
+        }
+    }
+    let norm = dot(grad, grad);
+    if norm < 1e-6 {
+        return shade[normal];
+    }
+    let diffuse = (0..3)
+        .map(|i| grad[i] * grad[i] * shade[2 * i + usize::from(grad[i] > 0.)])
+        .sum::<f32>()
+        / norm;
+    let confidence = (1. - (fill - 0.5).abs() * 1.5).max(0.);
+    shade[normal] + confidence * (diffuse - shade[normal])
+}
+pub fn render_surface(
+    vol: &Volume,
+    mesh: &Mesh,
+    cam: Camera,
+    w: usize,
+    h: usize,
+    high: bool,
+    smooth: bool,
+) -> (ColorImage, Frame) {
     let p = Projection::new(mesh, cam, w, h);
     if mesh.ray {
         return ray::trace(vol, mesh, p, w, h, high);
@@ -758,7 +806,19 @@ pub fn render(
                     *dst = Color32::from_rgb(g - 2, g, g + 4);
                     continue;
                 }
-                let mut factor = shade[px.normal as usize] + 0.04 * (0.5 - x as f32 / w as f32);
+                let curved = high && smooth;
+                let light = if curved {
+                    surface_shade(
+                        vol,
+                        mesh,
+                        p.inverse(x as f32 + 0.5, y as f32 + 0.5, px.z + 0.01),
+                        px,
+                        shade,
+                    )
+                } else {
+                    shade[px.normal as usize]
+                };
+                let mut factor = light + 0.04 * (0.5 - x as f32 / w as f32);
                 if high {
                     let mut rim = false;
                     for (j, &(dx, dy)) in offsets.iter().enumerate() {
@@ -769,7 +829,9 @@ pub fn render(
                         }
                         let b = pixels[yy * w + xx];
                         if j < 4
-                            && (b.m == 0 || px.z - b.z > 3. || b.normal != px.normal && px.z > b.z)
+                            && (b.m == 0
+                                || px.z - b.z > 3.
+                                || !curved && b.normal != px.normal && px.z > b.z)
                         {
                             rim = true
                         }

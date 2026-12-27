@@ -1,11 +1,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod audit;
 mod compressed;
+mod distance;
 mod engine;
 mod gds;
 mod grid;
 mod inspect;
 mod limit;
+mod metrology;
 mod model;
 mod outline;
 mod platform;

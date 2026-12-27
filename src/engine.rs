@@ -1,3 +1,7 @@
+#[path = "contour.rs"]
+mod contour;
+#[path = "precision.rs"]
+mod precision;
 #[path = "profile.rs"]
 mod profile;
 use crate::model::*;
@@ -115,6 +119,12 @@ impl Volume {
                 .round() as usize,
             _ => 0,
         };
+        if s.param("euclidean", 0.) == 1. && op != "spacer" {
+            return self.precise(s, n, &mask, max);
+        }
+        if s.param("profileCd", 0.) == 1. || s.param("prAngle", 90.) != 90. {
+            return self.contour(s, n, &mask);
+        }
         if (op == "wet" && !s.ratios.is_empty())
             || (op == "ald" && (s.param("deepPct", 100.) != 100. || s.param("blendNm", 0.) > 0.))
             || s.has_plating_conditions()
@@ -1192,7 +1202,10 @@ fn local(s: &Step) -> bool {
             | "silicide"
             | "clean"
             | "recess"
-    ) && (s.op != "recess" || s.recess_target())
+    ) && !s.params.contains_key("profileCd")
+        && !s.params.contains_key("prAngle")
+        && !s.params.contains_key("euclidean")
+        && (s.op != "recess" || s.recess_target())
         && !s.cmp_removal()
         && s.param("planarPct", 0.) == 0.
         && s.param("wallNm", 0.) == 0.

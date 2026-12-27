@@ -10,6 +10,12 @@ pub(super) fn enabled(s: &Step) -> bool {
     }
     [
         "densityPct",
+        "widthDish",
+        "facetY",
+        "spreadDeg",
+        "scatterPct",
+        "overhangPct",
+        "euclidean",
         "epiX",
         "epiY",
         "roundRim",
@@ -185,31 +191,47 @@ impl Volume {
                 // Sweep from the source, retaining the highest projected obstacle.
                 let tilt = s.param("tilt", 0.);
                 let mut visible = vec![];
-                if tilt > 0. {
-                    visible.resize(count, false);
-                    let dir = s.param("direction", 0.) as usize;
-                    let (lines, len, stride, base, pitch) = if dir < 2 {
-                        (self.d, w, 1, w, sx)
-                    } else {
-                        (w, self.d, w, 1, sy)
-                    };
-                    let fall = pitch as f64 / sz as f64 / (tilt as f64).to_radians().tan();
-                    for j in 0..lines {
-                        crate::runtime::check()?;
-                        let mut horizon = 0f64;
-                        for k in 0..len {
-                            let i = j * base
-                                + stride
-                                    * if dir.is_multiple_of(2) {
-                                        k
-                                    } else {
-                                        len - 1 - k
-                                    };
-                            let z = self.stacks[self.ids[i] as usize].len() as f64;
-                            visible[i] = active(i) && z + 1e-8 >= horizon;
-                            horizon = horizon.max(z) - fall;
+                let spread = s.param("spreadDeg", 0.);
+                let scatter = s.param("scatterPct", 0.) / 100.;
+                let mut flux = vec![];
+                if tilt > 0. || spread > 0. {
+                    flux.resize(count, 0.);
+                    let rays = if spread == 0. { 1 } else { 5 };
+                    for j in 0..rays {
+                        let angle = tilt + spread * (j as f32 / 2. - 1.);
+                        let dir = s.param("direction", 0.) as usize ^ usize::from(angle < 0.);
+                        let tilt = angle.abs().min(89.);
+                        let (lines, len, stride, base, pitch) = if dir < 2 {
+                            (self.d, w, 1, w, sx)
+                        } else {
+                            (w, self.d, w, 1, sy)
+                        };
+                        let fall = pitch as f64 / sz as f64 / (tilt as f64).to_radians().tan();
+                        for j in 0..lines {
+                            crate::runtime::check()?;
+                            let mut horizon = 0f64;
+                            for k in 0..len {
+                                let i = j * base
+                                    + stride
+                                        * if dir.is_multiple_of(2) {
+                                            k
+                                        } else {
+                                            len - 1 - k
+                                        };
+                                let z = self.stacks[self.ids[i] as usize].len() as f64;
+                                if active(i) && z + 1e-8 >= horizon {
+                                    flux[i] += 1. / rays as f32;
+                                }
+                                horizon = horizon.max(z) - fall;
+                            }
                         }
                     }
+                    for (i, k) in flux.iter_mut().enumerate() {
+                        if active(i) {
+                            *k = scatter + (1. - scatter) * *k;
+                        }
+                    }
+                    visible = flux.iter().map(|&k| k > 0.).collect();
                 }
                 let mask = if visible.is_empty() { mask } else { &visible };
                 let active = |i: usize| mask.is_empty() || mask[i];
@@ -220,6 +242,9 @@ impl Volume {
                     .enumerate()
                     .map(|(i, &id)| {
                         let z = self.stacks[id as usize].len();
+                        let direct = flux.get(i).copied().unwrap_or(1.);
+                        let top = (top as f32 * direct).round() as usize;
+                        let bottom = (bottom as f32 * direct).round() as usize;
                         if !active(i) {
                             z
                         } else if z == h {
@@ -251,7 +276,11 @@ impl Volume {
                         .map(|&id| self.stacks[id as usize].len() < h)
                         .collect()
                 };
-                self.surface(s, n, mask, max)?;
+                if s.param("euclidean", 0.) == 1. {
+                    self.precise(s, n, mask, max)?;
+                } else {
+                    self.surface(s, n, mask, max)?;
+                }
                 let clear = pct("clearPct");
                 self.rewrite(
                     max,
@@ -379,6 +408,14 @@ impl Volume {
                     }
                 }
                 let response = s.param("densityPct", 0.) / 100.;
+                let width_dish = nm("widthDish");
+                let mut widths = vec![];
+                if width_dish > 0 {
+                    widths = (0..count)
+                        .map(|i| if target(i) { u32::MAX } else { 0 })
+                        .collect();
+                    self.aperture_width(&mut widths)?;
+                }
                 self.rewrite(
                     max,
                     |i, c| {
@@ -393,7 +430,15 @@ impl Volume {
                         };
                         (
                             adjusted.saturating_sub((nm("erosion") as f32 * f).round() as usize),
-                            nm("dish") + (nm("densityDish") as f32 * (1. - f)).round() as usize,
+                            nm("dish")
+                                + if width_dish == 0 {
+                                    0
+                                } else {
+                                    (width_dish as f32 * widths[i] as f32
+                                        / (widths[i] as f32 + radius.max(1) as f32))
+                                        .round() as usize
+                                }
+                                + (nm("densityDish") as f32 * (1. - f)).round() as usize,
                         )
                     },
                     |c, target, dish| polish(c, s, target, dish),
@@ -401,7 +446,11 @@ impl Volume {
             }
             "epi" => {
                 let seed = s.param("seedMat", 1.) as u8;
-                let slope = s.param("facet", 54.7).to_radians().tan();
+                let slope = [
+                    s.param("facet", 54.7),
+                    s.param("facetY", s.param("facet", 54.7)),
+                ]
+                .map(|a| a.to_radians().tan());
                 let mut heights: Vec<_> = self
                     .ids
                     .iter()
@@ -437,7 +486,7 @@ impl Volume {
                             if !axes[axis] {
                                 continue;
                             }
-                            let v = heights[j] - slope * self.pitch[axis] / (u * rates[axis]);
+                            let v = heights[j] - slope[axis] * self.pitch[axis] / (u * rates[axis]);
                             if v > z && v > *a {
                                 *a = v;
                                 changed = true;

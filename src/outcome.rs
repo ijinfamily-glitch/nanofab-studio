@@ -106,6 +106,33 @@ impl Outcome {
                     }
                     Err(_) => out.text = "공극 검사 미완료".into(),
                 }
+                let seed = s.param("seedMat", 0.) as u8;
+                if s.op == "metal" && seed != 0 {
+                    let barrier = s.param("barrierMat", 0.) as u8;
+                    let mask = crate::engine::pattern(p, s);
+                    let top = old.height();
+                    let (mut unseeded, mut missing, mut tested) = (0, 0, 0);
+                    for (i, &id) in old.ids.iter().enumerate() {
+                        let c = &old.stacks[id as usize];
+                        if c.is_empty() || c.len() == top || (!mask.is_empty() && !mask[i]) {
+                            continue;
+                        }
+                        tested += 1;
+                        let base = c.iter().rposition(|&m| m != seed);
+                        if c.last() != Some(&seed) {
+                            unseeded += 1;
+                            out.site.get_or_insert(xyz(i, c.len() - 1));
+                        } else if barrier != 0 && base.is_none_or(|z| c[z] != barrier) {
+                            missing += 1;
+                            out.site.get_or_insert(xyz(i, base.unwrap_or(0)));
+                        }
+                    }
+                    out.text
+                        .push_str(&format!(" · 함몰부 {tested}열 중 시드 미노출 {unseeded}"));
+                    if barrier != 0 {
+                        out.text.push_str(&format!(" · 배리어 누락 {missing}"));
+                    }
+                }
             }
             "release" => {
                 let residual: Vec<_> = v
@@ -305,6 +332,18 @@ mod tests {
         let a = e.run(p, i - 1).unwrap();
         let b = e.run(p, i).unwrap();
         Outcome::measure(p, i, &a, &b)
+    }
+    #[test]
+    fn metal_seed_and_barrier_are_measured_before_fill() {
+        let mut p: Project =
+            serde_json::from_str(include_str!("../examples/Cu-Fill.json")).unwrap();
+        p.steps[5].params.insert("barrierMat".into(), 5.);
+        p.validate().unwrap();
+        let r = report(&p);
+        assert!(r.text.contains("배리어 누락 0"), "{}", r.text);
+        assert!(!r.text.contains("시드 미노출 0"), "{}", r.text);
+        p.steps[5].params.insert("barrierMat".into(), 1.);
+        assert!(!report(&p).text.contains("배리어 누락 0"));
     }
     #[test]
     fn per_opening_reach_and_actual_stop_area() {

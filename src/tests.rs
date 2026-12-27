@@ -1935,3 +1935,187 @@ fn rounded_spacer_retains_more_of_the_upper_rim() {
     assert!(arc.stats()[6] > bevel.stats()[6]);
     assert_eq!(arc.stats()[2], bevel.stats()[2]);
 }
+
+#[test]
+fn precision_corner_and_wet_front() {
+    let mut p = sample();
+    p.die.w = 80;
+    p.die.d = 80;
+    p.masks[0].rects = vec![[20, 20, 40, 40]];
+    p.steps.extend([
+        Step::new("deposit", 2, 40., 0),
+        tuned("ald", 4, 10., -1, &[("euclidean", 1.)]),
+    ]);
+    let v = run(&p);
+    assert_eq!(v.at(46, 46, 25), 4);
+    assert_eq!(v.at(47, 47, 25), 0);
+    assert_eq!(v.at(49, 30, 25), 4);
+    p.steps[2] = tuned("wet", 2, 3., -1, &[("euclidean", 1.)]);
+    let v = run(&p);
+    assert_eq!(v.col(30, 30).len(), 47);
+    assert_eq!(v.col(22, 30).len(), 10);
+    assert_eq!(v.col(23, 30).len(), 47);
+}
+
+#[test]
+fn dram_surface_and_missing_insulator() {
+    let mut p: Project = serde_json::from_str(include_str!("../examples/DRAM-1T1C.json")).unwrap();
+    let v = run(&p);
+    let area = crate::metrology::area(&v, [5, 4]);
+    assert!(
+        (area.smooth / 31337.39 - 1.).abs() < 0.045,
+        "{}",
+        area.smooth
+    );
+    println!("curved area {} grid {}", area.smooth, area.raw);
+    assert_eq!(area.raw, 38850.);
+    let gap = crate::metrology::isolation(&v, [5, 7], 4).unwrap();
+    assert!(!gap.missing);
+    assert_eq!(gap.film, 7.5);
+    p.steps[20].nm = 312.5;
+    let short = crate::metrology::isolation(&run(&p), [5, 7], 4).unwrap();
+    assert!(short.missing);
+    assert_eq!(short.distance, 0.);
+    p.steps[21] = tuned("ald", 4, 7.5, -1, &[("euclidean", 1.)]);
+    let v = run(&p);
+    assert_eq!(v.at(100, 48, 125), 4);
+    assert_eq!(crate::metrology::area(&v, [5, 7]).raw, 0.);
+}
+#[test]
+fn integrated_storage_nodes_keep_separation_and_support() {
+    for (pillar, json) in [
+        (false, include_str!("../examples/DRAM-Cylinder.json")),
+        (true, include_str!("../examples/DRAM-Pillar.json")),
+    ] {
+        let p: Project = serde_json::from_str(json).unwrap();
+        let mut e = Engine::default();
+        let etched = e.run(&p, 24).unwrap();
+        assert_eq!(etched.col(100, 48).last(), Some(&8));
+        let released = e.run(&p, 31).unwrap();
+        assert_eq!(released.stats()[20], 0);
+        assert_eq!(released.at(100, 48, 100), if pillar { 5 } else { 0 });
+        assert_eq!(released.at(130, 48, 130), 6);
+        assert_eq!(released.at(130, 25, 130), 0);
+        let v = e.run(&p, p.steps.len() - 1).unwrap();
+        assert!(crate::metrology::area(&v, [5, 8]).landing > 0.);
+        assert_eq!(crate::metrology::area(&v, [5, 7]).raw, 0.);
+        assert!(crate::metrology::area(&v, [4, 5]).raw > 10000.);
+    }
+}
+#[test]
+fn calibrated_contour_and_pr_profile() {
+    let mut p = sample();
+    p.steps.push(tuned(
+        "etch",
+        1,
+        8.,
+        0,
+        &[
+            ("profileCd", 1.),
+            ("topCd", 10.),
+            ("midCd", 8.),
+            ("bottomCd", 4.),
+        ],
+    ));
+    let v = run(&p);
+    let width = |z| (0..20).filter(|&x| v.at(x, 10, z) == 0).count();
+    assert_eq!((width(9), width(6), width(2)), (10, 8, 4));
+    p.steps.truncate(1);
+    p.steps.extend([
+        Step::new("resist", 9, 4., -1),
+        tuned("expose", 9, 1., 0, &[("prAngle", 60.)]),
+        Step::new("develop", 9, 1., -1),
+    ]);
+    let v = run(&p);
+    assert_eq!(v.at(5, 10, 13), 0);
+    assert_eq!(v.at(5, 10, 10), 9);
+}
+
+#[test]
+fn smooth_normals_leave_picks_unchanged() {
+    let mut p = sample();
+    p.steps.push(Step::new("etch", 1, 5., 0));
+    let v = run(&p);
+    let m = Mesh::build(&v, Slice::default()).unwrap();
+    let (raw, a) = render(&v, &m, Camera::default(), 240, 160, true);
+    let (smooth, b) = render_surface(&v, &m, Camera::default(), 240, 160, true, true);
+    assert_ne!(raw.pixels, smooth.pixels);
+    for x in 0..240 {
+        for y in 0..160 {
+            let (u, w) = (x as f32 / 240., y as f32 / 160.);
+            assert_eq!(a.pick(u, w), b.pick(u, w));
+        }
+    }
+}
+#[test]
+fn thermal_growth_consumes_si_and_profile_rotates() {
+    let mut p = sample();
+    p.steps.push(tuned(
+        "oxide",
+        2,
+        5.,
+        -1,
+        &[("euclidean", 1.), ("consumePct", 40.)],
+    ));
+    let v = run(&p);
+    assert_eq!(&v.col(10, 10)[7..], &[1, 2, 2, 2, 2, 2]);
+    p.masks[0].rects[0] = [4, 8, 16, 12];
+    p.steps[1] = tuned("etch", 1, 7., 0, &[("profileCd", 1.), ("twist", 90.)]);
+    let v = run(&p);
+    assert_eq!(v.at(5, 10, 9), 0);
+    assert_eq!(v.at(5, 10, 3), 1);
+    assert_eq!(v.at(10, 5, 3), 0);
+}
+
+#[test]
+fn scattered_pvd_and_mouth_overhang_change_film() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 6., 0));
+    p.steps.push(tuned(
+        "pvd",
+        8,
+        4.,
+        -1,
+        &[
+            ("tilt", 45.),
+            ("side", 0.),
+            ("spreadDeg", 15.),
+            ("scatterPct", 50.),
+        ],
+    ));
+    let v = run(&p);
+    assert_eq!(v.col(4, 10).len(), 14);
+    assert_eq!(v.col(15, 10).len(), 12);
+    p.steps[1] = Step::new("etch", 1, 8., 0);
+    p.steps[2] = tuned(
+        "cvd",
+        4,
+        2.,
+        -1,
+        &[
+            ("side", 100.),
+            ("topPct", 0.),
+            ("bottomPct", 0.),
+            ("overhangPct", 100.),
+        ],
+    );
+    let v = run(&p);
+    assert_eq!(v.at(8, 10, 9), 4);
+    assert_eq!(v.at(8, 10, 3), 0);
+    assert_eq!(v.at(6, 10, 3), 4);
+}
+#[test]
+fn wider_cmp_feature_has_more_dishing() {
+    let mut p = sample();
+    p.masks[0].rects = vec![[1, 1, 3, 18], [6, 1, 18, 18]];
+    p.steps.push(Step::new("deposit", 8, 12., 0));
+    p.steps.push(tuned(
+        "cmp",
+        8,
+        20.,
+        -1,
+        &[("widthDish", 8.), ("windowNm", 6.)],
+    ));
+    let v = run(&p);
+    assert!(v.col(2, 10).len() > v.col(10, 10).len());
+}

@@ -11,8 +11,12 @@ pub fn run() -> String {
         std::env::consts::ARCH,
         rayon::current_num_threads()
     );
-    for index in 0..9 {
-        let p = example(if index >= 4 { index + 1 } else { index });
+    for index in 0..11 {
+        let p = match index {
+            9 => serde_json::from_str(include_str!("../examples/DRAM-Cylinder.json")).unwrap(),
+            10 => serde_json::from_str(include_str!("../examples/DRAM-Pillar.json")).unwrap(),
+            _ => example(if index >= 4 { index + 1 } else { index }),
+        };
         let start = Instant::now();
         let mut engine = Engine::default();
         let v = engine.run(&p, p.steps.len() - 1).unwrap();

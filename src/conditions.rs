@@ -11,7 +11,7 @@ fn material_picker(
     stop: bool,
     exclude: u8,
 ) {
-    ComboBox::from_id_salt(("material", stop))
+    ComboBox::from_id_salt(("material", stop, exclude))
         .width(100.)
         .truncate()
         .selected_text(if stop && *mat == 0 {
@@ -523,8 +523,21 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             });
             if seed == 0 {
                 s.params.remove("seedMat");
+                s.params.remove("barrierMat");
             } else {
                 s.params.insert("seedMat".into(), seed as f32);
+                let mut barrier = s.param("barrierMat", 0.) as u8;
+                ui.horizontal(|ui| {
+                    ui.label("바닥 배리어 검사").on_hover_text(
+                        "함몰부 바닥의 노출 시드 바로 아래에 지정한 막이 있는지 확인합니다.",
+                    );
+                    material_picker(ui, list, &mut barrier, false, true, seed);
+                });
+                if barrier == 0 || barrier == seed {
+                    s.params.remove("barrierMat");
+                } else {
+                    s.params.insert("barrierMat".into(), barrier as f32);
+                }
             }
             number(ui, s, "bottomPct", "바닥 성장 %", 100., 0., 200.);
             number(ui, s, "topPct", "상면 성장 %", 100., 0., 200.);
@@ -570,6 +583,74 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             }
         }
         _ => {}
+    }
+    if matches!(
+        s.op.as_str(),
+        "ald" | "wet" | "spacer" | "coat" | "oxide" | "release"
+    ) {
+        let mut exact = s.param("euclidean", 0.) == 1.;
+        if ui
+            .checkbox(
+                &mut exact,
+                if matches!(s.op.as_str(), "wet" | "release") {
+                    "정밀 식각 · 26방향"
+                } else {
+                    "정밀 형상 · 실제 거리"
+                },
+            )
+            .on_hover_text("물리 간격을 반영합니다. 큰 모델에서는 ROI 사용을 권장합니다.")
+            .changed()
+        {
+            if exact {
+                s.params.insert("euclidean".into(), 1.);
+            } else {
+                s.params.remove("euclidean");
+            }
+        }
+    }
+    if matches!(s.op.as_str(), "etch" | "multi" | "hole") {
+        let mut enabled = s.param("profileCd", 0.) == 1.;
+        if ui.checkbox(&mut enabled, "깊이별 CD 프로파일").changed() {
+            if enabled {
+                s.params.insert("profileCd".into(), 1.);
+            } else {
+                s.params.remove("profileCd");
+            }
+        }
+        if enabled {
+            ui.label(sub("CD 0은 자동 · 상부는 마스크, 하부는 각도 기준"));
+            for (k, t) in [
+                ("topCd", "상부 CD nm"),
+                ("midCd", "중간 CD nm"),
+                ("bottomCd", "하부 CD nm"),
+            ] {
+                number(ui, s, k, t, 0., 0., 10000.);
+            }
+            ui.collapsing("휨 · 목 좁아짐 · 기울기", |ui| {
+                number(ui, s, "bow", "최대 Bow nm", 0., 0., 500.);
+                number(ui, s, "bowAt", "Bow 깊이 %", 50., 0., 100.);
+                number(ui, s, "neckNm", "Neck 한쪽 nm", 0., 0., 500.);
+                number(ui, s, "neckAt", "Neck 깊이 %", 15., 0., 100.);
+                number(ui, s, "roundNm", "바닥 반경 nm", 0., 0., 500.);
+                number(ui, s, "notch", "바닥 Notch nm", 0., 0., 500.);
+                number(ui, s, "interfaceNm", "막 경계 Notch nm", 0., 0., 500.);
+                number(ui, s, "residualNm", "식각량 차감 nm", 0., 0., 10000.);
+                number(ui, s, "tiltX", "X 기울기 °", 0., -45., 45.);
+                number(ui, s, "tiltY", "Y 기울기 °", 0., -45., 45.);
+                number(ui, s, "twist", "회전 °", 0., -360., 360.);
+                number(ui, s, "loadingPct", "밀집부 감속 %", 0., 0., 100.);
+            });
+        }
+    }
+    if s.op == "expose" {
+        number(ui, s, "prAngle", "PR 개구 측벽각 °", 90., 45., 135.);
+    }
+    if matches!(s.op.as_str(), "cvd" | "metal") {
+        number(ui, s, "overhangPct", "입구 측벽 추가 %", 0., 0., 200.);
+    }
+    if s.op == "pvd" {
+        number(ui, s, "spreadDeg", "입사 분산 ±°", 0., 0., 85.);
+        number(ui, s, "scatterPct", "산란 피복 %", 0., 0., 100.);
     }
 }
 fn number(ui: &mut Ui, s: &mut Step, k: &str, label: &str, default: f32, lo: f32, hi: f32) {
@@ -736,7 +817,9 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                         param("lateralNm", "측방 성장 nm", 0., 0., 500.);
                         param("epiX", "X 성장률 %", 100., 0., 200.);
                         param("epiY", "Y 성장률 %", 100., 0., 200.);
-                        param("facet", "경사면 각도 °", 54.7, 1., 89.);
+                        param("facet", "기본 경사면 각도 °", 54.7, 1., 89.);
+                        let y = s.params.get("facet").copied().unwrap_or(54.7);
+                        number(ui, s, "facetY", "Y 경사면 각도 °", y, 1., 89.);
                     }
                     let original = s.param("seedMat", 1.) as u8;
                     let mut seed = original;
@@ -771,6 +854,7 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     param("windowNm", "밀도 반경 nm", 0., 0., 1000.);
                     param("densityDish", "밀도 디싱 nm", 0., 0., 1000.);
                     param("erosion", "침식 nm", 0., 0., 1000.);
+                    param("widthDish", "선폭 디싱 nm", 0., 0., 1000.);
                     param("densityPct", "밀도 연마 편차 %", 0., -100., 100.);
                     ratios(ui, list, s);
                 }

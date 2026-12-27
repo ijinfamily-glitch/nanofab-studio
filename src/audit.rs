@@ -163,8 +163,12 @@ pub fn thinnest(v: &Volume, mat: u8, limit: f32) -> Option<Finding> {
         Finding {
             xyz: [i % v.w, i / v.w, z],
             label: format!(
-                "수직 최소 {t} nm · {}",
-                if t < limit { "미달" } else { "충족" }
+                "남은 막 수직 최소 {t} nm · {}",
+                if t < limit {
+                    "미달"
+                } else {
+                    "막 누락 미검사"
+                }
             ),
             bad: t < limit,
             hole: None,

@@ -3,6 +3,8 @@ use crate::inspect::Plane;
 mod apertures;
 #[path = "batch.rs"]
 mod batch;
+#[path = "calibrate.rs"]
+mod calibrate;
 #[path = "composer.rs"]
 mod composer;
 #[path = "conditions.rs"]
@@ -15,6 +17,8 @@ mod editor;
 mod focus;
 #[path = "live.rs"]
 mod live;
+#[path = "margins.rs"]
+mod margins;
 #[path = "materials.rs"]
 mod materials;
 #[path = "metrics.rs"]
@@ -230,7 +234,7 @@ struct Job {
 type Inbox = Arc<Mutex<Option<Job>>>;
 struct Workspace {
     notes: Vec<String>,
-    contact: Option<([u8; 2], f64)>,
+    contact: Option<([u8; 2], crate::metrology::Area)>,
     costs: Vec<Option<crate::engine::StageCost>>,
     cache_bytes: usize,
     full: Option<Mesh>,
@@ -259,6 +263,9 @@ pub struct Studio {
     review: review::Review,
     batch: batch::Batch,
     sweep: Option<sweep::Sweep>,
+    margins: Option<margins::Margins>,
+    cal: Option<calibrate::Overlay>,
+    smooth: bool,
     sequence: sequence::Sequence,
     tab: usize,
     opacity: [u8; MATERIAL_CAP],
@@ -420,6 +427,9 @@ impl Studio {
             search: Default::default(),
             probe: None,
             sweep: None,
+            margins: None,
+            cal: None,
+            smooth: false,
             reveal_layer: false,
             pending_cut: None,
             grid_state: p.die.clone(),
@@ -516,6 +526,7 @@ impl Studio {
         *self.inbox.lock().unwrap() = Some(Job {
             rules: metrics::Rules {
                 nets: self.review.nets.clone(),
+                electrodes: self.review.electrodes,
                 film: self.review.integrated.then_some((
                     if self.review.material == 0 {
                         2
@@ -585,7 +596,26 @@ impl Studio {
                     cut: true,
                     hidden: 0,
                 };
-                self.review.dimensions_changed();
+                self.review = Default::default();
+                self.margins = None;
+                self.cal = None;
+                self.smooth = p.extra.contains_key("nativeIsolation");
+                if let Some([a, b, f]) = p
+                    .extra
+                    .get("nativeIsolation")
+                    .and_then(|x| serde_json::from_value::<[u8; 3]>(x.clone()).ok())
+                    .or_else(|| (p.name == "첫 DRAM · 기본형 1T1C").then_some([5, 7, 4]))
+                    .filter(|ids| {
+                        ids.iter()
+                            .all(|&m| m > 0 && (m as usize) < p.materials.len())
+                    })
+                {
+                    self.review.electrodes = Some([a, b]);
+                    self.review.material = f as usize;
+                    self.review.integrated = true;
+                    self.review.limit = p.die.axes()[2];
+                    self.review.pair = Some([a, f]);
+                }
                 self.tab = 0;
                 self.ab = None;
                 self.anchor = None;
@@ -861,7 +891,9 @@ impl Studio {
                 }
             }
         }
-        let modal = self.sweep.is_some()
+        let modal = self.margins.is_some()
+            || self.cal.is_some()
+            || self.sweep.is_some()
             || self.material_dialog.is_some()
             || self.search.open
             || self.batch.open
@@ -927,6 +959,8 @@ impl Studio {
             .frame(egui::Frame::NONE.fill(WHITE))
             .show(ctx, |ui| self.center(ui));
         self.sweep_dialog(ctx);
+        self.margin_dialog(ctx);
+        self.cal_dialog(ctx);
         self.batch_dialog(ctx);
         self.comparisons(ctx);
         self.focus_window(ctx);
@@ -1102,6 +1136,24 @@ impl Studio {
                             }
                         }
                         ui.separator();
+                        ui.label(sub("DRAM · 공정 통합"));
+                        for (name, source) in [
+                            (
+                                "원통형 · Cylinder",
+                                include_str!("../examples/DRAM-Cylinder.json"),
+                            ),
+                            (
+                                "필러형 · Pillar",
+                                include_str!("../examples/DRAM-Pillar.json"),
+                            ),
+                        ] {
+                            if ui.button(name).clicked() {
+                                ui.close_menu();
+                                self.request(Action::Load(
+                                    serde_json::from_str(source).expect("bundled DRAM recipe"),
+                                ));
+                            }
+                        }
                         ui.label(sub("예제 및 새 설계"));
                         for (i, name) in EXAMPLES.iter().enumerate() {
                             if ui.button(*name).clicked() {
@@ -1305,9 +1357,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.13"
+                            "1.14"
                         } else {
-                            "NanoFab Studio    1.13"
+                            "NanoFab Studio    1.14"
                         }));
                     });
                 });
@@ -2550,7 +2602,8 @@ impl Studio {
             .is_none_or(|(c, q, f, _)| *c != self.cam || *q != high || f.w != w || f.h != h)
         {
             let started = Instant::now();
-            let (img, frame) = render::render(displayed, mesh, self.cam, w, h, high);
+            let (img, frame) =
+                render::render_surface(displayed, mesh, self.cam, w, h, high, self.smooth);
             ws.last_draw = started.elapsed().as_secs_f32() * 1000.;
             if !high {
                 if !ui.input(|i| i.pointer.primary_down()) {
@@ -3093,7 +3146,7 @@ impl Studio {
                 ui.set_width(485.);
                 ui.label(title("NanoFab Studio 사용법"));
                 ScrollArea::vertical().max_height(ctx.screen_rect().height()-165.).show(ui,|ui|{
-                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D 또는 단면에서 Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."] {ui.label(t);ui.add_space(4.);}
+                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D 또는 단면에서 Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 구조 분석에서 실측 치수를 대조할 수 있습니다. 전기 특성과 장비 물리는 계산하지 않습니다."] {ui.label(t);ui.add_space(4.);}
                 });
                 if button(ui,"확인",true).clicked(){self.help=false;}
             });

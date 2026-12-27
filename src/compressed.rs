@@ -174,11 +174,18 @@ fn exterior(
     }
     Ok((pool, ids))
 }
+pub(crate) fn outside(v: &Volume) -> Result<(Vec<Vec<u8>>, Vec<u32>)> {
+    let (pool, ids) = exterior(v, None, &[], &[])?;
+    Ok((pool.cols, ids))
+}
 fn horizontal_profile(s: &Step) -> bool {
     matches!(s.op.as_str(), "cvd" | "pvd")
         && (s.params.contains_key("topPct")
             || s.params.contains_key("bottomPct")
             || s.param("tilt", 0.) > 0.
+            || s.param("overhangPct", 0.) > 0.
+            || s.param("spreadDeg", 0.) > 0.
+            || s.param("scatterPct", 0.) > 0.
             || s.param("blendNm", 0.) > 0.)
 }
 fn enclosed(pool: &Pool, ids: &[u32]) -> u64 {
@@ -196,7 +203,8 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
     let strip = s.op == "strip";
     let oxide = s.op == "oxide";
     let plated = s.has_plating_conditions();
-    let scheduled = plated || (s.op == "ald" && s.param("deepPct", 100.) != 100.);
+    let lip = s.param("overhangPct", 0.) / 100.;
+    let scheduled = lip > 0. || plated || (s.op == "ald" && s.param("deepPct", 100.) != 100.);
     let seed = s.param("seedMat", 0.) as u8;
     let h = v.height();
     let roofs: Vec<u32> = if s.op == "release" && s.param("undercut", 0.) == 1. && !mask.is_empty()
@@ -226,7 +234,7 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
         [dx, dy] = [x, y];
         top = counts(nm("topPct"))[2];
         bottom = counts(nm("bottomPct"))[2];
-    } else if scheduled {
+    } else if scheduled && s.op == "ald" {
         [dx, dy, bottom] = counts(n as f32 * v.unit * s.param("deepPct", 100.) / 100.);
     } else if oxide {
         let wall = s.param("wallNm", 0.);
@@ -247,14 +255,19 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
             wet_rates[m as usize] = counts(n as f32 * v.unit * pct / 100.);
         }
     }
-    let track = s.op == "cvd" && horizontal_profile(s);
+    let track = (s.op == "cvd" && horizontal_profile(s)) || plated;
     let mut initial_void = None;
     let rounds = if wet {
         wet_rates.iter().flatten().copied().max().unwrap_or(0)
     } else if strip {
         1
     } else {
-        rates.into_iter().max().unwrap().max(1)
+        rates
+            .into_iter()
+            .max()
+            .unwrap()
+            .max(1)
+            .max((x.max(y) as f32 * (1. + lip)).round() as usize)
     };
     let horizontal = horizontal_profile(s);
     let grow = matches!(
@@ -274,7 +287,19 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
         }
         let advance = |rate: usize| step * rate / rounds != (step - 1) * rate / rounds;
         let wet_axes = wet_rates.map(|a| a.map(advance));
-        let gradient_axes: Vec<_> = if gradient {
+        let gradient_axes: Vec<_> = if lip > 0. {
+            (0..h)
+                .map(|z| {
+                    let factor =
+                        1. + lip * (1. - (h - z - 1) as f32 / (2. * n.max(1) as f32)).max(0.);
+                    [
+                        advance((x as f32 * factor).round() as usize),
+                        advance((y as f32 * factor).round() as usize),
+                        axes[3],
+                    ]
+                })
+                .collect()
+        } else if gradient {
             (0..h)
                 .map(|z| {
                     let f = (((h - z) as f32 * v.unit) / s.param("blendNm", 0.)).min(1.);
@@ -305,7 +330,7 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
                         .iter()
                         .enumerate()
                     {
-                        if wet || gradient || axes[k / 2] || axes[4 + k / 2] {
+                        if wet || gradient || lip > 0. || axes[k / 2] || axes[4 + k / 2] {
                             key[k + 1] = j.map_or(center, |j| ids[j]);
                         }
                     }

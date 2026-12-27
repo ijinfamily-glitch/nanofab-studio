@@ -221,7 +221,7 @@ impl Step {
     }
     pub fn has_plating_conditions(&self) -> bool {
         self.op == "metal"
-            && ["seedMat", "side", "bottomPct", "topPct"]
+            && ["seedMat", "side", "bottomPct", "topPct", "overhangPct"]
                 .iter()
                 .any(|k| self.params.contains_key(*k))
     }
@@ -405,6 +405,30 @@ impl Project {
             }
             for (key, v) in &s.params {
                 let valid = match key.as_str() {
+                    "euclidean" => {
+                        matches!(op, "ald" | "coat" | "wet" | "release" | "spacer" | "oxide")
+                            && *v == 1.
+                    }
+                    "prAngle" => op == "expose" && (45.0..=135.).contains(v),
+                    "profileCd" => matches!(op, "etch" | "hole" | "multi") && *v == 1.,
+                    "topCd" | "midCd" | "bottomCd" | "roundNm" | "neckNm" | "residualNm"
+                    | "interfaceNm" => {
+                        matches!(op, "etch" | "hole" | "multi") && (0.0..=10000.).contains(v)
+                    }
+                    "tiltX" | "tiltY" => {
+                        matches!(op, "etch" | "hole" | "multi") && (-45.0..=45.).contains(v)
+                    }
+                    "twist" => {
+                        matches!(op, "etch" | "hole" | "multi") && (-360.0..=360.).contains(v)
+                    }
+                    "neckAt" | "bowAt" | "loadingPct" => {
+                        matches!(op, "etch" | "hole" | "multi") && (0.0..=100.).contains(v)
+                    }
+                    "facetY" => op == "epi" && (1.0..=89.).contains(v),
+                    "widthDish" => op == "cmp" && (0.0..=1000.).contains(v),
+                    "overhangPct" => matches!(op, "cvd" | "metal") && (0.0..=200.).contains(v),
+                    "spreadDeg" => op == "pvd" && (0.0..=85.).contains(v),
+                    "scatterPct" => op == "pvd" && (0.0..=100.).contains(v),
                     "dx" | "dy" | "bias" => s.mask >= 0 && v.abs() <= 1000.,
                     "corner" => s.mask >= 0 && (0.0..=1000.).contains(v),
                     "referenceMat" => {
@@ -452,7 +476,9 @@ impl Project {
                     "wallNm" => op == "oxide" && (0.0..=500.).contains(v),
                     "footNm" => op == "spacer" && (0.0..=s.nm).contains(v),
                     "cornerNm" => op == "spacer" && (0.0..=500.).contains(v),
-                    "bow" | "notch" => matches!(op, "etch" | "hole") && (0.0..=500.).contains(v),
+                    "bow" | "notch" => {
+                        matches!(op, "etch" | "hole" | "multi") && (0.0..=500.).contains(v)
+                    }
                     "arde" => matches!(op, "etch" | "hole" | "multi") && (0.0..=2.).contains(v),
                     "topPct" | "bottomPct" => {
                         matches!(op, "cvd" | "pvd" | "metal") && (0.0..=200.).contains(v)
@@ -469,6 +495,14 @@ impl Project {
                         matches!(op, "hole" | "etch") && (0.0..=1000.).contains(v)
                     }
                     "side" => matches!(op, "cvd" | "pvd" | "metal") && (0.0..=100.).contains(v),
+                    "barrierMat" => {
+                        op == "metal"
+                            && (1.0..count as f32).contains(v)
+                            && *v != 14.
+                            && v.fract() == 0.
+                            && s.param("seedMat", 0.) > 0.
+                            && *v != s.param("seedMat", 0.)
+                    }
                     "seedMat" => {
                         matches!(op, "selective" | "epi" | "metal")
                             && (op != "metal" || *v != 14.)

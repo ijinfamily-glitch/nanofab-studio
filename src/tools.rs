@@ -251,6 +251,33 @@ impl Studio {
             ui.label("계산 중");
             return;
         }
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 6.) / 2.;
+            if ui
+                .add_enabled(
+                    self.p.steps.iter().any(|s| s.mask >= 0 && !s.off),
+                    Button::new("공정 마진").min_size(vec2(w, 30.)).fill(PALE),
+                )
+                .clicked()
+            {
+                self.margins = Some(margins::Margins::new(&self.p, self.index));
+            }
+            if ui
+                .add_sized([w, 30.], Button::new("SEM 대조").fill(PALE))
+                .clicked()
+            {
+                self.cal = Some(calibrate::Overlay::new(self, &v));
+            }
+        });
+        if ui
+            .checkbox(&mut self.smooth, "3D 곡면 음영")
+            .on_hover_text("정지 시 표면 보간 · 단면과 계측은 원본 격자 유지 · 반투명 모드 제외")
+            .changed()
+        {
+            if let Some(ws) = self.view.as_mut() {
+                ws.frame = None;
+            }
+        }
         self.metrics(ui, &v);
         if self.review.integrated {
             self.finding_ui(ui, &v);

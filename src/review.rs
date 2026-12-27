@@ -75,11 +75,21 @@ pub(super) struct Review {
     pub material: usize,
     pub auto: bool,
     pub integrated: bool,
+    pub electrodes: Option<[u8; 2]>,
     pub pair: Option<[u8; 2]>,
 }
 impl Review {
     pub fn dimensions_changed(&mut self) {
-        *self = Self::default();
+        // Coordinate-dependent findings and nets expire on resize. Physical
+        // thresholds and material selections remain valid on the new grid.
+        *self = Self {
+            material: self.material,
+            limit: self.limit,
+            integrated: self.integrated,
+            electrodes: self.electrodes,
+            pair: self.pair,
+            ..Default::default()
+        };
     }
     pub fn clear(&mut self) {
         self.findings.clear();

@@ -3,6 +3,7 @@ use crate::audit::{self, Finding, Net};
 
 pub(super) struct Rules {
     pub nets: Vec<Net>,
+    pub electrodes: Option<[u8; 2]>,
     pub film: Option<(u8, f32)>,
     pub pair: Option<[u8; 2]>,
 }
@@ -10,13 +11,13 @@ pub(super) struct Rules {
 pub(super) struct Report {
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
-    pub contact: Option<([u8; 2], f64)>,
+    pub contact: Option<([u8; 2], crate::metrology::Area)>,
 }
 impl Rules {
     pub fn check(self, v: &Volume, o: &outcome::Outcome, measured: bool) -> Report {
         let mut report = Report::default();
         if let Some(pair) = self.pair {
-            report.contact = Some((pair, contact_area(v, pair)));
+            report.contact = Some((pair, crate::metrology::area(v, pair)));
         }
         let Some((mat, limit)) = self.film else {
             return report;
@@ -29,7 +30,49 @@ impl Rules {
         } else {
             rows.extend(audit::wiring(v, &self.nets));
         }
-        if limit <= 0. {
+        if let Some(pair) = self.electrodes {
+            match crate::metrology::isolation(v, pair, mat) {
+                Ok(g) => {
+                    let names = pair.map(|id| v.materials.name(id as usize));
+                    let status = if g.distance == 0. {
+                        "직접 접촉 또는 모서리 맞닿음"
+                    } else if g.missing {
+                        "절연막 누락 또는 공극"
+                    } else if !g.film.is_finite() {
+                        "두 전극 사이에서 지정 막을 찾지 못함"
+                    } else if g.film.min(g.distance) < limit {
+                        "최소 간격 미달"
+                    } else {
+                        "측정 범위 내 접촉 없음"
+                    };
+                    let film = if g.film.is_finite() {
+                        format!(" · 축 방향 막 {} nm", g.film)
+                    } else {
+                        String::new()
+                    };
+                    rows.push(Finding {
+                        xyz: if g.distance == 0.
+                            || !g.film.is_finite()
+                            || g.distance < limit && !g.missing
+                        {
+                            g.closest
+                        } else {
+                            g.xyz
+                        },
+                        label: format!(
+                            "{}–{} {status} · 최단 {:.2} nm{film}",
+                            names[0], names[1], g.distance
+                        ),
+                        bad: g.missing
+                            || !g.film.is_finite()
+                            || g.distance == 0.
+                            || g.film.min(g.distance) < limit,
+                        hole: None,
+                    });
+                }
+                Err(e) => report.notes.push(format!("전극 검사 미완료 · {e}")),
+            }
+        } else if limit <= 0. {
             report.notes.push("절연막 두께 기준 미설정".into());
         } else if let Some(f) = audit::thinnest(v, mat, limit) {
             rows.push(f);
@@ -78,47 +121,28 @@ impl Rules {
         report
     }
 }
-// Each face between different materials is counted exactly once. Cache the
-// number of matching side faces for repeated pairs of vertical stacks.
-fn contact_area(v: &Volume, [a, b]: [u8; 2]) -> f64 {
-    if a == b {
-        return 0.;
+pub(super) fn choose(
+    ui: &mut Ui,
+    list: &Materials,
+    key: impl std::hash::Hash,
+    id: &mut u8,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    if *id as usize >= list.len() {
+        *id = 1;
+        changed = true;
     }
-    let touches = |x: u8, y: u8| (x == a && y == b) || (x == b && y == a);
-    let vertical: Vec<_> = v
-        .stacks
-        .iter()
-        .map(|c| c.windows(2).filter(|p| touches(p[0], p[1])).count())
-        .collect();
-    let mut cache = std::collections::HashMap::new();
-    let mut counts = [0u64; 3];
-    for (i, &id) in v.ids.iter().enumerate() {
-        counts[2] += vertical[id as usize] as u64;
-        for (axis, delta) in [1, v.w].into_iter().enumerate() {
-            if axis == 0 && i % v.w == 0 || i < delta {
-                continue;
+    ComboBox::from_id_salt(key)
+        .width(width)
+        .truncate()
+        .selected_text(list.name(*id as usize))
+        .show_ui(ui, |ui| {
+            for i in 1..list.len() {
+                changed |= ui.selectable_value(id, i as u8, list.name(i)).changed();
             }
-            let other = v.ids[i - delta];
-            if id == other {
-                continue;
-            }
-            let pair = (id.min(other), id.max(other));
-            let n = cache.get(&pair).copied().unwrap_or_else(|| {
-                let n = v.stacks[id as usize]
-                    .iter()
-                    .zip(&v.stacks[other as usize])
-                    .filter(|&(&x, &y)| touches(x, y))
-                    .count() as u64;
-                if cache.len() < 131072 {
-                    cache.insert(pair, n);
-                }
-                n
-            });
-            counts[axis] += n;
-        }
-    }
-    let [x, y, z] = v.pitch.map(f64::from);
-    counts[0] as f64 * y * z + counts[1] as f64 * x * z + counts[2] as f64 * x * y
+        });
+    changed
 }
 impl Studio {
     pub(super) fn metrics(&mut self, ui: &mut Ui, v: &Volume) {
@@ -163,6 +187,24 @@ impl Studio {
             }
         });
         if self.review.integrated {
+            let mut enabled = self.review.electrodes.is_some();
+            if ui
+                .checkbox(&mut enabled, "전극 사이 절연 · 누락 포함")
+                .changed()
+            {
+                self.review.electrodes = enabled.then_some([5, 7]);
+                if enabled {
+                    self.review.material = 4;
+                }
+                recalc = true;
+            }
+            if let Some(ids) = &mut self.review.electrodes {
+                ui.horizontal(|ui| {
+                    recalc |= choose(ui, &v.materials, "iso-a", &mut ids[0], 81.);
+                    ui.label("↔");
+                    recalc |= choose(ui, &v.materials, "iso-b", &mut ids[1], 81.);
+                });
+            }
             if self.review.material == 0 {
                 self.review.material = 2;
             }
@@ -217,7 +259,8 @@ impl Studio {
             });
             self.review.pair = Some(pair);
             if let Some((_, area)) = ws.contact.filter(|(p, _)| *p == pair) {
-                ui.label(title(format!("{area:.2} nm²")));
+                ui.label(title(format!("곡면 추정 {:.2} nm²", area.smooth)));
+                ui.label(sub(format!("격자면 합 {:.2} nm²", area.raw)));
             }
             ui.label(sub(
                 "두 재료가 맞닿은 모든 면의 합 · 양쪽 전극이 같으면 두 면 모두 포함",
@@ -238,6 +281,6 @@ fn cuboid_contact_counts_bottom_and_side_faces() {
     v.ids = vec![0; 9];
     v.ids[4] = 1;
     v.stacks = vec![vec![4; 3], vec![4, 5, 5]];
-    assert_eq!(contact_area(&v, [5, 4]), 26.);
-    assert_eq!(contact_area(&v, [4, 5]), 26.);
+    assert_eq!(crate::metrology::area(&v, [5, 4]).raw, 26.);
+    assert_eq!(crate::metrology::area(&v, [4, 5]).raw, 26.);
 }
