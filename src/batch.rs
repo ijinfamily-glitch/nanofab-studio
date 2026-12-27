@@ -10,6 +10,8 @@ pub(super) struct Batch {
     count: usize,
     sheet: String,
     table: Option<Project>,
+    live: Option<live::Preview>,
+    show_result: bool,
     error: String,
 }
 fn group(s: &Step) -> &str {
@@ -207,7 +209,17 @@ fn process_table(ui: &mut Ui, p: &mut Project, h: f32) {
                         } else {
                             ui.add_sized([widths[4], 26.], Label::new("—"));
                         }
-                        if has_mask(&s.op) {
+                        if s.follows() {
+                            let text = format!(
+                                "연동 · {}",
+                                p.materials.name(s.param("followMat", 1.) as usize)
+                            );
+                            ui.add_sized(
+                                [widths[5], 26.],
+                                Label::new(sub(text).color(BLUE)).truncate(),
+                            )
+                            .on_hover_text("하부 재료 연동은 공정 설정에서 변경합니다");
+                        } else if has_mask(&s.op) {
                             let mut m = s.mask;
                             ComboBox::from_id_salt("table-mask")
                                 .width(widths[5])
@@ -292,14 +304,81 @@ impl Studio {
         self.play = None;
         let modal = Modal::new("batch".into()).show(ctx, |ui| {
             if let Some(mut draft) = self.batch.table.take() {
-                ui.set_width((ctx.screen_rect().width() - 82.).clamp(800., 910.));
-                ui.label(title("공정 표 편집"));
-                ui.label(sub(
-                    "단위를 확인하세요. 모든 변경 사항은 적용할 때 함께 저장됩니다.",
-                ));
-                let h = (ctx.screen_rect().height() - 270.).clamp(190., 610.);
+                let available = ctx.screen_rect().width() - 76.;
+                let wide = available >= 1180. && draft.steps.len() > 1;
+                let w = if wide {
+                    available.min(1370.)
+                } else {
+                    available.clamp(800., 910.)
+                };
+                ui.set_width(w);
+                let changed: Vec<_> = draft
+                    .steps
+                    .iter()
+                    .zip(&self.p.steps)
+                    .enumerate()
+                    .filter_map(|(i, (s, old))| (s != old).then_some(i))
+                    .collect();
+                ui.horizontal(|ui| {
+                    ui.label(title("공정 표 편집"));
+                    if let Some(&first) = changed.first() {
+                        ui.label(
+                            sub(format!(
+                                "수정 {}개  ·  {}단계부터 다시 계산",
+                                changed.len(),
+                                first + 1
+                            ))
+                            .color(BLUE),
+                        );
+                    } else {
+                        ui.label(sub("변경 사항은 표 적용을 누르면 함께 저장됩니다."));
+                    }
+                    if !wide && draft.steps.len() > 1 {
+                        ui.checkbox(&mut self.batch.show_result, "최종 구조 보기");
+                    }
+                });
+                let h = (ctx.screen_rect().height() - 217.).clamp(340., 650.);
                 let rows = draft.steps.len() - 1;
-                process_table(ui, &mut draft, h.min((rows.max(2) * 37 + 8) as f32));
+                ui.horizontal_top(|ui| {
+                    let table_w = if wide { (w - 328.).min(910.) } else { w };
+                    if wide || !self.batch.show_result {
+                        ui.vertical(|ui| {
+                            ui.set_width(table_w);
+                            process_table(
+                                ui,
+                                &mut draft,
+                                (h - 46.).min((rows.max(2) * 37 + 8) as f32),
+                            );
+                            if !changed.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(sub("단계별 복원"));
+                                    for &i in changed.iter().take(10) {
+                                        if ui
+                                            .button(format!("{}", i + 1))
+                                            .on_hover_text(&self.p.steps[i].name)
+                                            .clicked()
+                                        {
+                                            draft.steps[i] = self.p.steps[i].clone();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    if (wide || self.batch.show_result) && rows > 0 {
+                        let size = vec2(if wide { w - table_w - 14. } else { w }, h);
+                        ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(size.x);
+                            // Reserve the preview before its worker returns so the
+                            // centered dialog doesn't move beneath the pointer.
+                            ui.set_height(h);
+                            let live = self.batch.live.get_or_insert_default();
+                            live.follow = Some(1);
+                            let preview = draft.validate().map(|_| draft.clone());
+                            live.mask_panel(ui, &self.p, rows, preview, None, false);
+                        });
+                    }
+                });
                 if !self.batch.error.is_empty() {
                     ui.colored_label(Color32::DARK_RED, &self.batch.error);
                 }
@@ -322,7 +401,9 @@ impl Studio {
                         self.batch.error.clear();
                     }
                 });
-                if !back {
+                if back {
+                    self.batch.live = None;
+                } else {
                     self.batch.table = Some(draft);
                 }
             } else {
@@ -330,6 +411,7 @@ impl Studio {
             }
         });
         if modal.should_close() {
+            self.batch.live = None;
             self.batch.table = None;
             self.batch.error.clear();
             self.batch.open = false;
@@ -350,6 +432,7 @@ impl Studio {
             "목록에서 Ctrl 클릭으로 여러 단계, Shift 클릭으로 범위를 선택하세요.",
         ));
         if button(ui, "전체 공정을 표에서 편집", true).clicked() {
+            self.batch.show_result = false;
             self.batch.table = Some(self.p.clone());
             self.batch.error.clear();
         }

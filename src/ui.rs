@@ -1414,9 +1414,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.17"
+                            "1.18"
                         } else {
-                            "NanoFab Studio    1.17"
+                            "NanoFab Studio    1.18"
                         }));
                     });
                 });
@@ -1579,7 +1579,9 @@ impl Studio {
                                     item("단계 복제", RowAction::Copy);
                                     if has_mask(&s.op) {
                                         item(
-                                            if s.mask >= 0 {
+                                            if s.follows() {
+                                                "고정 마스크로 전환"
+                                            } else if s.mask >= 0 {
                                                 "마스크 편집"
                                             } else {
                                                 "새 마스크"
@@ -1986,7 +1988,14 @@ impl Studio {
                             }
                         }
                         if has_mask(&s.op) {
-                            conditions::mask_picker(ui, s, &self.p.masks, &self.p.die, &usage);
+                            conditions::mask_picker(
+                                ui,
+                                s,
+                                &self.p.materials,
+                                &self.p.masks,
+                                &self.p.die,
+                                &usage,
+                            );
                             if s.mask >= 0 {
                                 let m = &self.p.masks[s.mask as usize];
                                 let r = mask_canvas(ui, m, &self.p.die, s, 95.);
@@ -2070,7 +2079,9 @@ impl Studio {
                                     .add_enabled_ui(self.p.masks.len() < 320, |ui| {
                                         button(
                                             ui,
-                                            if s.mask < 0 {
+                                            if s.follows() {
+                                                "고정 마스크로 전환"
+                                            } else if s.mask < 0 {
                                                 "+ 새 마스크"
                                             } else {
                                                 "+ 새로"

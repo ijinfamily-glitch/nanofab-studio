@@ -262,6 +262,14 @@ impl Step {
     pub fn recess_target(&self) -> bool {
         self.op == "recess" && self.param("recessTarget", 0.) == 1.
     }
+    // Material at the top or a world Z plane immediately before this step.
+    pub fn follows(&self) -> bool {
+        self.params.contains_key("followMat")
+    }
+    pub fn detach_surface(&mut self) {
+        self.params.remove("followMat");
+        self.params.remove("followZ");
+    }
     pub fn cmp_removal(&self) -> bool {
         self.op == "cmp" && self.param("cmpRemoval", 0.) == 1.
     }
@@ -422,6 +430,15 @@ impl Project {
             }
             for (key, v) in &s.params {
                 let valid = match key.as_str() {
+                    "followMat" => {
+                        s.mask == -1
+                            && has_mask(op)
+                            && op != "expose"
+                            && v.fract() == 0.
+                            && (1.0..count as f32).contains(v)
+                            && *v != 14.
+                    }
+                    "followZ" => s.follows() && (0.0..30000.0).contains(v),
                     "euclidean" => {
                         matches!(op, "ald" | "coat" | "wet" | "release" | "spacer" | "oxide")
                             && *v == 1.

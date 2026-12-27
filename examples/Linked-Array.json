@@ -1,0 +1,170 @@
+{
+  "version": 3,
+  "name": "W 육각 배열 · 재료 연동",
+  "die": {
+    "W": 132,
+    "D": 64,
+    "unit": 1.0,
+    "maxZ": 700.0,
+    "autoExpand": true
+  },
+  "masks": [
+    {
+      "name": "개구 배열",
+      "rects": [],
+      "circles": [
+        [
+          22.0,
+          28.0,
+          6.0
+        ],
+        [
+          62.0,
+          28.0,
+          11.0
+        ],
+        [
+          106.0,
+          28.0,
+          17.0
+        ]
+      ]
+    },
+    {
+      "name": "W · 3×2 육각 배열",
+      "rects": [],
+      "circles": [
+        [
+          22.0,
+          28.0,
+          10.0
+        ],
+        [
+          52.0,
+          28.0,
+          10.0
+        ],
+        [
+          82.0,
+          28.0,
+          10.0
+        ],
+        [
+          37.0,
+          54.0,
+          10.0
+        ],
+        [
+          67.0,
+          54.0,
+          10.0
+        ],
+        [
+          97.0,
+          54.0,
+          10.0
+        ]
+      ],
+      "nativeArray": {
+        "cols": 3,
+        "copies": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "offset": 15.0,
+        "original": [
+          0
+        ],
+        "pitch": [
+          30.0,
+          26.0
+        ],
+        "rows": 2
+      }
+    }
+  ],
+  "steps": [
+    {
+      "name": "Si 기판",
+      "op": "base",
+      "mat": 1,
+      "nm": 15.0,
+      "mask": -1,
+      "invert": false,
+      "off": false,
+      "negative": false
+    },
+    {
+      "name": "질화막 · 정지층",
+      "op": "deposit",
+      "mat": 6,
+      "nm": 4.0,
+      "mask": -1,
+      "invert": false,
+      "off": false,
+      "negative": false
+    },
+    {
+      "name": "산화막",
+      "op": "deposit",
+      "mat": 2,
+      "nm": 70.0,
+      "mask": -1,
+      "invert": false,
+      "off": false,
+      "negative": false
+    },
+    {
+      "name": "홀 식각 · 3종 CD",
+      "op": "etch",
+      "mat": 2,
+      "nm": 70.0,
+      "mask": 0,
+      "invert": false,
+      "off": false,
+      "negative": false,
+      "params": {
+        "chemical": 0.08,
+        "coneDeg": 4.0,
+        "ionEv": 150.0,
+        "passivation": 1.8,
+        "physics": 1.0,
+        "rateNm": 100.0,
+        "stopMat": 6.0,
+        "timeSec": 47.0
+      }
+    },
+    {
+      "name": "W 배열 증착",
+      "op": "ald",
+      "mat": 7,
+      "nm": 20.0,
+      "mask": 1,
+      "invert": false,
+      "off": false,
+      "negative": false,
+      "params": {
+        "physics": 1.0
+      }
+    },
+    {
+      "name": "W 자동 연동 식각",
+      "op": "etch",
+      "mat": 7,
+      "nm": 20.0,
+      "mask": -1,
+      "invert": false,
+      "off": false,
+      "negative": false,
+      "params": {
+        "physics": 1.0,
+        "timeSec": 21.818182,
+        "followMat": 7.0,
+        "followZ": 98.0
+      }
+    }
+  ]
+}

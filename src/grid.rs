@@ -123,26 +123,28 @@ impl Project {
                 scale(&mut path.width);
             }
             m.circles.iter_mut().flatten().for_each(scale);
-            if let Some(a) = m
-                .extra
-                .get_mut("nativeArray")
-                .and_then(|v| v.get_mut("offset"))
-            {
-                if let Some(n) = a.as_f64() {
-                    *a = (n * k).into();
+            let scale_array = |r: &mut serde_json::Value| {
+                let scale = |v: &mut serde_json::Value| {
+                    if let Some(n) = v.as_f64() {
+                        *v = (n * k).into();
+                    }
+                };
+                if let Some(offset) = r.get_mut("offset") {
+                    scale(offset);
                 }
+                if let Some(values) = r.get_mut("pitch").and_then(|v| v.as_array_mut()) {
+                    values.iter_mut().for_each(scale);
+                }
+            };
+            if let Some(r) = m.extra.get_mut("nativeArray") {
+                scale_array(r);
             }
-            if let Some(v) = m
+            if let Some(rs) = m
                 .extra
-                .get_mut("nativeArray")
-                .and_then(|v| v.get_mut("pitch"))
+                .get_mut("nativeArrays")
                 .and_then(|v| v.as_array_mut())
             {
-                for a in v {
-                    if let Some(n) = a.as_f64() {
-                        *a = (n * k).into();
-                    }
-                }
+                rs.iter_mut().for_each(scale_array);
             }
         }
         for s in &mut next.steps {
@@ -187,6 +189,7 @@ impl Project {
         let (x, y, w, d) = (x * sx, y * sy, w * sx, d * sy);
         for m in &mut p.masks {
             m.extra.remove("nativeArray");
+            m.extra.remove("nativeArrays");
             m.rects.retain_mut(|r| {
                 for (i, coord) in r.iter_mut().enumerate() {
                     let (off, n) = if i % 2 == 0 { (x, w) } else { (y, d) };
@@ -261,6 +264,10 @@ impl Project {
                 passes += 6. * (s.param("wallNm", 0.) / x.min(y)) as f64;
                 per_site = per_site.max(48);
                 combinations = (combinations * 32).min(area);
+            }
+            if s.follows() {
+                per_site = per_site.max(32);
+                combinations = (combinations * 2).min(area);
             }
             if s.mask >= 0
                 && unique.insert((

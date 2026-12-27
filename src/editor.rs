@@ -115,7 +115,7 @@ fn die_rect(d: &Die) -> Rect {
 }
 #[derive(Default, Clone, PartialEq)]
 struct Drawing {
-    repeat: Option<ops::Repeat>,
+    repeats: Vec<ops::Repeat>,
     items: Vec<Item>,
     selected: BTreeSet<usize>,
 }
@@ -179,6 +179,7 @@ impl Drawing {
         }
     }
     fn delete(&mut self) {
+        self.remap_arrays();
         for &i in self.selected.iter().rev() {
             self.items.remove(i);
         }
@@ -292,6 +293,7 @@ pub(super) struct Editor {
     tool: Tool,
     vertices: Vec<Pos2>,
     pitch: Vec2,
+    array_name: String,
     cols: usize,
     rows: usize,
     wire: f32,
@@ -345,6 +347,7 @@ impl Editor {
             tool,
             vertices: vec![],
             pitch,
+            array_name: String::new(),
             cols: 3,
             rows: 2,
             wire: (layout.w.min(layout.d) / 24).max(1) as f32,
@@ -394,7 +397,16 @@ impl Editor {
     fn proposed(&self, d: &Die) -> Result<Drawing, String> {
         let mut a = self.drawing.clone();
         a.array_shifted(self.cols, self.rows, self.pitch, self.tools.offset, d)?;
+        a.name_last(&self.array_name);
         Ok(a)
+    }
+    fn apply_draft(&mut self, p: &Project, step: usize) -> Result<Project, String> {
+        if p.steps[step].follows() && self.drawing.items.is_empty() {
+            return Err(
+                "하부 재료 영역을 가져오거나 도형을 그린 후 고정 마스크로 전환하세요".into(),
+            );
+        }
+        self.commit(p, step)
     }
     fn commit(&mut self, p: &Project, step: usize) -> Result<Project, String> {
         if self.preview {
@@ -436,6 +448,7 @@ impl Editor {
         if let Some(s) = &self.tools.process {
             next.steps[step] = s.clone();
         }
+        next.steps[step].detach_surface();
         next.steps[step].mask = self.index as i32;
         next.validate()?;
         Ok(next)
@@ -479,6 +492,7 @@ impl Editor {
         self.index = i;
         self.preview = false;
         self.tools.last = None;
+        self.array_name.clear();
         (self.drawing, self.undo, self.redo) = self
             .options
             .saved
@@ -499,7 +513,7 @@ impl Editor {
         self.error.clear();
     }
     fn remember(&mut self, before: Drawing) {
-        if before.items != self.drawing.items {
+        if before.items != self.drawing.items || before.repeats != self.drawing.repeats {
             if self.undo.len() >= 48 {
                 self.undo.remove(0);
             }
@@ -529,6 +543,7 @@ impl Editor {
         };
         if let Some(d) = a.pop() {
             b.push(std::mem::replace(&mut self.drawing, d));
+            self.preview = false;
             self.error.clear();
         }
     }
@@ -1200,7 +1215,50 @@ impl Editor {
         }
         p.rect_stroke(die, 0, Stroke::new(1., LINE), StrokeKind::Outside);
         if let Some(r) = self.drawing.bounds() {
+            let nm = r.size() * d.unit;
             let r = map.rect(r);
+            if self.tools.show_size
+                && self.tool == Tool::Select
+                && area.intersects(r)
+                && area.width() > 260.
+                && area.height() > 142.
+            {
+                let mut label = format!("{:.1} × {:.1} nm", nm.x, nm.y);
+                let mut ids = self.drawing.selected.iter();
+                if let Some(&i) = ids.next() {
+                    let a = &self.drawing.items[i];
+                    if let Some(&j) = ids.next() {
+                        let b = &self.drawing.items[j];
+                        if ids.next().is_none()
+                            && matches!(a, Item::Box(_) | Item::Circle(..))
+                            && matches!(b, Item::Box(_) | Item::Circle(..))
+                        {
+                            label = format!(
+                                "중심 {:.2}  ·  간격 {:.2} nm",
+                                a.bounds().center().distance(b.bounds().center()) * d.unit,
+                                ops::gap(a, b) * d.unit
+                            );
+                        }
+                    } else if matches!(a, Item::Circle(..)) {
+                        label = format!("지름 {:.1} nm", nm.x);
+                    }
+                }
+                let font = FontId::proportional(13.);
+                let galley = p.layout_no_wrap(label, font, WHITE);
+                let size = galley.size() + vec2(18., 8.);
+                if size.x + 16. < area.width() {
+                    let y = if r.top() > area.top() + 70. {
+                        r.top() - 25.
+                    } else {
+                        r.bottom() + 25.
+                    };
+                    let center = area
+                        .shrink2(size * 0.5 + vec2(7., 12.))
+                        .clamp(pos2(r.center().x, y));
+                    p.rect_filled(Rect::from_center_size(center, size), 7, INK);
+                    p.galley(center - galley.size() * 0.5, galley, WHITE);
+                }
+            }
             p.rect_stroke(r.expand(2.), 1, Stroke::new(1.5, BLUE), StrokeKind::Outside);
             if self.drawing.selected.len() == 1 && self.tool == Tool::Select {
                 for pt in corners(r) {
@@ -1454,7 +1512,7 @@ impl Editor {
                     }
                 }
                 Drawing {
-                    repeat: None,
+                    repeats: vec![],
                     items: shapes,
                     selected: BTreeSet::new(),
                 }
@@ -1516,7 +1574,7 @@ impl Editor {
                         )
                         .clicked()
                     {
-                        match self.commit(p, step) {
+                        match self.apply_draft(p, step) {
                             Ok(next) => {
                                 let cut = self
                                     .through_selection(&p.die, &next.die)
@@ -1536,6 +1594,12 @@ impl Editor {
         let u = d.unit;
         let bounds = edit_bounds(d);
         self.dimensions(ui, d);
+        if self.tool == Tool::Select && !self.drawing.selected.is_empty() {
+            ui.checkbox(&mut self.tools.show_size, "도면에 선택 치수 표시")
+                .on_hover_text(
+                    "원·사각형 두 개를 선택하면 중심 거리와 가장 가까운 간격을 표시합니다",
+                );
+        }
         self.ops_panel(ui, d);
         self.rotate(ui, d);
         let selected = self.drawing.selected.len();
@@ -1705,6 +1769,9 @@ impl Editor {
         let selected = self.drawing.selected.len();
         let u = d.unit;
         let bounds = edit_bounds(d);
+        if !self.preview && self.array_list(ui) {
+            return;
+        }
         ui.label(title(format!("배열 복제  ·  선택 {selected}개")));
         if selected == 0 {
             ui.label(sub("도형을 선택한 뒤 배열을 만드세요"));
@@ -1740,6 +1807,12 @@ impl Editor {
             );
         });
         self.array_controls(ui, d);
+        ui.add(
+            TextEdit::singleline(&mut self.array_name)
+                .char_limit(36)
+                .hint_text("배열 이름 (선택)")
+                .desired_width(210.),
+        );
         ui.add_enabled_ui(selected > 0, |ui| {
             if button(
                 ui,
@@ -1750,7 +1823,16 @@ impl Editor {
             {
                 let (cols, rows, pitch) = (self.cols, self.rows, self.pitch);
                 let offset = self.tools.offset;
-                self.edit(|a| a.array_shifted(cols, rows, pitch, offset, d));
+                let name = self.array_name.clone();
+                self.edit(|a| {
+                    a.array_shifted(cols, rows, pitch, offset, d)?;
+                    a.name_last(&name);
+                    Ok(())
+                });
+                if !self.error.is_empty() {
+                    return;
+                }
+                self.array_name.clear();
                 self.preview = false;
                 self.tool = Tool::Select;
                 self.vertices.clear();
@@ -1820,6 +1902,9 @@ impl Editor {
     pub(super) fn show(&mut self, ctx: &Context, p: &Project, step: usize) -> Outcome {
         if self.tools.process.is_none() {
             self.tools.process = Some(p.steps[step].clone());
+            if p.steps[step].follows() {
+                self.link_to_drawing(&p.steps[step], p.die.axes()[2]);
+            }
             if let Some((unit, mut shapes)) =
                 ctx.data_mut(|m| m.get_temp::<(f32, Vec<Item>)>("mask-buffer".into()))
             {
@@ -1956,7 +2041,7 @@ impl Editor {
                             self.finish_path(d);
                         }
                         if self.vertices.is_empty() {
-                            match self.commit(p, step) {
+                            match self.apply_draft(p, step) {
                                 Ok(next) => *action = Outcome::Apply(Box::new(next), None),
                                 Err(e) => self.error = e,
                             }
@@ -2149,6 +2234,7 @@ impl Editor {
             },
         );
         let hint=match self.tool {
+                _ if p.steps[step].follows()=>"적용 시 하부 연동이 해제되고 고정 도형으로 바뀝니다.",
                 _ if self.preview=>"배열 미리보기 중  ·  상단 적용 시 배열도 함께 저장됩니다",Tool::Select=>"Alt 드래그 복제   ·   Shift 축 고정 / 추가 선택   ·   Space 이동",
                 Tool::Circle|Tool::Box|Tool::Oval=>"클릭으로 지정 치수 배치   ·   드래그로 직접 그리기   ·   V 선택",
                 Tool::Polygon|Tool::Wire=>"점을 찍어 연결   ·   Shift 가로·세로 고정   ·   더블클릭 또는 Enter 완료   ·   Esc 중단",

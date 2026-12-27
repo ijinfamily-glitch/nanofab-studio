@@ -2,6 +2,8 @@ use super::*;
 use std::collections::{BTreeMap, HashMap};
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Repeat {
+    #[serde(default)]
+    name: String,
     original: Vec<usize>,
     copies: Vec<usize>,
     cols: usize,
@@ -29,7 +31,10 @@ impl Drawing {
         pitch: Vec2,
         offset: f32,
     ) {
-        self.repeat = Some(Repeat {
+        self.repeats
+            .retain(|r| !r.original.iter().chain(&r.copies).any(|i| orig.contains(i)));
+        self.repeats.push(Repeat {
+            name: String::new(),
             original: orig.iter().copied().collect(),
             copies: self.selected.iter().copied().collect(),
             cols,
@@ -74,42 +79,104 @@ impl Drawing {
             self.items.get(idx) == Some(&a)
         })
     }
+    pub(super) fn name_last(&mut self, name: &str) {
+        if let Some(r) = self.repeats.last_mut() {
+            r.name = name.trim().to_string();
+        }
+    }
+    pub(super) fn remap_arrays(&mut self) {
+        let mut removed = 0;
+        let new: Vec<_> = (0..self.items.len())
+            .map(|i| {
+                if self.selected.contains(&i) {
+                    removed += 1;
+                    None
+                } else {
+                    Some(i - removed)
+                }
+            })
+            .collect();
+        self.repeats.retain_mut(|r| {
+            for i in r.original.iter_mut().chain(&mut r.copies) {
+                let Some(Some(next)) = new.get(*i) else {
+                    return false;
+                };
+                *i = *next;
+            }
+            true
+        });
+    }
     pub(super) fn store_array(&self, m: &mut Mask) {
         m.extra.remove("nativeArray");
-        if let Some(mut r) = self.repeat.clone().filter(|r| self.matches(r)) {
-            let mut keys = [0, m.rects.len(), m.rects.len() + m.circles.len()];
-            let remap: Vec<_> = self
-                .items
-                .iter()
-                .map(|v| {
-                    let i = match v {
-                        Item::Box(_) => 0,
-                        Item::Circle(..) => 1,
-                        Item::Path(_) => 2,
-                    };
-                    keys[i] += 1;
-                    keys[i] - 1
-                })
-                .collect();
+        m.extra.remove("nativeArrays");
+        if self.repeats.is_empty() {
+            return;
+        }
+        let mut keys = [0, m.rects.len(), m.rects.len() + m.circles.len()];
+        let remap: Vec<_> = self
+            .items
+            .iter()
+            .map(|v| {
+                let i = match v {
+                    Item::Box(_) => 0,
+                    Item::Circle(..) => 1,
+                    Item::Path(_) => 2,
+                };
+                keys[i] += 1;
+                keys[i] - 1
+            })
+            .collect();
+        let mut arrays: Vec<_> = self
+            .repeats
+            .iter()
+            .filter(|r| self.matches(r))
+            .cloned()
+            .collect();
+        for r in &mut arrays {
             for i in r.original.iter_mut().chain(&mut r.copies) {
                 *i = remap[*i];
             }
-            m.extra.insert("nativeArray".into(), serde_json::json!(r));
+        }
+        if let Some(last) = arrays.pop() {
+            m.extra
+                .insert("nativeArray".into(), serde_json::json!(last));
+        }
+        if !arrays.is_empty() {
+            m.extra
+                .insert("nativeArrays".into(), serde_json::json!(arrays));
         }
     }
     pub(super) fn read_array(&mut self, m: &Mask) {
-        self.repeat = m
+        let mut used = BTreeSet::new();
+        let others = m
             .extra
-            .get("nativeArray")
-            .and_then(|j| serde_json::from_value(j.clone()).ok())
-            .filter(|r| self.matches(r));
+            .get("nativeArrays")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten();
+        for v in others
+            .chain(m.extra.get("nativeArray"))
+            .take(self.items.len() / 2)
+        {
+            let Ok(r) = serde_json::from_value::<Repeat>(v.clone()) else {
+                continue;
+            };
+            if r.original.iter().chain(&r.copies).any(|i| used.contains(i)) || !self.matches(&r) {
+                continue;
+            }
+            used.extend(r.original.iter().chain(&r.copies).copied());
+            self.repeats.push(r);
+        }
     }
+    #[cfg(test)]
     pub(super) fn unroll(&mut self) -> Result<(), String> {
-        let r = self
-            .repeat
-            .take()
-            .filter(|r| self.matches(r))
-            .ok_or("배열 도형이 바뀌었습니다")?;
+        self.unroll_at(self.repeats.len().saturating_sub(1))
+    }
+    fn unroll_at(&mut self, index: usize) -> Result<(), String> {
+        if !self.repeats.get(index).is_some_and(|r| self.matches(r)) {
+            return Err("배열 도형이 바뀌었습니다".into());
+        }
+        let r = self.repeats.remove(index);
         self.selected = r.copies.into_iter().collect();
         let orig = r
             .original
@@ -558,26 +625,55 @@ impl Editor {
                 });
             }
         }
-        if let Some(r) = self
-            .drawing
-            .repeat
-            .as_ref()
-            .filter(|r| self.drawing.matches(r))
-        {
-            if ui
-                .button(format!("{} × {} 배열 다시 편집", r.cols, r.rows))
-                .clicked()
-            {
-                self.rows = r.rows;
-                self.cols = r.cols;
-                self.pitch = r.pitch.into();
-                self.tools.offset = r.offset;
-                self.edit(Drawing::unroll);
-                self.tools.last = self.drawing.bounds();
-                self.tools.tab = 1;
-                self.preview = true;
-            }
+        if !self.preview {
+            self.array_list(ui);
         }
+    }
+    pub(super) fn array_list(&mut self, ui: &mut Ui) -> bool {
+        let mut edit = None;
+        let mut select = None;
+        for (k, r) in self.drawing.repeats.iter().enumerate() {
+            if !self.drawing.matches(r) {
+                continue;
+            }
+            ui.push_id(("array", k), |ui| {
+                if !r.name.is_empty() {
+                    ui.add(Label::new(sub(&r.name)).truncate());
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("{} × {} 배열 다시 편집", r.cols, r.rows))
+                        .clicked()
+                    {
+                        edit = Some(k);
+                    }
+                    if ui.button("선택").clicked() {
+                        select = Some(k);
+                    }
+                });
+            });
+        }
+        if let Some(k) = select {
+            let r = &self.drawing.repeats[k];
+            self.drawing.selected = r.original.iter().chain(&r.copies).copied().collect();
+            self.tool = Tool::Select;
+            return true;
+        }
+        if let Some(k) = edit {
+            let r = &self.drawing.repeats[k];
+            self.rows = r.rows;
+            self.cols = r.cols;
+            self.pitch = r.pitch.into();
+            self.tools.offset = r.offset;
+            self.array_name = r.name.clone();
+            self.edit(|a| a.unroll_at(k));
+            self.tools.last = self.drawing.bounds();
+            self.tools.tab = 1;
+            self.preview = true;
+            self.tool = Tool::Select;
+            return true;
+        }
+        false
     }
 }
 
@@ -716,6 +812,30 @@ mod tests {
             ),
             5.
         );
+    }
+    #[test]
+    fn independent_array_roundtrip_and_reindex() {
+        let mut a = Drawing::default();
+        let d = example(0).die;
+        a.insert(
+            vec![Item::Box(Rect::from_min_size(pos2(5., 5.), vec2(5., 6.)))],
+            &d,
+        )
+        .unwrap();
+        a.array_shifted(3, 2, vec2(14., 12.), 7., &d).unwrap();
+        a.name_last("A");
+        a.insert(vec![Item::Circle(pos2(60., 30.), 4.)], &d)
+            .unwrap();
+        a.array(2, 2, vec2(20., 20.), &d).unwrap();
+        a.name_last("B");
+        let mut m = Mask::default();
+        a.write(&mut m);
+        let mut saved = Drawing::read(&m);
+        assert_eq!(saved.repeats.len(), 2);
+        saved.unroll_at(0).unwrap();
+        assert_eq!(saved.repeats[0].name, "B");
+        saved.unroll_at(0).unwrap();
+        assert_eq!(saved.items.len(), 2);
     }
     #[test]
     fn persistent_array_and_history() {

@@ -14,6 +14,7 @@ pub(super) struct LayoutTools {
     pub last: Option<Rect>,
     pub clone_drag: bool,
     pub final_view: bool,
+    pub show_size: bool,
     pub process: Option<Step>,
     angle: f32,
     pub diameter: f32,
@@ -25,6 +26,7 @@ pub(super) struct LayoutTools {
     layers: BTreeMap<usize, Color32>,
     cd: f32,
     gap: f32,
+    join: bool,
     landing: bool,
     enclosure: f32,
     audit: Checks,
@@ -40,6 +42,7 @@ impl LayoutTools {
             last: None,
             clone_drag: false,
             final_view: false,
+            show_size: true,
             process: None,
             angle: 45.,
             diameter: cd,
@@ -51,6 +54,7 @@ impl LayoutTools {
             layers: Default::default(),
             cd: 1.,
             gap: 1.,
+            join: true,
             landing: false,
             enclosure: 0.,
             audit: Default::default(),
@@ -171,6 +175,14 @@ impl Editor {
                 Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                 WHITE.gamma_multiply(t.alpha),
             );
+            if self.live.local_only() {
+                p.rect_stroke(
+                    map.rect(r),
+                    0,
+                    Stroke::new(1.5, Color32::from_rgb(23, 156, 121)),
+                    StrokeKind::Inside,
+                );
+            }
         }
         for (&idx, &color) in &self.tools.layers {
             if idx == self.index || self.ghost == Some(idx) {
@@ -188,12 +200,21 @@ impl Editor {
             }
         }
     }
+    pub(super) fn link_to_drawing(&mut self, s: &Step, pitch: f32) {
+        self.tools.tab = 2;
+        self.tools.mat = s.param("followMat", 1.) as u8;
+        self.tools.plane = s.params.contains_key("followZ");
+        self.tools.z = (s.param("followZ", 0.) / pitch + 0.00001).floor() as usize;
+    }
     pub(super) fn layers(&mut self, ui: &mut Ui, d: &Die) {
         ui.label(title("하부 구조 · 공정 직전"));
         let Some(v) = self.live.before.clone() else {
             ui.label(sub("구조 계산 중…"));
             return;
         };
+        if self.live.local_only() {
+            ui.label(sub("부분 미리보기 · 보이는 영역만 추출됩니다").color(BLUE));
+        }
         let t = &mut self.tools;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut t.plane, false, "표면");
@@ -202,13 +223,18 @@ impl Editor {
             }
         });
         if t.plane {
-            t.z = t.z.min(v.height().saturating_sub(1));
+            if t.z >= v.height() {
+                ui.label(sub("구조 위 높이입니다 · 재료 없음").color(BLUE));
+            }
             let mut z = v.coordinate(2, t.z);
             if ui
                 .add(
-                    Slider::new(&mut z, 0.0..=v.coordinate(2, v.height().saturating_sub(1)))
-                        .step_by(v.pitch[2] as f64)
-                        .suffix(" nm"),
+                    Slider::new(
+                        &mut z,
+                        0.0..=v.coordinate(2, v.height().saturating_sub(1).max(t.z)),
+                    )
+                    .step_by(v.pitch[2] as f64)
+                    .suffix(" nm"),
                 )
                 .changed()
             {
@@ -271,8 +297,31 @@ impl Editor {
                 .checkbox(&mut self.tools.final_view, "마지막 공정까지 미리보기")
                 .changed()
         {
+            let local = self.live.local;
             self.live = Default::default();
+            self.live.local = local;
             self.live.follow = self.tools.final_view.then_some(step);
+        }
+        ui.checkbox(&mut self.live.local,"선택 주변만 빠르게 계산").on_hover_text("대형 구조는 자동으로 부분 계산합니다. 경계의 영향이 있는 공정은 전체 결과와 다를 수 있습니다.");
+        let uses: Vec<_> = p
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != step && s.mask == self.index as i32)
+            .map(|(i, s)| format!("{}단계  {}", i + 1, s.name))
+            .collect();
+        if !uses.is_empty() {
+            ui.collapsing(
+                format!("이 마스크를 공유하는 {}단계", uses.len()),
+                |ui| {
+                    for name in uses {
+                        ui.label(sub(name));
+                    }
+                    if ui.button("이 단계만 사본으로 분리").clicked() {
+                        self.copy_mask();
+                    }
+                },
+            );
         }
         let s = self.tools.process.as_mut().unwrap();
         if ui.button("공정 조건 복원").clicked() {
@@ -482,13 +531,124 @@ impl Editor {
 
 #[derive(Default)]
 struct Checks {
+    features: usize,
+    bad: usize,
+    nearest: Option<f32>,
     small: usize,
     tight: usize,
     missed: usize,
     partial: bool,
     marked: BTreeSet<usize>,
 }
+// Join only rectangle edges of positive length. Corner contacts and
+// intersections between separately drawn features remain reportable.
+fn components(
+    a: &Drawing,
+    sorted: &[(usize, Rect)],
+    join: bool,
+    remaining: &mut usize,
+) -> Vec<usize> {
+    fn root(ids: &mut [usize], mut i: usize) -> usize {
+        while ids[i] != i {
+            ids[i] = ids[ids[i]];
+            i = ids[i];
+        }
+        i
+    }
+    let mut ids: Vec<_> = (0..a.items.len()).collect();
+    if !join {
+        return ids;
+    }
+    'outer: for (k, &(i, b)) in sorted.iter().enumerate() {
+        if !matches!(a.items[i], Item::Box(_)) {
+            continue;
+        }
+        for &(j, c) in &sorted[k + 1..] {
+            if c.left() > b.right() {
+                break;
+            }
+            if *remaining == 0 {
+                break 'outer;
+            }
+            *remaining -= 1;
+            if !matches!(a.items[j], Item::Box(_)) {
+                continue;
+            }
+            let overlap = b.intersect(c).size();
+            if (overlap.x == 0. && overlap.y > 0.) || (overlap.x > 0. && overlap.y == 0.) {
+                let l = root(&mut ids, i);
+                let r = root(&mut ids, j);
+                ids[r] = l;
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        ids[i] = root(&mut ids, i);
+    }
+    ids
+}
+fn separation(a: &Item, b: &Item) -> f32 {
+    match (a, b) {
+        (Item::Box(left), Item::Box(right)) => {
+            left.intersect(*right).size().min(Vec2::ZERO).length()
+        }
+        (Item::Circle(p, r), Item::Circle(q, s)) => (p.distance(*q) - r - s).max(0.),
+        (Item::Circle(p, r), Item::Box(b)) | (Item::Box(b), Item::Circle(p, r)) => {
+            (p.distance(b.clamp(*p)) - r).max(0.)
+        }
+        _ => ops::gap(a, b),
+    }
+}
 impl LayoutTools {
+    // Scan occupied simulation cell centres, including the requested enclosure.
+    // An out-of-window region must not be classified as a missing film.
+    fn landed(&self, item: &Item, v: &Volume, d: &Die, budget: &mut usize) -> Option<bool> {
+        let (start, step) = grid(v, d);
+        let b = item.bounds().expand(self.enclosure);
+        let end = start + step * vec2(v.w as f32, v.d as f32);
+        if !Rect::from_min_max(start.to_pos2(), end.to_pos2()).contains_rect(b) {
+            if !die_rect(d).contains_rect(b) && !d.auto {
+                return Some(false);
+            }
+            if start == Vec2::ZERO && end == vec2(d.w as f32, d.d as f32) {
+                return Some(false);
+            }
+            return None;
+        }
+        let mark = |x: f32, k: usize| ((x - start[k]) / step[k] - 0.5).ceil().max(0.) as usize;
+        let mut spans = Vec::new();
+        let mut visited = false;
+        let row_cost = if let Item::Path(p) = item {
+            p.points.len()
+        } else {
+            1
+        };
+        for y in mark(b.min.y, 1)..mark(b.max.y, 1).min(v.d) {
+            *budget = budget.checked_sub(row_cost)?;
+            let y0 = start.y + (y as f32 + 0.5) * step.y;
+            spans.clear();
+            match item {
+                Item::Box(_) => spans.push((b.min.x, b.max.x)),
+                Item::Circle(c, r) => {
+                    let dx = ((r + self.enclosure).powi(2) - (y0 - c.y).powi(2))
+                        .max(0.)
+                        .sqrt();
+                    spans.push((c.x - dx, c.x + dx));
+                }
+                Item::Path(p) => p.spans(y0, self.enclosure, &mut spans),
+            }
+            for &(l, r) in &spans {
+                for x in mark(l, 0)..mark(r, 0).min(v.w) {
+                    *budget = budget.checked_sub(1)?;
+                    visited = true;
+                    if material(v, x, y, self.slice()) != self.mat {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        visited.then_some(true)
+    }
     fn checks(&self, a: &Drawing, v: Option<&Volume>, d: &Die) -> Checks {
         let mut report = Checks::default();
         let mut indices: Vec<_> = a
@@ -498,52 +658,51 @@ impl LayoutTools {
             .map(|(i, item)| (i, item.bounds()))
             .collect();
         indices.sort_unstable_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+        let mut join_budget = 500_000;
+        let ids = components(a, &indices, self.join, &mut join_budget);
+        report.partial = join_budget == 0;
+        let mut bounds = vec![Rect::NOTHING; ids.len()];
+        let mut bad = vec![false; ids.len()];
+        let mut missed = BTreeSet::new();
+        let mut samples = 2_000_000;
         for &(i, b) in &indices {
-            let cd = match &a.items[i] {
+            let key = ids[i];
+            bounds[key] = bounds[key].union(b);
+            if self.landing && !missed.contains(&key) {
+                match v.and_then(|v| self.landed(&a.items[i], v, d, &mut samples)) {
+                    Some(false) => {
+                        missed.insert(key);
+                        bad[key] = true;
+                    }
+                    None => report.partial = true,
+                    _ => (),
+                }
+            }
+        }
+        report.missed = missed.len();
+        for (key, b) in bounds.iter().enumerate().filter(|(_, b)| b.is_positive()) {
+            report.features += 1;
+            let cd = match &a.items[key] {
                 Item::Path(p) if p.width > 0. => p.width,
                 _ => b.size().min_elem(),
             };
             if cd + 1e-4 < self.cd {
                 report.small += 1;
-                report.marked.insert(i);
-            }
-            if let Some(v) = v.filter(|_| self.landing) {
-                let (start, step) = grid(v, d);
-                let sample = |pt: Pos2| {
-                    let c = (pt.to_vec2() - start) / step;
-                    c.x >= 0.
-                        && c.y >= 0.
-                        && c.x < v.w as f32
-                        && c.y < v.d as f32
-                        && material(v, c.x as usize, c.y as usize, self.slice()) == self.mat
-                };
-                let center = b.center();
-                let radius =
-                    (b.size() * 0.5 + Vec2::splat(self.enclosure - 0.0001)).max(Vec2::ZERO);
-                if !sample(center)
-                    || (0..8).any(|k| {
-                        let (sy, sx) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-                        let mut dir = vec2(sx, sy);
-                        if !matches!(a.items[i], Item::Circle(..)) {
-                            dir /= dir.abs().max_elem();
-                        }
-                        !sample(center + dir * radius)
-                    })
-                {
-                    report.missed += 1;
-                    report.marked.insert(i);
-                }
+                bad[key] = true;
             }
         }
-        let mut budget = 400000usize;
+        let mut pairs = BTreeSet::new();
+        let mut budget = 600_000usize;
         let cost = |item: &Item| match item {
             Item::Path(p) => p.points.len(),
             Item::Box(_) => 4,
             _ => 1,
         };
+        let mut nearest = f32::INFINITY;
         'pairs: for (k, &(i, b)) in indices.iter().enumerate() {
             for &(j, c) in &indices[k + 1..] {
-                if c.left() > b.right() + self.gap {
+                let reach = nearest.max(self.gap);
+                if c.left() > b.right() + reach {
                     break;
                 }
                 if budget == 0 {
@@ -551,22 +710,41 @@ impl LayoutTools {
                     break 'pairs;
                 }
                 budget -= 1;
-                if !b.expand(self.gap).intersects(c) {
+                if ids[i] == ids[j] || !b.expand(reach).intersects(c) {
                     continue;
                 }
-                let work = cost(&a.items[i]) * cost(&a.items[j]);
+                let work =
+                    if matches!(a.items[i], Item::Path(_)) || matches!(a.items[j], Item::Path(_)) {
+                        cost(&a.items[i]) * cost(&a.items[j])
+                    } else {
+                        1
+                    };
                 if budget < work {
                     report.partial = true;
                     break 'pairs;
                 }
                 budget -= work;
-                let dist = ops::gap(&a.items[i], &a.items[j]);
-                if dist <= 0.0001 || dist + 0.0001 < self.gap {
-                    report.tight += 1;
-                    report.marked.extend([i, j]);
+                let dist = separation(&a.items[i], &a.items[j]);
+                nearest = nearest.min(dist);
+                if dist < 0.0001 || dist + 0.0001 < self.gap {
+                    pairs.insert((ids[i].min(ids[j]), ids[i].max(ids[j])));
+                    bad[ids[i]] = true;
+                    bad[ids[j]] = true;
+                    if pairs.len() >= 32768 {
+                        report.partial = true;
+                        break 'pairs;
+                    }
                 }
             }
         }
+        report.tight = pairs.len();
+        if nearest.is_finite() && !report.partial {
+            report.nearest = Some(nearest * d.unit);
+        }
+        report.bad = bad.iter().filter(|&&b| b).count();
+        report
+            .marked
+            .extend((0..ids.len()).filter(|&i| bad[ids[i]]));
         report
     }
 }
@@ -600,6 +778,10 @@ impl Editor {
         ui.horizontal(|ui| {
             nm(ui, "최소 간격", &mut t.gap, d.unit, 0., 500000.);
         });
+        ui.checkbox(&mut t.join, "변을 공유하는 사각형 합치기")
+            .on_hover_text(
+                "검사에서만 연결된 영역을 한 패턴으로 봅니다. 모서리만 닿은 경우는 구분합니다.",
+            );
         ui.checkbox(&mut t.landing, "하부 재료 위에 놓였는지 검사");
         if t.landing {
             if let Some(v) = self.live.before.as_ref() {
@@ -616,7 +798,10 @@ impl Editor {
         }
         ui.separator();
         let r = &t.audit;
-        ui.label(title(format!("주의 도형 {}개", r.marked.len())));
+        ui.label(title(format!("패턴 {}개  ·  주의 {}개", r.features, r.bad)));
+        if let Some(g) = r.nearest {
+            ui.label(sub(format!("가장 좁은 간격  {g:.2} nm")).color(BLUE));
+        }
         if r.partial {
             ui.colored_label(Color32::DARK_RED, "일부만 검사했습니다");
         }
@@ -624,7 +809,7 @@ impl Editor {
             "CD 부족  {}개\n겹침·접촉·간격 부족  {}쌍\n하부 재료 이탈  {}개",
             r.small, r.tight, r.missed
         ));
-        ui.label(sub("원은 지름, 배선은 폭, 나머지는 외곽 상자의 짧은 변 기준입니다. 하부 재료는 중심과 외곽 8점을 표본 검사합니다. 공정 보정 전 도형 기준입니다."));
+        ui.label(sub("CD는 지름·배선 폭·패턴 외곽의 짧은 변 기준입니다. 하부 재료는 공정 보정 전 도형 안의 격자 중심을 검사합니다."));
         if !self.preview && !r.marked.is_empty() && ui.button("주의 도형 모두 선택").clicked()
         {
             self.drawing.selected = r.marked.clone();
@@ -751,5 +936,41 @@ mod tests {
         assert_eq!(e.drawing.items[1].bounds().center(), q + vec2(21., 0.));
         e.history(false);
         assert!(e.drawing.items == vec![Item::Circle(q, 5.)]);
+    }
+}
+
+#[cfg(test)]
+mod rules_tests {
+    use super::*;
+    #[test]
+    fn extracted_hexagons_have_no_internal_gap_violations() {
+        let p: Project = serde_json::from_str(include_str!("../examples/Hex-Array.json")).unwrap();
+        let a = Drawing::read(&p.masks[2]);
+        let mut t = LayoutTools::new(p.die.unit);
+        let r = t.checks(&a, None, &p.die.layout());
+        assert_eq!((r.features, r.tight, r.bad), (6, 0, 0));
+        assert!((r.nearest.unwrap() - 9.433981).abs() < 0.0001);
+        t.gap = 10.;
+        assert!(t.checks(&a, None, &p.die.layout()).tight > 0);
+        t.join = false;
+        t.gap = 1.;
+        assert_eq!(t.checks(&a, None, &p.die.layout()).tight, 60);
+    }
+    #[test]
+    fn corner_contacts_overlaps_and_internal_voids_are_detected() {
+        let p = example(0);
+        let d = p.die.layout();
+        let mut t = LayoutTools::new(d.unit);
+        let mut a = Drawing::default();
+        let rect = |x, y| Item::Box(Rect::from_min_size(pos2(x, y), Vec2::splat(12.)));
+        a.insert(vec![rect(0., 0.), rect(12., 12.), rect(15., 15.)], &d)
+            .unwrap();
+        assert_eq!(t.checks(&a, None, &d).tight, 2);
+        let mut v = (*Engine::default().run(&p, 0).unwrap()).clone();
+        v.ids[2 * v.w + 4] = v.stacks.len() as u32;
+        v.stacks.push(vec![]);
+        t.landing = true;
+        t.mat = 1;
+        assert_eq!(t.checks(&a, Some(&v), &d).missed, 1);
     }
 }

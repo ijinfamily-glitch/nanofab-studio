@@ -70,6 +70,7 @@ impl Site {
                     circle[0] = center + (circle[0] - center) * v / (old * p.die.unit);
                 }
                 m.extra.remove("nativeArray");
+                m.extra.remove("nativeArrays");
             }
         }
         Ok(())

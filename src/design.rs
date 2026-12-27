@@ -154,7 +154,7 @@ impl Search {
         let ctrl = Control::get(&p.steps[i], p.die.axes()[2]);
         let mut e = Engine::default();
         let old = e.run(&p, i.saturating_sub(1))?;
-        let mask = crate::engine::pattern(&p, &p.steps[i]);
+        let mask = crate::engine::pattern_at(&p, &p.steps[i], &old);
         let s = &p.steps[i];
         let reversed =
             s.physics() == 0 && ((s.op == "cmp" && !s.cmp_removal()) || s.recess_target());
@@ -335,7 +335,7 @@ impl Checks {
                         i,
                         &old,
                         &v,
-                        &crate::engine::pattern(p, s),
+                        &crate::engine::pattern_at(p, s, &old),
                     );
                     if let Some(r) = holes.rows.iter().find(|r| r.hit == 0) {
                         record(3, r.site, format!("개구 #{} · 정지층 미도달", r.id));

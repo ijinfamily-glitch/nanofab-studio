@@ -122,7 +122,7 @@ impl Volume {
         } else {
             n
         };
-        let mask = pattern(p, s);
+        let mask = pattern_at(p, s, self);
         crate::runtime::check()?;
         let max = p.die.z_limit();
         if s.physics() > 0 {
@@ -571,6 +571,33 @@ fn trim(c: &mut Vec<u8>) {
         c.pop();
     }
 }
+// Dynamic masks are evaluated per unique stack. They are never persisted
+// as flattened rectangles, so moving an upstream shape updates the mask.
+pub(crate) fn pattern_at(p: &Project, s: &Step, prev: &Volume) -> Vec<bool> {
+    if !s.follows() {
+        return pattern(p, s);
+    }
+    let mat = s.param("followMat", 0.) as u8;
+    let plane = s.params.get("followZ").map(|z| {
+        ((*z as f64 * 10. + 0.0001) / crate::grid::ticks(prev.pitch[2]) as f64).floor() as usize
+    });
+    let enabled: Vec<_> = prev
+        .stacks
+        .iter()
+        .map(|col| {
+            let id = match plane {
+                Some(z) => col.get(z),
+                None => col.last(),
+            };
+            (id == Some(&mat)) != s.invert
+        })
+        .collect();
+    prev.ids
+        .par_iter()
+        .map(|&id| enabled[id as usize])
+        .collect()
+}
+
 pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
     if s.mask < 0 {
         return vec![];
@@ -1232,7 +1259,8 @@ fn local(s: &Step) -> bool {
             | "silicide"
             | "clean"
             | "recess"
-    ) && s.physics() == 0
+    ) && !s.follows()
+        && s.physics() == 0
         && !s.params.contains_key("profileCd")
         && !s.params.contains_key("blurNm")
         && !s.params.contains_key("prAngle")
@@ -1507,4 +1535,50 @@ fn expanded_cache_matches_full_replay_including_changed_interior() {
         engine.run(&q, 3).unwrap().stats(),
         Engine::default().run(&q, 3).unwrap().stats()
     );
+}
+
+#[test]
+fn surface_link_tracks_earlier_mask_and_plane_after_reload() {
+    let mut p = example(0);
+    p.steps.truncate(1);
+    p.masks[0].rects = vec![[2, 2, 10, 10]];
+    p.steps.push(Step::new("deposit", 2, 10., 0));
+    let mut link = Step::new("deposit", 7, 5., -1);
+    link.params.insert("followMat".into(), 2.);
+    p.steps.push(link);
+    let mut p: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    p.validate().unwrap();
+    let mut e = Engine::default();
+    assert_eq!(e.run(&p, 2).unwrap().col(5, 5).last(), Some(&7));
+    p.masks[0].rects = vec![[20, 20, 30, 30]];
+    let moved = e.run(&p, 2).unwrap();
+    assert_eq!(moved.col(5, 5).last(), Some(&1));
+    assert_eq!(moved.col(22, 22).last(), Some(&7));
+    assert_eq!(moved.stats(), Engine::default().run(&p, 2).unwrap().stats());
+    p.steps[2].params.insert("followZ".into(), 0.);
+    assert_eq!(e.run(&p, 2).unwrap().col(22, 22).last(), Some(&2));
+    p.steps[2].invert = true;
+    assert_eq!(e.run(&p, 2).unwrap().col(22, 22).last(), Some(&7));
+    p.steps[2].mask = 0;
+    assert!(p.validate().is_err());
+}
+
+#[test]
+fn linked_and_extracted_w_examples_agree_on_every_column() {
+    let live: Project =
+        serde_json::from_str(include_str!("../examples/Linked-Array.json")).unwrap();
+    let frozen: Project = serde_json::from_str(include_str!("../examples/Hex-Array.json")).unwrap();
+    live.validate().unwrap();
+    let mut engine = Engine::default();
+    let prev = engine.run(&live, 4).unwrap();
+    let selection = pattern_at(&live, &live.steps[5], &prev);
+    assert_eq!(selection, pattern(&frozen, &frozen.steps[5]));
+    assert_eq!(selection.iter().filter(|&&v| v).count(), 1896);
+    let a = engine.run(&live, 5).unwrap();
+    let b = engine.run(&frozen, 5).unwrap();
+    for y in 0..a.d {
+        for x in 0..a.w {
+            assert_eq!(a.col(x, y), b.col(x, y));
+        }
+    }
 }

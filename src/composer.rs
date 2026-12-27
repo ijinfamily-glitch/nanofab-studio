@@ -123,10 +123,20 @@ fn suggestions(op: &str) -> &'static [&'static str] {
         _ => &["deposit", "ald", "resist"],
     }
 }
-fn mask_actions(after: usize, ui: &mut Ui, s: &mut Step, p: &Project, draw: &mut Option<usize>) {
+fn mask_actions(
+    list: &Materials,
+    after: usize,
+    ui: &mut Ui,
+    s: &mut Step,
+    p: &Project,
+    draw: &mut Option<usize>,
+) {
     if has_mask(&s.op) {
         let counts = conditions::usage(&p.steps, p.masks.len());
-        conditions::mask_picker(ui, s, &p.masks, &p.die, &counts);
+        conditions::mask_picker(ui, s, list, &p.masks, &p.die, &counts);
+        if s.follows() {
+            return;
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(p.masks.len() < 320, Button::new("+ 새 마스크"))
@@ -542,7 +552,34 @@ impl Studio {
                                     .margin(Margin::symmetric(9, 6)),
                             );
 
-                            mask_actions(c.after, ui, s, p, &mut draw);
+                            mask_actions(&c.materials, c.after, ui, s, p, &mut draw);
+                            if matches!(
+                                s.op.as_str(),
+                                "etch" | "wet" | "strip" | "lateral" | "recess"
+                            ) && !c.live.exposed().is_empty()
+                            {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(sub("직전 표면"));
+                                    for &id in c.live.exposed().iter().take(4) {
+                                        if (matches!(s.op.as_str(), "etch")
+                                            && s.param("stopMat", 0.) == id as f32)
+                                            || (s.op == "recess"
+                                                && s.param("referenceMat", 0.) == id as f32)
+                                        {
+                                            continue;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                s.mat == id,
+                                                c.materials.name(id as usize),
+                                            )
+                                            .clicked()
+                                        {
+                                            s.mat = id;
+                                        }
+                                    }
+                                });
+                            }
                             conditions::basic(
                                 ui,
                                 &c.materials,
@@ -573,7 +610,7 @@ impl Studio {
             }
             ui.horizontal(|ui| {
                 ui.label(sub("↑ ↓ 선택  ·  Enter 추가  ·  Ctrl+Enter 연속 추가"));
-                if found && has_mask(&c.draft.op) && c.draft.mask < 0 {
+                if found && has_mask(&c.draft.op) && c.draft.mask < 0 && !c.draft.follows() {
                     ui.label(sub("마스크 없음  ·  전체 영역").color(BLUE));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

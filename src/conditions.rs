@@ -927,6 +927,7 @@ pub(super) fn usage(steps: &[Step], len: usize) -> Vec<usize> {
 }
 
 pub(super) fn choose_mask(s: &mut Step, id: i32) {
+    s.detach_surface();
     s.mask = id;
     if id < 0 {
         s.invert = false;
@@ -936,10 +937,22 @@ pub(super) fn choose_mask(s: &mut Step, id: i32) {
     }
 }
 
-pub(super) fn mask_picker(ui: &mut Ui, s: &mut Step, masks: &[Mask], die: &Die, usage: &[usize]) {
+pub(super) fn mask_picker(
+    ui: &mut Ui,
+    s: &mut Step,
+    list: &Materials,
+    masks: &[Mask],
+    die: &Die,
+    usage: &[usize],
+) {
     ui.horizontal(|ui| {
         ui.label(sub("마스크"));
-        if s.mask >= 0 {
+        if s.follows() {
+            ui.checkbox(&mut s.invert, "반전");
+            if ui.link("연동 해제").clicked() {
+                choose_mask(s, -1);
+            }
+        } else if s.mask >= 0 {
             ui.checkbox(&mut s.invert, "반전");
             let count = usage[s.mask as usize];
             if count > 0 {
@@ -949,6 +962,32 @@ pub(super) fn mask_picker(ui: &mut Ui, s: &mut Step, masks: &[Mask], die: &Die, 
             }
         }
     });
+    if s.follows() {
+        let mut mat = s.param("followMat", 1.) as u8;
+        ui.horizontal(|ui| {
+            ui.label(sub("하부 연동").color(BLUE));
+            material_picker(ui, list, &mut mat, false, false, 0);
+        });
+        s.params.insert("followMat".into(), mat as f32);
+        ui.horizontal(|ui| {
+            let mut plane = s.params.contains_key("followZ");
+            ui.selectable_value(&mut plane, false, "표면");
+            ui.selectable_value(&mut plane, true, "XY");
+            if plane {
+                let z = s.params.entry("followZ".into()).or_default();
+                ui.add(
+                    DragValue::new(z)
+                        .speed(die.axes()[2])
+                        .range(0.0..=29999.9)
+                        .suffix(" nm"),
+                );
+            } else {
+                s.params.remove("followZ");
+            }
+        });
+        ui.label(sub("직전 구조의 해당 재료 영역을 자동으로 따라갑니다."));
+        return;
+    }
     let id = ui.make_persistent_id("mask-choice");
     let name = masks
         .get(s.mask as usize)
@@ -1004,6 +1043,12 @@ pub(super) fn mask_picker(ui: &mut Ui, s: &mut Step, masks: &[Mask], die: &Die, 
             let q = quick::normalize(&query);
             ui.data_mut(|d| d.insert_temp(id, query));
             let mut chosen = None;
+            if s.op!="expose"&&ui.selectable_label(false,"하부 재료에 자동 연동…").on_hover_text("직전 표면이나 XY 단면을 매번 다시 읽습니다. 현재 마스크 위치 보정은 해제됩니다.").clicked(){
+                choose_mask(s,-1);
+                s.params.insert("followMat".into(),s.mat as f32);
+                ui.memory_mut(|m|m.close_popup());
+                return;
+            }
             if ui.selectable_label(s.mask < 0, "전체 영역").clicked() {
                 chosen = Some(-1);
             }

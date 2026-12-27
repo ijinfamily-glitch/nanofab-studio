@@ -25,7 +25,7 @@ impl Outcome {
                 let mut thin = 0;
                 let mut count = 0;
                 let threshold = s.param("minPrNm", 0.);
-                let active = crate::engine::pattern(p, s);
+                let active = crate::engine::pattern_at(p, s, old);
                 let lengths: Vec<_> = v
                     .stacks
                     .iter()
@@ -78,7 +78,7 @@ impl Outcome {
             }
             "recess" if s.params.contains_key("referenceMat") => {
                 if let Ok(planes) = crate::engine::reference_planes(old, s) {
-                    let active = crate::engine::pattern(p, s);
+                    let active = crate::engine::pattern_at(p, s, old);
                     let (mut missing, mut valid) = (0, 0);
                     for (i, (_, z)) in planes.into_iter().enumerate() {
                         let before = &old.stacks[old.ids[i] as usize];
@@ -109,7 +109,7 @@ impl Outcome {
                 let seed = s.param("seedMat", 0.) as u8;
                 if s.op == "metal" && seed != 0 {
                     let barrier = s.param("barrierMat", 0.) as u8;
-                    let mask = crate::engine::pattern(p, s);
+                    let mask = crate::engine::pattern_at(p, s, old);
                     let top = old.height();
                     let (mut unseeded, mut missing, mut tested) = (0, 0, 0);
                     for (i, &id) in old.ids.iter().enumerate() {
@@ -147,11 +147,11 @@ impl Outcome {
                     .find_map(|(i, &id)| residual[id as usize].map(|z| xyz(i, z)));
                 out.text = format!("남은 희생막 {:.3} nm³", volume(v.stats()[s.mat as usize]));
                 if s.param("undercut", 0.) == 1. {
-                    out.openings = reach(&crate::engine::pattern(p, s), old, v, s.mat);
+                    out.openings = reach(&crate::engine::pattern_at(p, s, old), old, v, s.mat);
                 }
             }
             "etch" | "hole" | "multi" | "develop" | "cmp" => {
-                let mask = crate::engine::pattern(p, s);
+                let mask = crate::engine::pattern_at(p, s, old);
                 if matches!(s.op.as_str(), "etch" | "hole" | "multi") {
                     out.apertures = apertures::Apertures::measure(p, idx, old, v, &mask);
                 }

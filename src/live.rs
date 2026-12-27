@@ -17,7 +17,7 @@ impl Effect {
         let mut high = 0;
         let s = &p.steps[i];
         if matches!(s.op.as_str(), "fill" | "cmp") {
-            let mask = crate::engine::pattern(p, s);
+            let mask = crate::engine::pattern_at(p, s, &previous);
             for (k, &id) in previous.ids.iter().enumerate() {
                 if mask.is_empty() || mask[k] {
                     let z = previous.stacks[id as usize].len();
@@ -61,6 +61,82 @@ impl Effect {
             None => hint.into(),
         }
     }
+}
+
+// Keep both comparisons on the original physical grid. A moving selection
+// advances the preview in tiles so a one-cell drag does not evict the cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Window {
+    base: [usize; 4],
+    edit: [usize; 4],
+}
+fn window(d: &Die, center: Option<Pos2>, span: usize) -> [usize; 4] {
+    let mut roi = [0; 4];
+    for (k, n) in [d.w, d.d].into_iter().enumerate() {
+        let width = n.min(span);
+        let c = center
+            .map_or(n / 2, |q| {
+                ((q[k] - d.offset(k)) / d.axes()[k]).floor() as usize
+            })
+            .min(n - 1);
+        let tile = span / 4;
+        roi[k] = (c / tile * tile + tile / 2)
+            .saturating_sub(width / 2)
+            .min(n - width);
+        roi[k + 2] = width;
+    }
+    roi
+}
+fn crop(p: &Project, r: [usize; 4]) -> Result<Project, String> {
+    let mut q = p.region_xyz(r, p.die.axes())?;
+    for (k, &start) in r.iter().take(2).enumerate() {
+        q.die.origin[k] = p.die.origin[k] + (start * crate::grid::ticks(p.die.axes()[k])) as i64;
+    }
+    q.version = q.die.format_version();
+    if !affordable(&q) {
+        return Err("부분 미리보기 한도 초과 · 관심 영역을 줄이세요".into());
+    }
+    Ok(q)
+}
+fn preview_window(
+    p: &Project,
+    source: &Project,
+    center: Option<Pos2>,
+    local: bool,
+    step: usize,
+) -> Option<Window> {
+    let d = &p.die;
+    if !local && affordable(p) && affordable(source) {
+        return None;
+    }
+    let span = if p.estimate().mib >= 1536. { 128 } else { 256 };
+    let center = center.or_else(|| {
+        let m = p.steps[..=step]
+            .iter()
+            .rev()
+            .find_map(|s| p.masks.get(s.mask as usize))?;
+        let (x, y) = if let Some(&[x, y, _]) = m.circles.first() {
+            (x, y)
+        } else {
+            let &[l, b, r, t] = m.rects.first()?;
+            ((l + r) as f32 / 2., (b + t) as f32 / 2.)
+        };
+        Some(pos2(d.offset(0) + x * d.unit, d.offset(1) + y * d.unit))
+    });
+    let edit = window(d, center, span);
+    // Always align the old window to the new window's centre after XY growth.
+    let point = pos2(
+        d.offset(0) + (edit[0] + edit[2] / 2) as f32 * d.axes()[0],
+        d.offset(1) + (edit[1] + edit[3] / 2) as f32 * d.axes()[1],
+    );
+    let mut base = window(&source.die, Some(point), span);
+    for k in 0..2 {
+        let delta = (d.origin[k] - source.die.origin[k]) / crate::grid::ticks(d.axes()[k]) as i64;
+        base[k] = (edit[k] as i64 + delta)
+            .clamp(0, ([source.die.w, source.die.d][k] - base[k + 2]) as i64)
+            as usize;
+    }
+    Some(Window { edit, base })
 }
 
 struct Simulation {
@@ -139,6 +215,8 @@ impl Snapshot {
 }
 #[derive(Clone)]
 struct PreviewResult {
+    note: String,
+    exposed: Vec<u8>,
     camera: Camera,
     draft: Snapshot,
     original: Option<Snapshot>,
@@ -146,7 +224,7 @@ struct PreviewResult {
     label: String,
 }
 enum Job {
-    Simulate(Arc<Project>, usize, bool),
+    Simulate(Arc<Project>, usize, bool, Option<Window>),
     Rotate(PreviewResult),
 }
 type Input = (u64, Job, Camera);
@@ -158,7 +236,8 @@ struct Worker {
 }
 impl Worker {
     fn new(ctx: Context, source: &Project, end: usize, follow: Option<usize>) -> Self {
-        let mut source = Some(source.clone());
+        let source = source.clone();
+        let mut original_window = None;
         let (tx, inbox) = mpsc::sync_channel::<Input>(1);
         let (out, rx) = mpsc::sync_channel(1);
         let ticket: crate::runtime::Ticket = Default::default();
@@ -170,8 +249,8 @@ impl Worker {
             while let Ok((n, job, camera)) = inbox.recv() {
                 crate::runtime::begin(signal.clone(), n);
                 let result = (|| {
-                    let (p, i, fast) = match job {
-                        Job::Simulate(p, i, fast) => (p, i, fast),
+                    let (p, i, fast, roi) = match job {
+                        Job::Simulate(p, i, fast, roi) => (p, i, fast, roi),
                         Job::Rotate(mut result) => {
                             // Reuse both simulated volumes when only the camera moved.
                             let render = |snap: &Snapshot| -> Result<Snapshot, String> {
@@ -188,12 +267,27 @@ impl Worker {
                     };
                     // The project behind an open mask dialog is immutable. Render
                     // its baseline only once, even if several earlier steps share the mask.
-                    if let Some(base) = &source {
+                    let cropped;
+                    let p = if let Some(w) = roi {
+                        cropped = crop(&p, w.edit)?;
+                        &cropped
+                    } else {
+                        p.as_ref()
+                    };
+                    let base_rect = roi.map(|w| w.base);
+                    if original.is_none() || base_rect != original_window {
+                        let base_roi;
+                        let base = if let Some(rect) = base_rect {
+                            base_roi = crop(&source, rect)?;
+                            &base_roi
+                        } else {
+                            &source
+                        };
                         let v = engine.run(base, end)?;
                         let im = render_volume(&v, Some(camera))?;
                         original = Some(Snapshot::new(&ctx, v, im));
                         original_camera = camera;
-                        source = None;
+                        original_window = base_rect;
                     } else if original_camera != camera {
                         if let Some(snap) = original.as_mut() {
                             let im = render_volume(&snap.volume, Some(camera))?;
@@ -204,8 +298,8 @@ impl Worker {
                     let sim = if let Some(edit) = follow {
                         // The underlay is the state before the edited operation. The last
                         // operation's incremental effect says nothing about this edit.
-                        let previous = engine.run(&p, edit.saturating_sub(1))?;
-                        let volume = engine.run(&p, i)?;
+                        let previous = engine.run(p, edit.saturating_sub(1))?;
+                        let volume = engine.run(p, i)?;
                         let image = render_preview(&volume, Some(camera), fast)?;
                         Simulation {
                             previous,
@@ -214,9 +308,74 @@ impl Worker {
                             label: "최종 구조".into(),
                         }
                     } else {
-                        image(&p, i, &mut engine, Some(camera), fast)?
+                        image(p, i, &mut engine, Some(camera), fast)?
                     };
+                    let mut exposed = vec![];
+                    let mut note = String::new();
+                    if !fast {
+                        if follow.is_some() {
+                            if let Some(old) = &original {
+                                let prior = &old.volume;
+                                if prior.origin == sim.volume.origin
+                                    && prior.w == sim.volume.w
+                                    && prior.d == sim.volume.d
+                                {
+                                    let mut same = vec![None; prior.stacks.len()];
+                                    let n = prior
+                                        .ids
+                                        .iter()
+                                        .zip(&sim.volume.ids)
+                                        .filter(|&(&a, &b)| {
+                                            let slot = &mut same[a as usize];
+                                            if slot.is_none_or(|(id, _)| id != b) {
+                                                *slot = Some((
+                                                    b,
+                                                    prior.stacks[a as usize]
+                                                        != sim.volume.stacks[b as usize],
+                                                ));
+                                            }
+                                            slot.unwrap().1
+                                        })
+                                        .count();
+                                    note = format!("편집 전 대비  ·  XY {n}칸 변경");
+                                }
+                            }
+                        } else {
+                            let s = &p.steps[i];
+                            if matches!(
+                                s.op.as_str(),
+                                "etch" | "wet" | "strip" | "lateral" | "recess"
+                            ) {
+                                let mut count = [0usize; MATERIAL_CAP];
+                                for &id in &sim.previous.ids {
+                                    if let Some(&m) = sim.previous.stacks[id as usize].last() {
+                                        count[m as usize] += 1;
+                                    }
+                                }
+                                exposed = (1..p.materials.len() as u8)
+                                    .filter(|&m| m != 14 && count[m as usize] > 0)
+                                    .collect();
+                                exposed.sort_by_key(|&m| std::cmp::Reverse(count[m as usize]));
+                            }
+                            if !s.off && sim.volume.ids.len() <= 120_000 {
+                                let report =
+                                    outcome::Outcome::measure(p, i, &sim.previous, &sim.volume);
+                                if report.site.is_some()
+                                    || matches!(s.op.as_str(), "etch" | "multi" | "hole" | "cmp")
+                                {
+                                    note = report.text.replace('\n', " · ");
+                                }
+                            }
+                            if s.follows()
+                                && !crate::engine::pattern_at(p, s, &sim.previous).contains(&true)
+                            {
+                                note = "연동 영역 없음 · 재료와 높이를 확인하세요".into();
+                            }
+                        }
+                    }
                     Ok(PreviewResult {
+                        note,
+                        exposed,
                         camera,
                         draft: Snapshot::new(&ctx, sim.volume, sim.image),
                         original: original.clone(),
@@ -243,6 +402,8 @@ impl Drop for Worker {
 
 #[derive(Default)]
 pub(super) struct Preview {
+    pub local: bool,
+    window: Option<Window>,
     worker: Option<Worker>,
     last: Option<(Arc<Project>, usize)>,
     due: Option<Instant>,
@@ -264,11 +425,25 @@ impl Preview {
         draft: Result<Project, String>,
         source: &Project,
         end: usize,
+        center: Option<Pos2>,
     ) {
         let drag = ctx.input(|i| i.pointer.primary_down());
         if self.fast && !drag {
             self.last = None;
             self.fast = false;
+        }
+        let roi = draft
+            .as_ref()
+            .ok()
+            .and_then(|p| preview_window(p, source, center, self.local, step));
+        if roi != self.window {
+            self.window = roi;
+            self.updating = false;
+            self.last = None;
+            self.section.manual = None;
+            self.section.cache = None;
+            self.before = None;
+            self.output = None;
         }
         let p = match draft {
             Ok(p)
@@ -279,14 +454,13 @@ impl Preview {
             {
                 None
             }
-            Ok(p) if affordable(&p) => Some(p),
-            result => {
+            Ok(p) => Some(p),
+            Err(error) => {
                 *self = Self {
                     follow: self.follow,
+                    local: self.local,
                     before: self.before.take(),
-                    error: result
-                        .err()
-                        .unwrap_or_else(|| "대형 구조 · 적용 후 3D 확인".into()),
+                    error,
                     ..Default::default()
                 };
                 return;
@@ -353,7 +527,11 @@ impl Preview {
                 ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
             } else if let Some((p, i)) = &self.last {
                 if w.tx
-                    .try_send((id, Job::Simulate(p.clone(), *i, self.fast), self.camera))
+                    .try_send((
+                        id,
+                        Job::Simulate(p.clone(), *i, self.fast, self.window),
+                        self.camera,
+                    ))
                     .is_ok()
                 {
                     self.due = None;
@@ -431,6 +609,12 @@ fn section_image(now: &Volume, old: &Volume, cut: Slice, mode: usize) -> ColorIm
 }
 
 impl Preview {
+    pub fn exposed(&self) -> &[u8] {
+        self.output.as_ref().map_or(&[], |v| v.exposed.as_slice())
+    }
+    pub fn local_only(&self) -> bool {
+        self.window.is_some()
+    }
     pub fn guide(&self) -> Option<(usize, f32)> {
         self.section.guide
     }
@@ -443,17 +627,25 @@ impl Preview {
         center: Option<Pos2>,
         inserting: bool,
     ) {
-        let previous = inserting || (self.follow.is_none() && source.steps[step].mask < 0);
+        let previous = inserting
+            || (self.follow.is_none()
+                && source.steps[step].mask < 0
+                && !source.steps[step].follows());
         let end = if previous {
             step.saturating_sub(1)
         } else {
             step
         };
-        self.update(ui.ctx(), step, draft, source, end);
+        self.update(ui.ctx(), step, draft, source, end, center);
         let width = ui.available_width();
         ui.spacing_mut().item_spacing = vec2(5., 5.);
         ui.horizontal(|ui| {
-            ui.label(title(format!("구조 미리보기  ·  {}단계", step + 1)));
+            let header = if let Some(w) = self.window {
+                format!("부분 {}×{}칸  ·  {}단계", w.edit[2], w.edit[3], step+1)
+            } else {
+                format!("구조 미리보기  ·  {}단계",step+1)
+            };
+            ui.label(title(header)).on_hover_text("부분 미리보기는 선택 주변을 원본 격자로 계산합니다. 경계와 패턴 밀도의 영향은 전체 적용 후 확인하세요.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let state = if !inserting && source.steps[step].off {
                     "비활성"
@@ -488,6 +680,10 @@ impl Preview {
             &mut panel.mode,
             (width - 6.) / 3.,
         );
+        if !out.note.is_empty() && panel.mode != 1 {
+            ui.add(Label::new(sub(&out.note).color(BLUE)).truncate())
+                .on_hover_text(&out.note);
+        }
         let shown = if panel.mode == 1 {
             original
         } else {
@@ -720,6 +916,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_nand_keeps_channel_and_physical_grid() {
+        let p = example(5);
+        let w = preview_window(&p, &p, Some(pos2(384., 384.)), false, 2).unwrap();
+        assert_eq!(w.edit, w.base);
+        let q = crop(&p, w.edit).unwrap();
+        assert!(affordable(&q));
+        assert_eq!(q.die.axes(), p.die.axes());
+        assert_eq!(q.die.offset(0), w.edit[0] as f32);
+        let v = Engine::default().run(&q, 2).unwrap();
+        assert!(v.col(384 - w.edit[0], 384 - w.edit[1]).len() < v.height());
+    }
+    #[test]
     fn effective_mask_agrees_with_simulation_and_inverse() {
         let p = example(0);
         let mut s = p.steps[3].clone();
@@ -831,7 +1039,7 @@ mod tests {
             .tx
             .send((
                 0,
-                Job::Simulate(Arc::new(draft), 2, true),
+                Job::Simulate(Arc::new(draft), 2, true, None),
                 Camera::default(),
             ))
             .unwrap();
