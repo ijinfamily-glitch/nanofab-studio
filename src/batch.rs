@@ -9,6 +9,7 @@ pub(super) struct Batch {
     recipe: String,
     count: usize,
     sheet: String,
+    table: Option<Project>,
     error: String,
 }
 fn group(s: &Step) -> &str {
@@ -112,6 +113,147 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
     }
     Ok(result)
 }
+
+fn process_table(ui: &mut Ui, p: &mut Project, h: f32) {
+    let z = p.die.axes()[2];
+    let w = (ui.available_width() - 634.).clamp(100., 270.);
+    ui.spacing_mut().item_spacing = vec2(6., 5.);
+    let widths = [40., w, 106., 100., 104., 122., 100.];
+    ui.horizontal(|ui| {
+        for (label, width) in [
+            "사용",
+            "단계 이름",
+            "공정",
+            "재료",
+            "주 조건",
+            "마스크",
+            "정지층",
+        ]
+        .into_iter()
+        .zip(widths)
+        {
+            ui.add_sized([width, 22.], Label::new(sub(label)));
+        }
+    });
+    ScrollArea::vertical()
+        .max_height(h)
+        .auto_shrink([false, false])
+        .show_rows(ui, 32., p.steps.len() - 1, |ui, range| {
+            for k in range {
+                let i = k + 1;
+                let s = &mut p.steps[i];
+                ui.push_id(i, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(32.);
+                        let mut enabled = !s.off;
+                        ui.allocate_ui_with_layout(
+                            vec2(widths[0], 26.),
+                            Layout::centered_and_justified(Direction::LeftToRight),
+                            |ui| {
+                                if ui.checkbox(&mut enabled, "").changed() {
+                                    s.off = !enabled;
+                                }
+                            },
+                        );
+                        ui.add_sized([w, 26.], TextEdit::singleline(&mut s.name).char_limit(50));
+                        ui.add_sized(
+                            [widths[2], 26.],
+                            Label::new(format!("{} {}", i + 1, label(&s.op))).truncate(),
+                        );
+                        let stop = s.param("stopMat", 0.) as u8;
+                        let restricted = matches!(s.op.as_str(), "etch" | "hole");
+                        if fixed_mat(&s.op).is_none() && !matches!(s.op.as_str(), "multi" | "flip")
+                        {
+                            let exclude = if restricted {
+                                stop
+                            } else if s.op == "recess" {
+                                s.param("referenceMat", 0.) as u8
+                            } else {
+                                0
+                            };
+                            conditions::material_picker(
+                                ui,
+                                &p.materials,
+                                &mut s.mat,
+                                false,
+                                false,
+                                exclude,
+                            );
+                        } else {
+                            ui.add_sized(
+                                [100., 26.],
+                                Label::new(
+                                    fixed_mat(&s.op)
+                                        .map_or("—", |m| p.materials.name(m as usize)),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if has_nm(&s.op) || s.op == "multi" {
+                            let c = design::Control::get(s, z);
+                            let mut v = c.value;
+                            if ui
+                                .add_sized(
+                                    [widths[4], 26.],
+                                    DragValue::new(&mut v)
+                                        .speed(c.step)
+                                        .range(c.step..=c.max)
+                                        .suffix(format!(" {}", c.unit)),
+                                )
+                                .changed()
+                            {
+                                c.set(s, v);
+                            }
+                        } else {
+                            ui.add_sized([widths[4], 26.], Label::new("—"));
+                        }
+                        if has_mask(&s.op) {
+                            let mut m = s.mask;
+                            ComboBox::from_id_salt("table-mask")
+                                .width(widths[5])
+                                .truncate()
+                                .selected_text(
+                                    p.masks
+                                        .get(m as usize)
+                                        .map_or("전체 영역", |v| v.name.as_str()),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut m, -1, "전체 영역");
+                                    for (idx, mask) in p.masks.iter().enumerate() {
+                                        ui.selectable_value(&mut m, idx as i32, &mask.name);
+                                    }
+                                });
+                            if m != s.mask {
+                                conditions::choose_mask(s, m);
+                            }
+                        } else {
+                            ui.add_sized([widths[5], 26.], Label::new("—"));
+                        }
+                        if restricted || matches!(s.op.as_str(), "cmp" | "multi") {
+                            let mut id = stop;
+                            conditions::material_picker(
+                                ui,
+                                &p.materials,
+                                &mut id,
+                                false,
+                                true,
+                                if restricted { s.mat } else { 0 },
+                            );
+                            if id != stop {
+                                if id == 0 {
+                                    s.params.remove("stopMat");
+                                } else {
+                                    s.params.insert("stopMat".into(), id as f32);
+                                }
+                            }
+                        } else {
+                            ui.add_sized([widths[6], 26.], Label::new("—"));
+                        }
+                    });
+                });
+            }
+        });
+}
 impl Studio {
     pub(super) fn batch_click(&mut self, i: usize, m: Modifiers) {
         if m.shift {
@@ -149,9 +291,47 @@ impl Studio {
         }
         self.play = None;
         let modal = Modal::new("batch".into()).show(ctx, |ui| {
-            self.batch_contents(ui);
+            if let Some(mut draft) = self.batch.table.take() {
+                ui.set_width((ctx.screen_rect().width() - 82.).clamp(800., 910.));
+                ui.label(title("공정 표 편집"));
+                ui.label(sub(
+                    "단위를 확인하세요. 모든 변경 사항은 적용할 때 함께 저장됩니다.",
+                ));
+                let h = (ctx.screen_rect().height() - 270.).clamp(190., 610.);
+                let rows = draft.steps.len() - 1;
+                process_table(ui, &mut draft, h.min((rows.max(2) * 37 + 8) as f32));
+                if !self.batch.error.is_empty() {
+                    ui.colored_label(Color32::DARK_RED, &self.batch.error);
+                }
+                let mut back = false;
+                ui.horizontal(|ui| {
+                    if button(ui, "표 적용", true).clicked() {
+                        match draft.validate() {
+                            Ok(()) => {
+                                self.p = draft.clone();
+                                self.sequence.moved = true;
+                                self.batch.open = false;
+                                self.batch.error.clear();
+                                back = true;
+                            }
+                            Err(e) => self.batch.error = e,
+                        }
+                    }
+                    if button(ui, "변경 취소", false).clicked() {
+                        back = true;
+                        self.batch.error.clear();
+                    }
+                });
+                if !back {
+                    self.batch.table = Some(draft);
+                }
+            } else {
+                self.batch_contents(ui);
+            }
         });
         if modal.should_close() {
+            self.batch.table = None;
+            self.batch.error.clear();
             self.batch.open = false;
         }
     }
@@ -169,6 +349,10 @@ impl Studio {
         ui.label(sub(
             "목록에서 Ctrl 클릭으로 여러 단계, Shift 클릭으로 범위를 선택하세요.",
         ));
+        if button(ui, "전체 공정을 표에서 편집", true).clicked() {
+            self.batch.table = Some(self.p.clone());
+            self.batch.error.clear();
+        }
         let steps: Vec<_> = selected.iter().map(|&i| self.p.steps[i].clone()).collect();
         if !steps.is_empty() {
             ui.label(sub(steps

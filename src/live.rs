@@ -157,8 +157,8 @@ struct Worker {
     ticket: crate::runtime::Ticket,
 }
 impl Worker {
-    fn new(ctx: Context, source: Option<&Project>) -> Self {
-        let mut source = source.cloned();
+    fn new(ctx: Context, source: &Project, end: usize, follow: Option<usize>) -> Self {
+        let mut source = Some(source.clone());
         let (tx, inbox) = mpsc::sync_channel::<Input>(1);
         let (out, rx) = mpsc::sync_channel(1);
         let ticket: crate::runtime::Ticket = Default::default();
@@ -189,11 +189,6 @@ impl Worker {
                     // The project behind an open mask dialog is immutable. Render
                     // its baseline only once, even if several earlier steps share the mask.
                     if let Some(base) = &source {
-                        let end = if base.steps[i].mask < 0 {
-                            i.saturating_sub(1)
-                        } else {
-                            i
-                        };
                         let v = engine.run(base, end)?;
                         let im = render_volume(&v, Some(camera))?;
                         original = Some(Snapshot::new(&ctx, v, im));
@@ -206,13 +201,21 @@ impl Worker {
                             original_camera = camera;
                         }
                     }
-                    let sim = image(
-                        &p,
-                        i,
-                        &mut engine,
-                        original.is_some().then_some(camera),
-                        fast,
-                    )?;
+                    let sim = if let Some(edit) = follow {
+                        // The underlay is the state before the edited operation. The last
+                        // operation's incremental effect says nothing about this edit.
+                        let previous = engine.run(&p, edit.saturating_sub(1))?;
+                        let volume = engine.run(&p, i)?;
+                        let image = render_preview(&volume, Some(camera), fast)?;
+                        Simulation {
+                            previous,
+                            volume,
+                            image,
+                            label: "최종 구조".into(),
+                        }
+                    } else {
+                        image(&p, i, &mut engine, Some(camera), fast)?
+                    };
                     Ok(PreviewResult {
                         camera,
                         draft: Snapshot::new(&ctx, sim.volume, sim.image),
@@ -249,6 +252,7 @@ pub(super) struct Preview {
     rotating: bool,
     camera: Camera,
     section: SectionView,
+    pub follow: Option<usize>,
     pub before: Option<Arc<Volume>>,
     error: String,
 }
@@ -258,9 +262,10 @@ impl Preview {
         ctx: &Context,
         step: usize,
         draft: Result<Project, String>,
-        source: Option<&Project>,
+        source: &Project,
+        end: usize,
     ) {
-        let drag = source.is_some() && ctx.input(|i| i.pointer.primary_down());
+        let drag = ctx.input(|i| i.pointer.primary_down());
         if self.fast && !drag {
             self.last = None;
             self.fast = false;
@@ -277,6 +282,8 @@ impl Preview {
             Ok(p) if affordable(&p) => Some(p),
             result => {
                 *self = Self {
+                    follow: self.follow,
+                    before: self.before.take(),
                     error: result
                         .err()
                         .unwrap_or_else(|| "대형 구조 · 적용 후 3D 확인".into()),
@@ -287,7 +294,7 @@ impl Preview {
         };
         let w = self
             .worker
-            .get_or_insert_with(|| Worker::new(ctx.clone(), source));
+            .get_or_insert_with(|| Worker::new(ctx.clone(), source, end, self.follow));
         // Finish the in-flight draft during continuous mouse motion. On
         // release invalidate it and request a full-size render immediately.
         let defer = drag && self.updating && self.due.is_none() && p.is_some();
@@ -305,15 +312,9 @@ impl Preview {
                             .as_ref()
                             .is_some_and(|(p, _)| p.die.w * p.die.d <= 120_000)
                         {
-                            if source.is_some() {
-                                24
-                            } else {
-                                40
-                            }
-                        } else if source.is_some() {
-                            64
+                            24
                         } else {
-                            100
+                            64
                         },
                     ),
             );
@@ -323,9 +324,7 @@ impl Preview {
             self.rotating = false;
             w.ticket.fetch_add(1, Ordering::Relaxed);
             self.updating = true;
-            if source.is_none() {
-                self.output = None;
-            }
+
             // Keep the previous surface available to snap against during a drag.
             self.error.clear();
         }
@@ -373,57 +372,6 @@ impl Preview {
                     ctx.request_repaint_after(Duration::from_millis(16));
                 }
             }
-        }
-    }
-    pub fn ui(
-        &mut self,
-        ui: &mut Ui,
-        step: usize,
-        draft: impl FnOnce() -> Result<Project, String>,
-    ) {
-        self.update(ui.ctx(), step, draft(), None);
-        ui.separator();
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 130.), Sense::hover());
-        let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-        p.rect_filled(r, 9, SOFT);
-        txt(
-            &p,
-            r.left_top() + vec2(9., 7.),
-            Align2::LEFT_TOP,
-            format!("3D  ·  {}단계", step + 1),
-            11.,
-            true,
-            INK,
-        );
-        if let Some(out) = &self.output {
-            let (t, status) = (&out.draft.texture, &out.label);
-            let size = vec2(500., 230.) * ((r.width() - 8.) / 500.).min(102. / 230.);
-            p.image(
-                t.id(),
-                Rect::from_center_size(r.center() + vec2(0., 10.), size),
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                WHITE,
-            );
-            txt(
-                &p,
-                r.right_top() + vec2(-7., 7.),
-                Align2::RIGHT_TOP,
-                status,
-                11.,
-                false,
-                if status.contains("변화 없음") {
-                    Color32::DARK_RED
-                } else {
-                    MUTED
-                },
-            );
-        } else {
-            let msg = if self.error.is_empty() {
-                "미리보기 계산 중…"
-            } else {
-                &self.error
-            };
-            ui.put(r.shrink2(vec2(10., 26.)), Label::new(sub(msg)).wrap());
         }
     }
 }
@@ -493,14 +441,21 @@ impl Preview {
         step: usize,
         draft: Result<Project, String>,
         center: Option<Pos2>,
+        inserting: bool,
     ) {
-        self.update(ui.ctx(), step, draft, Some(source));
+        let previous = inserting || (self.follow.is_none() && source.steps[step].mask < 0);
+        let end = if previous {
+            step.saturating_sub(1)
+        } else {
+            step
+        };
+        self.update(ui.ctx(), step, draft, source, end);
         let width = ui.available_width();
         ui.spacing_mut().item_spacing = vec2(5., 5.);
         ui.horizontal(|ui| {
             ui.label(title(format!("구조 미리보기  ·  {}단계", step + 1)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let state = if source.steps[step].off {
+                let state = if !inserting && source.steps[step].off {
                     "비활성"
                 } else if self.updating {
                     "계산 중…"
@@ -521,7 +476,7 @@ impl Preview {
             return;
         };
         let original = out.original.as_ref().unwrap();
-        let before = if source.steps[step].mask < 0 {
+        let before = if previous {
             "직전 공정"
         } else {
             "편집 전"
@@ -578,8 +533,10 @@ impl Preview {
             Align2::LEFT_TOP,
             if panel.mode == 1 {
                 format!("3D  ·  {before}")
+            } else if out.label.starts_with("높이") {
+                "3D  ·  편집 결과".to_owned()
             } else {
-                "3D  ·  편집 결과".into()
+                format!("3D  ·  {}", out.label)
             },
             12.,
             true,
@@ -660,7 +617,7 @@ impl Preview {
             ));
         }
         let (box_rect, _) = ui.allocate_exact_size(
-            vec2(width, (ui.available_height() - 25.).max(32.)),
+            vec2(width, (ui.available_height() - 34.).max(32.)),
             Sense::hover(),
         );
         let inner = box_rect.shrink(8.);
@@ -862,6 +819,34 @@ mod tests {
         assert!(effect.label().contains("연마 후 65 nm"));
     }
 
+    #[test]
+    fn final_preview_preserves_the_edited_steps_underlay_even_if_the_last_step_is_idle() {
+        let mut source = example(0);
+        source.steps.truncate(3);
+        source.steps[2].off = true;
+        let mut draft = source.clone();
+        draft.steps[1].nm = 30.;
+        let worker = Worker::new(Context::default(), &source, 2, Some(1));
+        worker
+            .tx
+            .send((
+                0,
+                Job::Simulate(Arc::new(draft), 2, true),
+                Camera::default(),
+            ))
+            .unwrap();
+        let out = worker
+            .rx
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(out.label, "최종 구조");
+        let height = |v: &Volume| v.coordinate(2, v.height());
+        assert_eq!(height(&out.previous), 65.);
+        assert_eq!(height(&out.draft.volume), 95.);
+        assert_eq!(height(&out.original.unwrap().volume), 82.5);
+    }
     #[test]
     fn preview_uses_real_process_and_limits_background_work() {
         let p = example(0);

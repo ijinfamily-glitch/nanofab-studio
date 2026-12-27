@@ -5,7 +5,7 @@ mod physics_controls;
 fn material(ui: &mut Ui, list: &Materials, mat: &mut u8, base: bool) {
     material_picker(ui, list, mat, base, false, 0);
 }
-fn material_picker(
+pub(super) fn material_picker(
     ui: &mut Ui,
     list: &Materials,
     mat: &mut u8,

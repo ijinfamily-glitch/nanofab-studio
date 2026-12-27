@@ -1,4 +1,6 @@
 use super::*;
+#[path = "layout_tools.rs"]
+mod layout_tools;
 #[path = "mask_ops.rs"]
 mod ops;
 use crate::outline::Outline;
@@ -211,7 +213,18 @@ impl Drawing {
         self.items.extend(items);
         Ok(())
     }
+    #[cfg(test)]
     fn array(&mut self, cols: usize, rows: usize, pitch: Vec2, d: &Die) -> Result<(), String> {
+        self.array_shifted(cols, rows, pitch, 0., d)
+    }
+    fn array_shifted(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        pitch: Vec2,
+        offset: f32,
+        d: &Die,
+    ) -> Result<(), String> {
         if cols * rows <= 1 || (cols > 1 && pitch.x == 0.) || (rows > 1 && pitch.y == 0.) {
             return Err("개수와 피치를 확인하세요".into());
         }
@@ -226,7 +239,7 @@ impl Drawing {
                 if x == 0 && y == 0 {
                     continue;
                 }
-                let delta = vec2(x as f32, y as f32) * pitch;
+                let delta = vec2(x as f32, y as f32) * pitch + vec2((y % 2) as f32 * offset, 0.);
                 for &i in &original {
                     let mut a = self.items[i].clone();
                     a.translate(delta);
@@ -235,7 +248,7 @@ impl Drawing {
             }
         }
         self.insert(copies, d)?;
-        self.record(&original, cols, rows, pitch);
+        self.record(&original, cols, rows, pitch, offset);
         self.selected.extend(original);
         Ok(())
     }
@@ -265,6 +278,7 @@ enum Gesture {
     Marquee(Pos2, bool),
 }
 pub(super) struct Editor {
+    tools: layout_tools::LayoutTools,
     options: ops::Options,
     auto: bool,
     frame: Option<Rect>,
@@ -317,6 +331,7 @@ impl Editor {
         let layout = p.die.layout();
         let pitch = vec2((layout.w / 6).max(1) as f32, (layout.d / 5).max(1) as f32);
         Self {
+            tools: layout_tools::LayoutTools::new(layout.unit),
             options: Default::default(),
             auto: p.die.auto,
             frame: None,
@@ -376,7 +391,25 @@ impl Editor {
             cells(r.max.y - d.d as f32, sy),
         ]
     }
-    fn commit(&self, p: &Project, step: usize) -> Result<Project, String> {
+    fn proposed(&self, d: &Die) -> Result<Drawing, String> {
+        let mut a = self.drawing.clone();
+        a.array_shifted(self.cols, self.rows, self.pitch, self.tools.offset, d)?;
+        Ok(a)
+    }
+    fn commit(&mut self, p: &Project, step: usize) -> Result<Project, String> {
+        if self.preview {
+            let mut d = p.die.layout();
+            d.auto = self.auto;
+            let a = self.proposed(&d)?;
+            let original = std::mem::replace(&mut self.drawing, a);
+            let result = self.committed(p, step);
+            self.drawing = original;
+            result
+        } else {
+            self.committed(p, step)
+        }
+    }
+    fn committed(&self, p: &Project, step: usize) -> Result<Project, String> {
         let mut next = p.clone();
         next.set_auto(self.auto);
         let padding = if self.auto { self.padding(p) } else { [0; 4] };
@@ -399,6 +432,9 @@ impl Editor {
             } else {
                 m.shift([offset.x as usize, offset.y as usize]);
             }
+        }
+        if let Some(s) = &self.tools.process {
+            next.steps[step] = s.clone();
         }
         next.steps[step].mask = self.index as i32;
         next.validate()?;
@@ -441,6 +477,8 @@ impl Editor {
             ),
         );
         self.index = i;
+        self.preview = false;
+        self.tools.last = None;
         (self.drawing, self.undo, self.redo) = self
             .options
             .saved
@@ -654,6 +692,20 @@ fn paint_item(p: &Painter, item: &Item, map: Map, selected: bool, ghost: bool) {
             Color32::from_rgb(29, 108, 220),
         )
     };
+    paint_tinted(
+        p,
+        item,
+        map,
+        selected,
+        fill.gamma_multiply(if ghost { 0.7 } else { 0.83 }),
+        edge,
+    );
+}
+fn paint_tinted(p: &Painter, item: &Item, map: Map, selected: bool, fill: Color32, edge: Color32) {
+    let r = map.rect(item.bounds());
+    if !p.clip_rect().intersects(r) {
+        return;
+    }
     let stroke = Stroke::new(if selected { 1.7 } else { 0.8 }, edge);
     match item {
         Item::Box(_) => {
@@ -787,7 +839,11 @@ impl Editor {
                     self.finish_path(d)
                 }
             }
-            _ => (),
+            _ => {
+                if let Some(item) = self.stamp(q, d) {
+                    self.edit(|a| a.insert(vec![item], d));
+                }
+            }
         }
     }
     fn gesture(&mut self, q: Pos2, stop: bool, d: &Die) -> Option<Rect> {
@@ -796,6 +852,12 @@ impl Editor {
             match &action {
                 Gesture::Move(a, before) => {
                     self.drawing = before.clone();
+                    if self.tools.clone_drag {
+                        if let Err(e) = self.drawing.insert(before.chosen(), d) {
+                            self.error = e;
+                            return None;
+                        }
+                    }
                     self.drawing.move_by(q - *a, d);
                     if stop {
                         self.remember(before.clone());
@@ -866,6 +928,9 @@ impl Editor {
             Sense::click_and_drag(),
         );
         let pan = self.tool == Tool::Pan
+            || (ui.input(|i| i.key_down(Key::Space))
+                && self.gesture.is_none()
+                && !ui.ctx().wants_keyboard_input())
             || resp.dragged_by(PointerButton::Secondary)
             || resp.dragged_by(PointerButton::Middle);
         let resp = resp.on_hover_cursor(if pan {
@@ -880,8 +945,12 @@ impl Editor {
         let mut extent = if d.auto { self.extent(d) } else { world };
         if d.auto && self.preview && self.cols * self.rows * self.drawing.selected.len() <= 4096 {
             if let Some(r) = self.drawing.bounds() {
+                let dx = (self.cols - 1) as f32 * self.pitch.x;
+                let shift = if self.rows > 1 { self.tools.offset } else { 0. };
                 extent = extent
-                    .union(r.translate(vec2((self.cols - 1) as f32 * self.pitch.x, 0.)))
+                    .union(r.translate(vec2(shift, 0.)))
+                    .union(r.translate(vec2(dx + shift, 0.)))
+                    .union(r.translate(vec2(dx, 0.)))
                     .union(r.translate(vec2(0., (self.rows - 1) as f32 * self.pitch.y)));
             }
         }
@@ -965,6 +1034,7 @@ impl Editor {
             if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                 let a = map.model(origin);
                 if bounds.contains(a) || self.tool == Tool::Select {
+                    self.tools.clone_drag = ui.input(|i| i.modifiers.alt);
                     self.start_drag(
                         a,
                         if self.tool == Tool::Select {
@@ -978,11 +1048,21 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked() && (bounds.contains(raw) || self.tool == Tool::Select) {
+        if !pan && resp.clicked() && (bounds.contains(raw) || self.tool == Tool::Select) {
             self.click(raw, q, scale, shift, resp.double_clicked(), d);
         }
         if resp.secondary_clicked() {
             self.vertices.pop();
+        }
+        if let Some(Gesture::Move(a, _)) = &self.gesture {
+            if shift {
+                let delta = (q - *a).abs();
+                if delta.x > delta.y {
+                    q.y = a.y
+                } else {
+                    q.x = a.x
+                }
+            }
         }
         let marquee = self.gesture(
             q,
@@ -999,6 +1079,7 @@ impl Editor {
             dp.rect_filled(map.rect(extent), 0, Color32::from_rgb(222, 239, 255));
         }
         dp.rect_filled(die, 0, WHITE);
+        self.underlay(&dp, map, d);
         let grid_rect = if d.auto {
             area.shrink2(vec2(55., 36.))
         } else {
@@ -1084,7 +1165,8 @@ impl Editor {
                     if x + y == 0 {
                         continue;
                     }
-                    let offset = self.pitch * vec2(x as f32, y as f32);
+                    let offset = self.pitch * vec2(x as f32, y as f32)
+                        + vec2((y % 2) as f32 * self.tools.offset, 0.);
                     let next = Map {
                         zero: map.screen(offset.to_pos2()),
                         scale,
@@ -1107,6 +1189,14 @@ impl Editor {
         }
         for (i, item) in self.drawing.items.iter().enumerate() {
             paint_item(&dp, item, map, self.drawing.selected.contains(&i), false);
+        }
+        if self.tools.tab == 4 {
+            self.mark_checks(&dp, map, d);
+        }
+        if resp.hovered() && !pan && self.gesture.is_none() {
+            if let Some(item) = self.stamp(q, d) {
+                paint_tinted(&dp, &item, map, false, BLUE.gamma_multiply(0.16), BLUE);
+            }
         }
         p.rect_stroke(die, 0, Stroke::new(1., LINE), StrokeKind::Outside);
         if let Some(r) = self.drawing.bounds() {
@@ -1257,6 +1347,17 @@ fn nm(ui: &mut Ui, label: &str, v: &mut f32, u: f32, min: f32, max: f32) -> bool
     changed
 }
 impl Editor {
+    fn choose_tool(&mut self, tool: Tool) {
+        if !matches!(tool, Tool::Select | Tool::Pan) {
+            self.tools.tab = 0;
+            self.preview = false;
+        }
+        if self.tool != tool {
+            self.tool = tool;
+            self.vertices.clear();
+            self.error.clear();
+        }
+    }
     fn shortcuts(&mut self, ctx: &Context, d: &Die) {
         if ctx.wants_keyboard_input() || self.gesture.is_some() {
             return;
@@ -1302,8 +1403,7 @@ impl Editor {
                 (Key::H, Tool::Pan),
             ] {
                 if key(k) {
-                    self.tool = t;
-                    self.vertices.clear();
+                    self.choose_tool(t);
                 }
             }
             if key(Key::Enter) && !self.vertices.is_empty() {
@@ -1376,10 +1476,68 @@ impl Editor {
             self.paste(self.clipboard.clone(), d);
         }
     }
+    fn shape_panel(
+        &mut self,
+        ui: &mut Ui,
+        p: &Project,
+        step: usize,
+        d: &Die,
+        action: &mut Outcome,
+    ) {
+        if self.tool == Tool::Wire {
+            ui.horizontal(|ui| {
+                nm(
+                    ui,
+                    "배선 폭 (nm)",
+                    &mut self.wire,
+                    d.unit,
+                    1.,
+                    d.w.max(d.d) as f32,
+                );
+            });
+        }
+        if matches!(self.tool, Tool::Wire | Tool::Polygon) {
+            ui.horizontal(|ui| {
+                if ui.button("그리기 완료").clicked() {
+                    self.finish_path(d)
+                }
+                if ui.button("마지막 점 삭제").clicked() {
+                    self.vertices.pop();
+                }
+            });
+        }
+        if !self.drawing.selected.is_empty() && self.vertices.is_empty() && !self.discard {
+            ui.horizontal(|ui| {
+                for (axis, label) in [(1, "적용 후 XZ"), (0, "적용 후 YZ")] {
+                    if ui
+                        .button(label)
+                        .on_hover_text(
+                            "변경 사항을 적용하고 선택 영역 중심의 단면과 층 정보를 엽니다",
+                        )
+                        .clicked()
+                    {
+                        match self.commit(p, step) {
+                            Ok(next) => {
+                                let cut = self
+                                    .through_selection(&p.die, &next.die)
+                                    .map(|pt| (axis, pt));
+                                *action = Outcome::Apply(Box::new(next), cut);
+                            }
+                            Err(e) => self.error = e,
+                        }
+                    }
+                }
+            });
+            ui.separator();
+        }
+        self.properties(ui, d);
+    }
     fn properties(&mut self, ui: &mut Ui, d: &Die) {
         let u = d.unit;
         let bounds = edit_bounds(d);
+        self.dimensions(ui, d);
         self.ops_panel(ui, d);
+        self.rotate(ui, d);
         let selected = self.drawing.selected.len();
         ui.label(title(format!(
             "선택 {selected}   /   전체 {}",
@@ -1541,10 +1699,21 @@ impl Editor {
             self.paste(self.clipboard.clone(), d)
         }
         ui.separator();
-        ui.label(title("배열 복제"));
+        self.overlay_and_items(ui, d);
+    }
+    fn array_panel(&mut self, ui: &mut Ui, d: &Die) {
+        let selected = self.drawing.selected.len();
+        let u = d.unit;
+        let bounds = edit_bounds(d);
+        ui.label(title(format!("배열 복제  ·  선택 {selected}개")));
+        if selected == 0 {
+            ui.label(sub("도형을 선택한 뒤 배열을 만드세요"));
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(sub("원본 포함 · 피치 nm"));
-            ui.checkbox(&mut self.preview, "미리보기");
+            ui.checkbox(&mut self.preview, "미리보기")
+                .on_hover_text("켜진 동안 상단 적용 버튼은 배열까지 반영합니다");
         });
         ui.horizontal(|ui| {
             ui.label("열");
@@ -1570,6 +1739,7 @@ impl Editor {
                 bounds.height(),
             );
         });
+        self.array_controls(ui, d);
         ui.add_enabled_ui(selected > 0, |ui| {
             if button(
                 ui,
@@ -1579,13 +1749,17 @@ impl Editor {
             .clicked()
             {
                 let (cols, rows, pitch) = (self.cols, self.rows, self.pitch);
-                self.edit(|a| a.array(cols, rows, pitch, d));
+                let offset = self.tools.offset;
+                self.edit(|a| a.array_shifted(cols, rows, pitch, offset, d));
                 self.preview = false;
                 self.tool = Tool::Select;
                 self.vertices.clear();
             }
         });
         ui.separator();
+    }
+    fn overlay_and_items(&mut self, ui: &mut Ui, d: &Die) {
+        let u = d.unit;
         ui.label(title("다른 마스크 겹쳐 보기"));
         ComboBox::from_id_salt("mask-ghost")
             .width(200.)
@@ -1644,6 +1818,23 @@ impl Editor {
         });
     }
     pub(super) fn show(&mut self, ctx: &Context, p: &Project, step: usize) -> Outcome {
+        if self.tools.process.is_none() {
+            self.tools.process = Some(p.steps[step].clone());
+            if let Some((unit, mut shapes)) =
+                ctx.data_mut(|m| m.get_temp::<(f32, Vec<Item>)>("mask-buffer".into()))
+            {
+                let factor = unit / p.die.unit;
+                for shape in &mut shapes {
+                    shape.map(|q| q * factor);
+                    match shape {
+                        Item::Circle(_, r) => *r *= factor,
+                        Item::Path(path) => path.width *= factor,
+                        _ => (),
+                    }
+                }
+                self.clipboard = shapes;
+            }
+        }
         let mut layout = p.die.layout();
         layout.auto = self.auto;
         let d = &layout;
@@ -1667,6 +1858,9 @@ impl Editor {
         }
         Modal::new("mask_edit".into())
             .show(ctx, |ui| self.dialog(ui, p, step, d, size, &mut action));
+        if !matches!(action, Outcome::Editing) && !self.clipboard.is_empty() {
+            ctx.data_mut(|m| m.insert_temp("mask-buffer".into(), (d.unit, self.clipboard.clone())));
+        }
         action
     }
     fn dialog(
@@ -1736,7 +1930,13 @@ impl Editor {
                         .any(|(i, s)| i != step && s.mask == self.index as i32);
                     if button(
                         ui,
-                        if shared {
+                        if self.preview {
+                            if shared {
+                                "배열 공유 적용"
+                            } else {
+                                "배열 포함 적용"
+                            }
+                        } else if shared {
                             "공유 적용"
                         } else {
                             "이 단계에 적용"
@@ -1764,6 +1964,8 @@ impl Editor {
                     }
                     if button(ui, "취소", false).clicked() {
                         if self.auto != p.die.auto
+                            || self.tools.process.as_ref() != Some(&p.steps[step])
+                            || self.index as i32 != p.steps[step].mask
                             || self.masks != p.masks
                             || !self.vertices.is_empty()
                             || self.masks.iter().enumerate().any(|(i, m)| {
@@ -1806,11 +2008,8 @@ impl Editor {
                     )
                     .on_hover_text(tip)
                     .clicked()
-                    && self.tool != tool
                 {
-                    self.tool = tool;
-                    self.vertices.clear();
-                    self.error.clear();
+                    self.choose_tool(tool);
                 }
             }
             ui.separator();
@@ -1853,6 +2052,30 @@ impl Editor {
         let preview_w = (body.width() * 0.285).clamp(244., 410.);
         let canvas = Rect::from_min_max(body.min, body.max - vec2(266. + preview_w, 0.));
         let pending = self.canvas(ui, canvas, d);
+        if self.drawing.selected.is_empty() {
+            self.preview = false;
+        }
+        let selection = self.drawing.bounds();
+        if self.tools.last.map(|r| r.size()) != selection.map(|r| r.size())
+            && !self.preview
+            && self.gesture.is_none()
+        {
+            self.tools.last = selection;
+            if let Some(b) = selection {
+                self.pitch = (b.size() * 1.5)
+                    .ceil()
+                    .max(b.size().ceil() + Vec2::splat(1.));
+                self.tools.offset = 0.;
+                if let Some(Item::Circle(_, r)) = self
+                    .drawing
+                    .selected
+                    .first()
+                    .map(|&i| &self.drawing.items[i])
+                {
+                    self.tools.diameter = 2. * r;
+                }
+            }
+        }
         let preview = Rect::from_min_size(
             canvas.right_top() + vec2(12., 0.),
             vec2(preview_w, body.height()),
@@ -1865,49 +2088,22 @@ impl Editor {
             |ui| {
                 ui.set_clip_rect(sidebar);
                 panel_scroll(ui);
-                ScrollArea::vertical().max_height(sidebar.height())
+                segment(
+                    ui,
+                    &["도형", "배열", "레이어", "공정", "검사"],
+                    &mut self.tools.tab,
+                    47.,
+                );
+                ScrollArea::vertical()
+                    .id_salt(("tab", self.tools.tab))
+                    .max_height(sidebar.height() - 40.)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.tool == Tool::Wire {
-                            ui.horizontal(|ui| {
-                                nm(
-                                    ui,
-                                    "배선 폭 (nm)",
-                                    &mut self.wire,
-                                    d.unit,
-                                    1.,
-                                    d.w.max(d.d) as f32,
-                                );
-                            });
-                        }
-                        if matches!(self.tool, Tool::Wire | Tool::Polygon) {
-                            ui.horizontal(|ui| {
-                                if ui.button("그리기 완료").clicked() {
-                                    self.finish_path(d)
-                                }
-                                if ui.button("마지막 점 삭제").clicked() {
-                                    self.vertices.pop();
-                                }
-                            });
-                        }
-                        if !self.drawing.selected.is_empty() && self.vertices.is_empty() && !self.discard {
-                            ui.horizontal(|ui|{
-                                ui.label(sub("선택 중심"));
-                                for (axis,label) in [(1,"XZ 보기"),(0,"YZ 보기")] {
-                                    if ui.button(label).on_hover_text("변경 사항을 적용하고 선택 영역 중심의 단면과 층 정보를 엽니다").clicked(){
-                                        match self.commit(p,step){
-                                            Ok(next)=>{
-                                                let cut=self.through_selection(&p.die,&next.die).map(|pt|(axis,pt));
-                                                *action=Outcome::Apply(Box::new(next),cut);
-                                            }
-                                            Err(e)=>self.error=e
-                                        }
-                                    }
-                                }
-                            });
-                            ui.separator();
-                        }
-                        self.properties(ui, d);
+                    .show(ui, |ui| match self.tools.tab {
+                        1 => self.array_panel(ui, d),
+                        2 => self.layers(ui, d),
+                        3 => self.process_panel(ui, p, step),
+                        4 => self.check_panel(ui, d),
+                        _ => self.shape_panel(ui, p, step, d, action),
                     });
             },
         );
@@ -1930,20 +2126,34 @@ impl Editor {
         } else {
             self.commit(p, step)
         };
+        let preview_die = draft
+            .as_ref()
+            .map(|next| next.die.clone())
+            .map_err(Clone::clone);
         ui.scope_builder(
             UiBuilder::new().id_salt("live-mask").max_rect(preview),
             |ui| {
                 ui.set_clip_rect(preview);
-                self.live.mask_panel(ui, p, step, draft, center);
+                self.live.mask_panel(
+                    ui,
+                    p,
+                    if self.tools.final_view {
+                        p.steps.len() - 1
+                    } else {
+                        step
+                    },
+                    draft,
+                    center,
+                    false,
+                );
             },
         );
         let hint=match self.tool {
-                Tool::Select=>"드래그로 선택   ·   Shift 추가 선택   ·   방향키 이동   ·   Ctrl+D 복제",
-                Tool::Circle=>"원의 중심부터 바깥으로 드래그하세요. 오른쪽에서 지름을 지정할 수 있습니다.",
+                _ if self.preview=>"배열 미리보기 중  ·  상단 적용 시 배열도 함께 저장됩니다",Tool::Select=>"Alt 드래그 복제   ·   Shift 축 고정 / 추가 선택   ·   Space 이동",
+                Tool::Circle|Tool::Box|Tool::Oval=>"클릭으로 지정 치수 배치   ·   드래그로 직접 그리기   ·   V 선택",
                 Tool::Polygon|Tool::Wire=>"점을 찍어 연결   ·   Shift 가로·세로 고정   ·   더블클릭 또는 Enter 완료   ·   Esc 중단",
                 Tool::Pan=>"드래그로 이동   ·   휠로 확대   ·   F 화면 맞춤",
-                _ if d.auto=>"도면 밖까지 드래그하세요. 하늘색 영역이 도면에 추가됩니다.",
-                _=>"대각선으로 드래그해 그리세요. V를 눌러 선택 도구로 전환합니다.",
+
             };
         let left = body.left_bottom() + vec2(4., 22.);
         let uses = p
@@ -1974,9 +2184,7 @@ impl Editor {
             _ => format!("{uses}단계 공유"),
         };
         let (summary, color) = if self.auto {
-            let mut die = p.die.clone();
-            die.auto = true;
-            match die.expanded(self.padding(p)) {
+            match preview_die {
                 Ok(next) => {
                     let [px, py, _] = next.axes();
                     let size = format!("{} × {} nm", next.w as f32 * px, next.d as f32 * py);

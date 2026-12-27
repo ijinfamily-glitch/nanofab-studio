@@ -123,6 +123,15 @@ impl Project {
                 scale(&mut path.width);
             }
             m.circles.iter_mut().flatten().for_each(scale);
+            if let Some(a) = m
+                .extra
+                .get_mut("nativeArray")
+                .and_then(|v| v.get_mut("offset"))
+            {
+                if let Some(n) = a.as_f64() {
+                    *a = (n * k).into();
+                }
+            }
             if let Some(v) = m
                 .extra
                 .get_mut("nativeArray")

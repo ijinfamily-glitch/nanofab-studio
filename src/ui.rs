@@ -313,6 +313,7 @@ pub struct Studio {
     section_zoom: f32,
     section_pan: Vec2,
     material_dialog: Option<materials::Dialog>,
+    picked: Option<([usize; 3], u8)>,
     composer: Option<composer::Composer>,
     mask: Option<usize>,
     editor: Option<editor::Editor>,
@@ -482,6 +483,7 @@ impl Studio {
             section_zoom: 1.,
             section_pan: Vec2::ZERO,
             material_dialog: None,
+            picked: None,
             composer: None,
             mask: None,
             editor: None,
@@ -919,6 +921,7 @@ impl Studio {
             || self.batch.open
             || self.mask.is_some()
             || self.composer.is_some()
+            || self.picked.is_some()
             || ctx.memory(|m| m.any_popup_open())
             || self.grid
             || self.help
@@ -978,6 +981,7 @@ impl Studio {
         CentralPanel::default()
             .frame(egui::Frame::NONE.fill(WHITE))
             .show(ctx, |ui| self.center(ui));
+        self.picked_dialog(ctx);
         self.design_dialog(ctx);
         self.sweep_dialog(ctx);
         self.margin_dialog(ctx);
@@ -1410,9 +1414,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.16"
+                            "1.17"
                         } else {
-                            "NanoFab Studio    1.16"
+                            "NanoFab Studio    1.17"
                         }));
                     });
                 });
@@ -1769,7 +1773,7 @@ impl Studio {
                     .add_sized(
                         [ui.available_width(), 30.],
                         Button::new(format!(
-                            "일괄 편집 · 표 가져오기  {}",
+                            "일괄 편집 · 표 편집  {}",
                             self.batch.selected.len()
                         ))
                         .corner_radius(8),
@@ -2765,6 +2769,10 @@ impl Studio {
                 let xyz = std::array::from_fn::<usize, 3, _>(|i| {
                     (xyz[i].floor() as usize).min(self.slice.dims(&ws.v)[i] - 1)
                 });
+                if resp.secondary_clicked() && !self.pending && m != 0 && m != 14 {
+                    self.picked = Some((xyz, m));
+                    self.play = None;
+                }
                 if resp.clicked() && !self.pending && ui.input(|i| i.modifiers.shift) {
                     self.play = None;
                     self.sequence.trace = Some(xyz);
@@ -2832,6 +2840,7 @@ impl Studio {
             self.points.clear();
             self.report.clear()
         }
+        let cleared = resp.secondary_clicked() && !self.points.is_empty();
         if resp.secondary_clicked() {
             self.points.clear();
             self.report.clear()
@@ -2957,9 +2966,9 @@ impl Studio {
         let mut text = if self.tab == 2 {
             "한 점을 클릭해 수직 적층 확인"
         } else if r.width() < 390. {
-            "두 점 측정 · 우클릭 초기화 · nm"
+            "두 점 측정 · 우클릭 초기화/공정"
         } else {
-            "두 점 측정   ·   Shift+클릭 공정 찾기   ·   Alt+클릭 층 정보"
+            "우클릭 공정 추가  ·  두 점 측정  ·  Shift+클릭 공정 찾기"
         }
         .to_owned();
         if let Some(pos) = resp.hover_pos().filter(|p| img.contains(*p)) {
@@ -2970,6 +2979,10 @@ impl Studio {
                 .floor()
                 .clamp(0., ny as f32 - 1.) as usize;
             let (m, width, height) = s.span(v, x, y);
+            if resp.secondary_clicked() && !cleared && !self.pending && m != 0 && m != 14 {
+                self.picked = Some((s.xyz(x, y), m));
+                self.play = None;
+            }
             text = format!(
                 "{}{}   ·   가로 {:.2} nm    세로 {:.2} nm    ·    원본 기준",
                 v.materials.name(m as usize),
@@ -3216,7 +3229,7 @@ impl Studio {
                 ui.set_width(485.);
                 ui.label(title("NanoFab Studio 사용법"));
                 ScrollArea::vertical().max_height(ctx.screen_rect().height()-165.).show(ui,|ui|{
-                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D 또는 단면에서 Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 구조 분석에서 실측 치수를 대조할 수 있습니다. 전기 특성과 장비 물리는 계산하지 않습니다."] {ui.label(t);ui.add_space(4.);}
+                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D 또는 단면에서 재료를 우클릭하면 공정을 추가합니다. Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 구조 분석에서 실측 치수를 대조할 수 있습니다. 전기 특성과 장비 물리는 계산하지 않습니다."] {ui.label(t);ui.add_space(4.);}
                 });
                 if button(ui,"확인",true).clicked(){self.help=false;}
             });

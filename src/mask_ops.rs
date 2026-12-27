@@ -7,6 +7,8 @@ pub(super) struct Repeat {
     cols: usize,
     rows: usize,
     pitch: [f32; 2],
+    #[serde(default)]
+    offset: f32,
 }
 #[derive(Default)]
 pub(super) struct Options {
@@ -19,13 +21,21 @@ pub(super) struct Options {
     pub reverse: bool,
 }
 impl Drawing {
-    pub(super) fn record(&mut self, orig: &BTreeSet<usize>, cols: usize, rows: usize, pitch: Vec2) {
+    pub(super) fn record(
+        &mut self,
+        orig: &BTreeSet<usize>,
+        cols: usize,
+        rows: usize,
+        pitch: Vec2,
+        offset: f32,
+    ) {
         self.repeat = Some(Repeat {
             original: orig.iter().copied().collect(),
             copies: self.selected.iter().copied().collect(),
             cols,
             rows,
             pitch: pitch.into(),
+            offset,
         });
     }
     fn matches(&self, r: &Repeat) -> bool {
@@ -35,6 +45,7 @@ impl Drawing {
             || r.copies.is_empty()
             || !x.is_finite()
             || !y.is_finite()
+            || !r.offset.is_finite()
             || r.cols == 0
             || r.rows == 0
             || r.cols > 4096
@@ -56,7 +67,10 @@ impl Drawing {
                 return false;
             };
             let k = 1 + i / n;
-            a.translate(vec2((k % r.cols) as f32 * x, (k / r.cols) as f32 * y));
+            a.translate(vec2(
+                (k % r.cols) as f32 * x + ((k / r.cols) % 2) as f32 * r.offset,
+                (k / r.cols) as f32 * y,
+            ));
             self.items.get(idx) == Some(&a)
         })
     }
@@ -247,7 +261,7 @@ fn segments(a: &Item) -> (Vec<Pos2>, f32) {
         }
     }
 }
-fn gap(a: &Item, b: &Item) -> f32 {
+pub(super) fn gap(a: &Item, b: &Item) -> f32 {
     let (p, r) = segments(a);
     let (q, s) = segments(b);
     if a.hit(q[0], 0.) || b.hit(p[0], 0.) {
@@ -329,6 +343,9 @@ impl Editor {
             if cell.x >= 0. && cell.y >= 0. && cell.x < v.w as f32 && cell.y < v.d as f32 {
                 let (x, y) = (cell.x as usize, cell.y as usize);
                 let top = |x, y| {
+                    if let Some(z) = self.tools.slice() {
+                        return (z, Some(v.at(x, y, z)));
+                    }
                     let c = v.col(x, y);
                     (c.len(), c.last().copied())
                 };
@@ -554,7 +571,10 @@ impl Editor {
                 self.rows = r.rows;
                 self.cols = r.cols;
                 self.pitch = r.pitch.into();
+                self.tools.offset = r.offset;
                 self.edit(Drawing::unroll);
+                self.tools.last = self.drawing.bounds();
+                self.tools.tab = 1;
                 self.preview = true;
             }
         }

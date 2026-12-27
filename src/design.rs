@@ -7,15 +7,15 @@ mod links;
 mod modules;
 
 #[derive(Clone, Copy)]
-struct Control {
+pub(super) struct Control {
     key: Option<&'static str>,
-    value: f32,
-    step: f32,
-    max: f32,
-    unit: &'static str,
+    pub(super) value: f32,
+    pub(super) step: f32,
+    pub(super) max: f32,
+    pub(super) unit: &'static str,
 }
 impl Control {
-    fn get(s: &Step, z: f32) -> Self {
+    pub(super) fn get(s: &Step, z: f32) -> Self {
         let (key, value, step, max, unit) = match s.op.as_str() {
             "multi" => (Some("seconds"), s.time_s(), 0.01, 36000., "초"),
             "ald" if s.physics() > 0 || s.params.contains_key("cycles") => (
@@ -38,7 +38,7 @@ impl Control {
             unit,
         }
     }
-    fn set(self, s: &mut Step, val: f32) {
+    pub(super) fn set(self, s: &mut Step, val: f32) {
         sweep::assign(
             s,
             self.key,

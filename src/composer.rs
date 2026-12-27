@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct Composer {
+    pins: Vec<String>,
     after: usize,
     query: String,
     focus: bool,
@@ -93,7 +94,133 @@ fn insert(p: &mut Project, after: usize, step: Step) -> Result<(), String> {
     Ok(())
 }
 
+fn pin_file() -> Option<std::path::PathBuf> {
+    crate::recovery::path().map(|p| p.with_file_name("favorites.json"))
+}
+fn load_pins() -> Vec<String> {
+    let mut pins: Vec<String> = pin_file()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default();
+    pins.retain(|op| OPS.iter().skip(1).any(|&(k, _)| k == op));
+    pins
+}
+fn save_pins(pins: &[String]) -> std::io::Result<()> {
+    if let Some(p) = pin_file() {
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(p, serde_json::to_vec(pins)?)?;
+    }
+    Ok(())
+}
+fn suggestions(op: &str) -> &'static [&'static str] {
+    match op {
+        "resist" => &["expose", "etch"],
+        "expose" => &["develop"],
+        "develop" => &["etch", "hole", "multi"],
+        "etch" | "hole" | "multi" | "wet" => &["ash", "ald", "fill"],
+        "fill" | "metal" => &["cmp", "recess"],
+        "deposit" | "cvd" | "ald" | "pvd" => &["resist", "etch", "cmp"],
+        _ => &["deposit", "ald", "resist"],
+    }
+}
+fn mask_actions(after: usize, ui: &mut Ui, s: &mut Step, p: &Project, draw: &mut Option<usize>) {
+    if has_mask(&s.op) {
+        let counts = conditions::usage(&p.steps, p.masks.len());
+        conditions::mask_picker(ui, s, &p.masks, &p.die, &counts);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(p.masks.len() < 320, Button::new("+ 새 마스크"))
+                .on_hover_text("그린 뒤 적용하면 공정도 함께 추가됩니다")
+                .clicked()
+            {
+                *draw = Some(p.masks.len());
+            }
+            if s.mask >= 0 {
+                if ui
+                    .button("마스크 편집")
+                    .on_hover_text("공유 마스크는 사본을 만들어 따로 수정할 수 있습니다")
+                    .clicked()
+                {
+                    *draw = Some(s.mask as usize);
+                }
+            } else if let Some(prev) = p.steps[..=after].iter().rev().find(|s| s.mask >= 0) {
+                if ui
+                    .button("직전 마스크 사용")
+                    .on_hover_text(&p.masks[prev.mask as usize].name)
+                    .clicked()
+                {
+                    conditions::choose_mask(s, prev.mask);
+                }
+            }
+        });
+        if let Some(m) = p.masks.get(s.mask as usize) {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.), Sense::hover());
+            conditions::applied_mask(ui, r, m, &p.die, s);
+        }
+        ui.separator();
+    }
+}
 impl Composer {
+    fn pin_button(&mut self, ui: &mut Ui) {
+        let pinned = self.pins.contains(&self.draft.op);
+        if ui
+            .link(if pinned {
+                "고정 해제"
+            } else {
+                "즐겨찾기"
+            })
+            .clicked()
+        {
+            if pinned {
+                self.pins.retain(|op| op != &self.draft.op)
+            } else {
+                self.pins.push(self.draft.op.clone())
+            }
+            if let Err(e) = save_pins(&self.pins) {
+                self.error = e.to_string();
+            }
+        }
+    }
+    fn shortcuts(&mut self, ui: &mut Ui, p: &Project) {
+        let mut recent = Vec::new();
+        for s in p.steps[1..=self.after].iter().rev() {
+            if !recent.contains(&s.op.as_str()) {
+                recent.push(s.op.as_str());
+            }
+            if recent.len() == 3 {
+                break;
+            }
+        }
+        let pins: Vec<_> = self.pins.clone();
+        for (header, ops) in [
+            (
+                "즐겨찾기",
+                pins.iter().map(String::as_str).collect::<Vec<_>>(),
+            ),
+            (
+                "다음 공정 추천",
+                suggestions(&p.steps[self.after].op).to_vec(),
+            ),
+            ("최근 사용", recent),
+        ] {
+            if ops.is_empty() {
+                continue;
+            }
+            ui.label(sub(header));
+            ui.horizontal_wrapped(|ui| {
+                for op in ops {
+                    if ui
+                        .selectable_label(self.draft.op == op, label(op))
+                        .clicked()
+                    {
+                        self.select(op, !p.masks.is_empty());
+                    }
+                }
+            });
+        }
+        ui.separator();
+    }
+
     fn select(&mut self, op: &str, masks: bool) {
         if self.draft.op != op {
             let next = self.saved.remove(op).unwrap_or_else(|| preset(op, masks));
@@ -106,7 +233,79 @@ impl Composer {
     }
 }
 
+fn picked_step(action: usize, mat: u8, height: f32) -> Step {
+    let op = ["etch", "deposit", "strip", "cmp", "cmp", "etch"][action];
+    let mut s = preset(op, false);
+    s.mat = mat;
+    if s.params.contains_key("timeSec") {
+        s.params.remove("timeSec");
+        s.params.insert("timeSec".into(), s.time_s());
+    }
+    if action == 3 {
+        s.params.clear();
+        s.nm = height;
+    } else if action == 4 {
+        s.params.insert("stopMat".into(), mat as f32);
+    }
+    s
+}
+
 impl Studio {
+    pub(super) fn picked_dialog(&mut self, ctx: &Context) {
+        let Some((xyz, mat)) = self.picked else {
+            return;
+        };
+        let Some(v) = self.view.as_ref().map(|ws| ws.v.clone()) else {
+            self.picked = None;
+            return;
+        };
+        let after = self.end();
+        let height = v.coordinate(2, xyz[2] + 1);
+        let material = self.p.materials.name(mat as usize);
+        let mut action = None;
+        let mut close = false;
+        let options = [
+            format!("{material} 식각"),
+            format!("{material} 증착"),
+            format!("{material} 전체 제거"),
+            format!("이 높이까지 CMP  ·  {height} nm"),
+            format!("{material} 정지층으로 CMP"),
+            "같은 높이의 재료 영역으로 마스크 만들기".into(),
+        ];
+        let popup=Modal::new("pick-process".into()).show(ctx,|ui|{
+            ui.set_width(326.);
+            ui.label(title(format!("{material}  ·  {}단계 다음에 추가",after+1)));
+            ui.label(sub(format!("선택한 셀 상단  {height} nm")));
+            for (k,text) in options.iter().enumerate(){
+                if ui.add_enabled(k!=5||self.p.masks.len()<320,Button::new(text).min_size(vec2(326.,30.))).clicked(){action=Some(k);}
+            }
+            ui.label(sub("마스크 만들기는 해당 영역을 식각할 새 공정을 엽니다. 적용 전까지 원본이 유지됩니다."));
+            if ui.button("취소").clicked(){close=true;}
+        });
+        if close || popup.should_close() {
+            self.picked = None;
+            return;
+        }
+        if let Some(k) = action {
+            self.picked = None;
+            self.open_composer(after);
+            let c = self.composer.as_mut().unwrap();
+            c.draft = picked_step(k, mat, height);
+            if k == 5 {
+                let mut p = self.p.clone();
+                match insert(&mut p, after, c.draft.clone()).and_then(|_| {
+                    let mut e = editor::Editor::new(&p, p.masks.len());
+                    e.capture(&v, &p.die.layout(), xyz[2], mat)?;
+                    Ok(e)
+                }) {
+                    Ok(e) => c.drawing = Some(Box::new((p, e))),
+                    Err(e) => c.error = e,
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn insert_after(&mut self, after: usize, step: Step) -> Result<(), String> {
         insert(&mut self.p, after, step)?;
         self.jump(after + 1);
@@ -131,6 +330,7 @@ impl Studio {
             materials: self.p.materials.clone(),
             material_dialog: None,
             draft: preset("deposit", !self.p.masks.is_empty()),
+            pins: load_pins(),
             saved: Default::default(),
             live: Default::default(),
             error: String::new(),
@@ -171,7 +371,7 @@ impl Studio {
             self.composer = Some(c);
             return;
         }
-        let mut draw = false;
+        let mut draw = None;
         let mut add = false;
         let mut keep = false;
         let mut cancel = false;
@@ -180,7 +380,9 @@ impl Studio {
         let chain = !popup && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
         let modal = Modal::new("add".into()).show(ctx, |ui| {
             panel_scroll(ui);
-            ui.set_width(694.);
+            let w = (ctx.screen_rect().width() - 60.).clamp(916., 1240.);
+            let catalog = if w < 1100. { 202. } else { 366. };
+            ui.set_width(w);
             ui.spacing_mut().item_spacing = vec2(8., 7.);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("공정 추가").font(bold(18.)));
@@ -199,7 +401,7 @@ impl Studio {
             let mut found = true;
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(371.);
+                    ui.set_width(catalog);
                     ui.set_min_height(h);
                     let input_id = ui.make_persistent_id("op-search");
                     let typing = !popup && ui.memory(|m| m.has_focus(input_id));
@@ -244,13 +446,16 @@ impl Studio {
                     }
                     scroll.show(ui, |ui| {
                         ui.spacing_mut().item_spacing = vec2(6., 4.);
+                        if c.query.is_empty() {
+                            c.shortcuts(ui, p);
+                        }
                         let mut group = hits.as_slice();
                         while let Some(&first) = group.first() {
                             let name = category(first);
                             let n = group.iter().take_while(|&&op| category(op) == name).count();
                             ui.add_space(3.);
                             ui.label(sub(GROUPS[name]));
-                            for row in group[..n].chunks(2) {
+                            for row in group[..n].chunks(if catalog > 300. { 2 } else { 1 }) {
                                 ui.horizontal(|ui| {
                                     for &op in row {
                                         let on = c.draft.op == op;
@@ -288,11 +493,12 @@ impl Studio {
                     }
                     ScrollArea::vertical()
                         .id_salt(("draft", &c.draft.op))
-                        .max_height(h - 157.)
+                        .max_height(h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(title("공정 설정"));
+                                ui.label(title(label(&c.draft.op)));
+                                c.pin_button(ui);
                                 if ui
                                     .link("+ 재료")
                                     .on_hover_text("이 공정을 추가할 때 프로젝트에 저장됩니다")
@@ -335,6 +541,8 @@ impl Studio {
                                     .char_limit(50)
                                     .margin(Margin::symmetric(9, 6)),
                             );
+
+                            mask_actions(c.after, ui, s, p, &mut draw);
                             conditions::basic(
                                 ui,
                                 &c.materials,
@@ -342,53 +550,32 @@ impl Studio {
                                 p.die.axes()[2],
                                 c.live.before.as_ref().map(|v| v.coordinate(2, v.height())),
                             );
-                            if has_mask(&s.op) {
-                                ui.separator();
-                                let counts = conditions::usage(&p.steps, p.masks.len());
-                                conditions::mask_picker(ui, s, &p.masks, &p.die, &counts);
-                                if let Some(m) = p.masks.get(s.mask as usize) {
-                                    let (r, _) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 82.),
-                                        Sense::hover(),
-                                    );
-                                    conditions::applied_mask(ui, r, m, &p.die, s);
-                                }
-                                if p.masks.len() < 320
-                                    && ui
-                                        .add_sized(
-                                            [ui.available_width(), 30.],
-                                            Button::new(
-                                                RichText::new("+ 새 마스크로 추가")
-                                                    .font(bold(13.))
-                                                    .color(BLUE),
-                                            )
-                                            .fill(PALE)
-                                            .corner_radius(7),
-                                        )
-                                        .on_hover_text(
-                                            "마스크를 그린 뒤 적용하면 공정도 함께 추가됩니다",
-                                        )
-                                        .clicked()
-                                {
-                                    draw = true;
-                                }
-                            }
                             conditions::advanced(ui, &c.materials, s);
                         });
-                    c.live.ui(ui, c.after + 1, || {
+                });
+                ui.add_sized([1., h], Separator::default().vertical());
+                if found {
+                    let size = vec2((w - catalog - 338.).max(244.), h);
+                    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(size.x);
+                        ui.set_max_height(size.y);
+
                         let mut draft = p.clone();
                         draft.materials = c.materials.clone();
-                        insert(&mut draft, c.after, c.draft.clone())?;
-                        Ok(draft)
+                        let result = insert(&mut draft, c.after, c.draft.clone()).map(|_| draft);
+                        c.live.mask_panel(ui, p, c.after + 1, result, None, true);
                     });
-                });
+                }
             });
             ui.separator();
             if !c.error.is_empty() {
                 ui.colored_label(Color32::DARK_RED, &c.error);
             }
             ui.horizontal(|ui| {
-                ui.label(sub("더블클릭으로 추가   ·   검색 중 ↑ ↓ 선택, Enter 추가"));
+                ui.label(sub("↑ ↓ 선택  ·  Enter 추가  ·  Ctrl+Enter 연속 추가"));
+                if found && has_mask(&c.draft.op) && c.draft.mask < 0 {
+                    ui.label(sub("마스크 없음  ·  전체 영역").color(BLUE));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_enabled_ui(found, |ui| {
                         if button(ui, "추가", true).clicked() {
@@ -412,14 +599,16 @@ impl Studio {
         if cancel || modal.should_close() {
             return;
         }
-        if draw {
+        if let Some(index) = draw {
             let mut draft = self.p.clone();
             draft.materials = c.materials.clone();
             let mut step = c.draft.clone();
-            conditions::choose_mask(&mut step, -1);
+            if index == draft.masks.len() {
+                conditions::choose_mask(&mut step, -1);
+            }
             match insert(&mut draft, c.after, step) {
                 Ok(()) => {
-                    let editor = editor::Editor::new(&draft, draft.masks.len());
+                    let editor = editor::Editor::new(&draft, index);
                     c.drawing = Some(Box::new((draft, editor)));
                     ctx.request_repaint();
                 }
@@ -430,7 +619,13 @@ impl Studio {
             match self.insert_after(c.after, c.draft.clone()) {
                 Ok(()) => {
                     if keep {
-                        self.open_composer(self.index);
+                        c.after = self.index;
+                        c.live = Default::default();
+                        c.query.clear();
+                        c.error.clear();
+                        c.focus = true;
+                        self.composer = Some(c);
+                        ctx.request_repaint();
                     }
                     return;
                 }
@@ -457,6 +652,7 @@ mod tests {
             materials: Default::default(),
             material_dialog: None,
             draft: preset("ald", true),
+            pins: Vec::new(),
             saved: Default::default(),
             live: Default::default(),
             error: String::new(),
@@ -517,6 +713,23 @@ mod tests {
         assert_eq!(p.steps.len(), 1024);
     }
 
+    #[test]
+    fn picked_process_respects_material_and_height() {
+        let mut p = example(0);
+        for k in 0..6 {
+            let s = picked_step(k, 3, 52.5);
+            assert_eq!(s.mat, 3);
+            if k == 3 {
+                assert_eq!(s.nm, 52.5);
+                assert_eq!(s.physics(), 0);
+                assert!(!s.cmp_removal());
+            }
+            if k == 4 {
+                assert_eq!(s.param("stopMat", 0.), 3.);
+            }
+            insert(&mut p, 0, s).unwrap();
+        }
+    }
     #[test]
     fn clearing_mask_preserves_independent_etch_settings() {
         let p = example(0);
