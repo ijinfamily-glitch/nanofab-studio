@@ -753,6 +753,8 @@ pub(super) fn additions(prev: &Volume, now: &Volume) -> Option<Arc<Volume>> {
         origin: now.origin,
         peak: now.peak,
         seal_nm: None,
+        physics_note: String::new(),
+        carry: None,
     }))
 }
 

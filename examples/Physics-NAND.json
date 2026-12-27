@@ -1,0 +1,123 @@
+{
+  "name": "NAND · 채널 홀과 피복",
+  "version": 3,
+  "die": {
+    "W": 92,
+    "D": 38,
+    "unit": 2.5,
+    "maxZ": 700,
+    "autoExpand": true
+  },
+  "masks": [
+    {
+      "name": "개구 배열",
+      "rects": [],
+      "circles": [
+        [
+          17,
+          19,
+          7
+        ],
+        [
+          46,
+          19,
+          9
+        ],
+        [
+          75,
+          19,
+          11
+        ]
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "name": "실리콘 기판",
+      "op": "base",
+      "mat": 1,
+      "nm": 30,
+      "mask": -1,
+      "params": {}
+    },
+    {
+      "name": "산화막 · 질화막 12쌍",
+      "op": "stack",
+      "mat": 2,
+      "nm": 7.5,
+      "mask": -1,
+      "params": {
+        "cycles": 12,
+        "secondMat": 6,
+        "secondNm": 7.5
+      }
+    },
+    {
+      "name": "채널 홀 식각",
+      "op": "multi",
+      "mat": 2,
+      "nm": 180,
+      "mask": 0,
+      "params": {
+        "physics": 1,
+        "seconds": 255,
+        "stopMat": 1,
+        "stick": 0.01,
+        "coneDeg": 2,
+        "passivation": 3
+      },
+      "rates": {
+        "2": 90,
+        "6": 72
+      }
+    },
+    {
+      "name": "Blocking oxide",
+      "op": "ald",
+      "mat": 2,
+      "nm": 2.5,
+      "mask": -1,
+      "params": {
+        "physics": 1,
+        "cycles": 25,
+        "dose": 80
+      }
+    },
+    {
+      "name": "Charge trap",
+      "op": "ald",
+      "mat": 6,
+      "nm": 2.5,
+      "mask": -1,
+      "params": {
+        "physics": 1,
+        "cycles": 25,
+        "dose": 80
+      }
+    },
+    {
+      "name": "Tunnel oxide",
+      "op": "ald",
+      "mat": 2,
+      "nm": 2.5,
+      "mask": -1,
+      "params": {
+        "physics": 1,
+        "cycles": 25,
+        "dose": 80
+      }
+    },
+    {
+      "name": "채널 · Poly-Si",
+      "op": "cvd",
+      "mat": 10,
+      "nm": 5,
+      "mask": -1,
+      "params": {
+        "physics": 1,
+        "timeSec": 5,
+        "stick": 0.004
+      }
+    }
+  ]
+}

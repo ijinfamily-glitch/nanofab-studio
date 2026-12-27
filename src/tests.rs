@@ -1192,11 +1192,13 @@ fn with_materials() -> Project {
             name: "Ru".into(),
             rgb: [220, 55, 122],
             kind: Kind::Conductor,
+            kinetics: None,
         },
         Material {
             name: "Al₂O₃".into(),
             rgb: [95, 49, 217],
             kind: Kind::Insulator,
+            kinetics: None,
         },
     ];
     p
@@ -2119,3 +2121,6 @@ fn wider_cmp_feature_has_more_dishing() {
     let v = run(&p);
     assert!(v.col(2, 10).len() > v.col(10, 10).len());
 }
+
+#[path = "physics_tests.rs"]
+mod physics_tests;

@@ -11,8 +11,11 @@ pub fn run() -> String {
         std::env::consts::ARCH,
         rayon::current_num_threads()
     );
-    for index in 0..11 {
+    for index in 0..14 {
         let p = match index {
+            11 => serde_json::from_str(include_str!("../examples/Physics-Etch.json")).unwrap(),
+            12 => serde_json::from_str(include_str!("../examples/Physics-DRAM.json")).unwrap(),
+            13 => serde_json::from_str(include_str!("../examples/Physics-NAND.json")).unwrap(),
             9 => serde_json::from_str(include_str!("../examples/DRAM-Cylinder.json")).unwrap(),
             10 => serde_json::from_str(include_str!("../examples/DRAM-Pillar.json")).unwrap(),
             _ => example(if index >= 4 { index + 1 } else { index }),

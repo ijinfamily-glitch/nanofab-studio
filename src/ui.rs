@@ -403,7 +403,9 @@ impl Studio {
                 wake.request_repaint()
             }
         });
-        let mut p = Project::automatic_example(0);
+        let mut p: Project = serde_json::from_str(include_str!("../examples/Physics-Etch.json"))
+            .expect("physics example");
+        let mid = p.die.d / 2;
         crate::recovery::identify(&mut p);
         let mut a = Self {
             index: p.steps.len() - 1,
@@ -429,7 +431,7 @@ impl Studio {
             sweep: None,
             margins: None,
             cal: None,
-            smooth: false,
+            smooth: true,
             reveal_layer: false,
             pending_cut: None,
             grid_state: p.die.clone(),
@@ -453,7 +455,7 @@ impl Studio {
             mode: 0,
             slice: Slice {
                 axis: 1,
-                pos: 78,
+                pos: mid,
                 cut: true,
                 hidden: 0,
             },
@@ -599,7 +601,8 @@ impl Studio {
                 self.review = Default::default();
                 self.margins = None;
                 self.cal = None;
-                self.smooth = p.extra.contains_key("nativeIsolation");
+                self.smooth = p.extra.contains_key("nativeIsolation")
+                    || p.steps.iter().any(|s| s.physics() > 0);
                 if let Some([a, b, f]) = p
                     .extra
                     .get("nativeIsolation")
@@ -1136,6 +1139,28 @@ impl Studio {
                             }
                         }
                         ui.separator();
+                        ui.label(sub("물리 공정 · 시작 예제"));
+                        for (name, source) in [
+                            (
+                                "식각 · 개구 폭 비교",
+                                include_str!("../examples/Physics-Etch.json"),
+                            ),
+                            (
+                                "DRAM · 원통형 전극",
+                                include_str!("../examples/Physics-DRAM.json"),
+                            ),
+                            (
+                                "NAND · 채널 홀 피복",
+                                include_str!("../examples/Physics-NAND.json"),
+                            ),
+                        ] {
+                            if ui.button(name).clicked() {
+                                ui.close_menu();
+                                self.request(Action::Load(
+                                    serde_json::from_str(source).expect("physics example"),
+                                ));
+                            }
+                        }
                         ui.label(sub("DRAM · 공정 통합"));
                         for (name, source) in [
                             (
@@ -1357,9 +1382,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.14"
+                            "1.15"
                         } else {
-                            "NanoFab Studio    1.14"
+                            "NanoFab Studio    1.15"
                         }));
                     });
                 });
@@ -1625,6 +1650,16 @@ impl Studio {
                                     s.param("cycles", 1.),
                                     s.param("gpcNm", 0.1)
                                 )
+                            } else if s.physics() > 0 && !s.off {
+                                if matches!(s.op.as_str(), "ald" | "spacer") {
+                                    format!("물리 · {} nm", s.nm)
+                                } else {
+                                    format!(
+                                        "{} · {:.1}초",
+                                        if s.physics() == 1 { "물리" } else { "정밀" },
+                                        s.time_s()
+                                    )
+                                }
                             } else if !s.off && s.params.contains_key("referenceMat") {
                                 format!("기준막 아래 {} nm", s.nm)
                             } else if !s.off && s.op == "multi" {
@@ -1848,6 +1883,9 @@ impl Studio {
                             }
                         }
                         if let Some(work) = self.view.as_ref().filter(|_| at_step) {
+                            if s.physics() > 0 && !work.v.physics_note.is_empty() {
+                                ui.label(sub(&work.v.physics_note));
+                            }
                             let report = &work.outcome;
                             if matches!(s.op.as_str(), "etch" | "multi" | "hole") {
                                 if work.effect.is_none() || work.v.ids.len() > 1_048_576 {

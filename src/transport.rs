@@ -1,0 +1,1008 @@
+// Feature-scale interface evolution. Only the moving band and connected gas
+// are visited between front updates. Length and time are in nm and seconds.
+use super::*;
+use crate::{distance, kinetics::law, runtime};
+type Result<T> = std::result::Result<T, String>;
+const EDGE: u8 = 255;
+const MASK: u8 = 254;
+const UNREACHED: f32 = -1.;
+const LIMIT: &str = "물리 계산 범위 초과 · 마스크 주변을 ROI로 자르거나 격자를 키우세요";
+
+#[derive(Clone, Default)]
+pub struct Carry {
+    grow: bool,
+    uniform: bool,
+    mat: u8,
+    // Global column id, height index, signed progress towards next voxel.
+    cells: Vec<(u32, u32, f32)>,
+}
+impl Carry {
+    pub fn bytes(&self) -> usize {
+        self.cells.capacity() * 12
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Dry,
+    Wet,
+    Ald,
+    Cvd,
+    Metal,
+    Pvd,
+}
+struct Recipe {
+    mode: Mode,
+    high: bool,
+    rates: [f32; MATERIAL_CAP],
+    grow: bool,
+    stick: f32,
+    dose: f32,
+    neutral: f32,
+    pass: f32,
+    chemical: f32,
+    reflect: f32,
+    enhancement: f32,
+    seed: u8,
+    sputter: f32,
+    rays: Vec<[f32; 2]>,
+}
+impl Recipe {
+    fn make(s: &Step, mode: Mode) -> Self {
+        let high = s.physics() == 2;
+        let grow = !matches!(mode, Mode::Dry | Mode::Wet);
+        let mut rates = [0.; MATERIAL_CAP];
+        let mut stick = s.param(
+            "stick",
+            match mode {
+                Mode::Ald => 0.02,
+                Mode::Cvd => 0.23,
+                Mode::Metal => 0.025,
+                Mode::Wet => 0.005,
+                Mode::Pvd => 0.03,
+                _ => law(s.mat).stick,
+            },
+        );
+        let dose = s.param("dose", 12.) * (1. - (-s.param("purge", 6.)).exp());
+        if mode == Mode::Ald {
+            stick /= 1. + dose * 0.4;
+        }
+        if !grow {
+            if s.op == "multi" {
+                rates = material_rates(s);
+            } else {
+                rates[s.mat as usize] = 1.;
+                for (&m, &r) in &s.ratios {
+                    rates[m as usize] = if mode == Mode::Wet {
+                        r / 100.
+                    } else if r > 0. {
+                        1. / r
+                    } else {
+                        0.
+                    };
+                }
+                if mode == Mode::Dry {
+                    let pr = s.param("prRatio", 0.);
+                    if pr > 0. {
+                        rates[9] = 1. / pr;
+                        rates[14] = 1. / pr;
+                    }
+                }
+            }
+            rates[s.param("stopMat", 0.) as usize] = 0.;
+        }
+        let mut rays = Vec::new();
+        if matches!(mode, Mode::Pvd | Mode::Dry) {
+            let cone = s
+                .param("coneDeg", if mode == Mode::Pvd { 28. } else { 4. })
+                .to_radians();
+            let tilt = s.param("tilt", 0.).to_radians().tan();
+            let spin = s.param("rotation", 0.) == 1.;
+            let count = if cone == 0. && (!spin || tilt == 0.) {
+                1
+            } else if high {
+                48
+            } else {
+                12
+            };
+            for k in 0..count {
+                // Stratified equal solid angle quadrature, symmetric pairs.
+                let radius = if count == 1 {
+                    0.
+                } else {
+                    ((k / 4) as f32 + 0.5) / (count / 4) as f32
+                };
+                let r = (1. - (1. - cone.cos()) * radius).acos().tan();
+                let a = (k / 4) as f32 * 2.3999631 + (k % 4) as f32 * std::f32::consts::FRAC_PI_2;
+                let (sin, cos) = a.sin_cos();
+                let mut dir = [r * cos, r * sin];
+                let axis = s.param("direction", 0.) as usize;
+                if spin {
+                    dir[0] += tilt * cos;
+                    dir[1] += tilt * sin;
+                } else {
+                    dir[axis / 2] += if axis.is_multiple_of(2) { -tilt } else { tilt };
+                }
+                rays.push(dir);
+            }
+        }
+        Self {
+            mode,
+            high,
+            grow,
+            rates,
+            stick,
+            dose,
+            neutral: s.param("neutralFlux", 1.),
+            pass: s.param("passivation", 1.8),
+            chemical: s.param("chemical", 0.08),
+            reflect: s.param("reflect", 0.12),
+            enhancement: s.param("enhance", 0.8),
+            seed: s.param("seedMat", 0.) as u8,
+            sputter: s.param("sputter", 0.),
+            rays,
+        }
+    }
+}
+
+struct Grid {
+    uniform: bool,
+    stride: usize,
+    area: usize,
+    nx: usize,
+    ny: usize,
+    base: usize,
+    low: usize,
+    top: usize,
+    pitch: [f32; 3],
+    cells: Vec<u8>,
+    allowed: Vec<bool>, // legal change sites, distinct from gas access
+    gas: Vec<f32>,
+    open: Vec<usize>,
+    band: Vec<usize>,
+    seen: Vec<bool>,
+    width: Vec<f32>,
+    progress: Vec<f32>,
+    head: Vec<usize>,
+}
+impl Grid {
+    fn new(v: &Volume, mask: &[bool], r: &Recipe, depth: f32, max: usize) -> Result<Self> {
+        let mut lo = [v.w, v.d];
+        let mut hi = [0, 0];
+        let mut bottom = v.height();
+        let mut ceiling = 0;
+        // An unpatterned blanket is translation invariant. A single column
+        // with zero lateral flux solves the identical boundary value problem.
+        let uniform = mask.is_empty()
+            && v.carry
+                .as_ref()
+                .is_none_or(|p| p.uniform || p.cells.is_empty())
+            && v.ids.iter().all(|&i| i == v.ids[0])
+            && !v.stacks[v.ids[0] as usize].contains(&0);
+        let (a, b) = if uniform {
+            ([0, 0], [1, 1])
+        } else if mask.is_empty() || r.mode == Mode::Wet {
+            ([0, 0], [v.w, v.d])
+        } else {
+            for (i, &on) in mask.iter().enumerate() {
+                if on {
+                    lo[0] = lo[0].min(i % v.w);
+                    lo[1] = lo[1].min(i / v.w);
+                    hi[0] = hi[0].max(i % v.w + 1);
+                    hi[1] = hi[1].max(i / v.w + 1);
+                }
+            }
+            // Leave room for undercut and for shadowing close to the mask.
+            let extra = if r.grow {
+                v.w.max(v.d)
+            } else {
+                (depth * 0.12 / v.pitch[0].min(v.pitch[1])).ceil() as usize + 2
+            };
+            (
+                lo.map(|n| n.saturating_sub(extra)),
+                [(hi[0] + extra).min(v.w), (hi[1] + extra).min(v.d)],
+            )
+        };
+        let (nx, ny) = (b[0] - a[0], b[1] - a[1]);
+        let base = a[1] * v.w + a[0];
+        let stride = nx + 2;
+        let area = stride * (ny + 2);
+        let floors: Vec<_> = v
+            .stacks
+            .iter()
+            .map(|s| s.iter().position(|&m| m == 0).unwrap_or(s.len()))
+            .collect();
+        for y in 0..ny {
+            for &id in &v.ids[base + y * v.w..base + y * v.w + nx] {
+                bottom = bottom.min(floors[id as usize]);
+                ceiling = ceiling.max(v.stacks[id as usize].len());
+            }
+        }
+        let extent = (depth / v.unit).ceil() as usize;
+        let low = bottom.saturating_sub(if r.grow { 2 } else { extent + 2 });
+        let top = ceiling - low + 1; // first air layer
+        let nz = top + 2 + if r.grow { extent.min(max) + 2 } else { 0 };
+        let size = area.saturating_mul(nz);
+        distance::bound(size, 52).map_err(|_| LIMIT.to_owned())?;
+        let mut g = Self {
+            uniform,
+            stride,
+            area,
+            nx,
+            ny,
+            base,
+            low,
+            top,
+            pitch: v.pitch,
+            cells: vec![EDGE; size],
+            allowed: vec![false; area],
+            gas: vec![UNREACHED; size],
+            open: Vec::new(),
+            band: Vec::new(),
+            seen: vec![false; size],
+            width: vec![0.; size],
+            progress: vec![0.; size],
+            head: vec![0; area],
+        };
+        for y in 0..ny {
+            if y % 128 == 0 {
+                runtime::check()?;
+            }
+            for x in 0..nx {
+                let i = base + y * v.w + x;
+                let j = (y + 1) * stride + x + 1;
+                let c = &v.stacks[v.ids[i] as usize];
+                let active = mask.is_empty() || mask[i];
+                g.allowed[j] = active || !r.grow;
+                g.head[j] = c.len().saturating_sub(low);
+                for z in 1..nz - 1 {
+                    let m = c.get(low + z - 1).copied().unwrap_or(if active || r.grow {
+                        0
+                    } else {
+                        MASK
+                    });
+                    g.cells[j + z * area] = m;
+                }
+            }
+        }
+        Ok(g)
+    }
+    fn at_local(&self, w: usize, i: usize, z: usize) -> Option<usize> {
+        let row = (i / w).checked_sub(self.base / w)?;
+        let col = (i % w).checked_sub(self.base % w)?;
+        if row >= self.ny || col >= self.nx || z < self.low {
+            return None;
+        }
+        let k = (z - self.low + 1) * self.area + (row + 1) * self.stride + col + 1;
+        (k < self.cells.len()).then_some(k)
+    }
+    fn neighbors(&self, k: usize) -> [usize; 6] {
+        [
+            k - 1,
+            k + 1,
+            k - self.stride,
+            k + self.stride,
+            k - self.area,
+            k + self.area,
+        ]
+    }
+    fn feed(&mut self, r: &Recipe) -> Result<()> {
+        for k in self.open.drain(..) {
+            self.gas[k] = UNREACHED;
+        }
+        for k in self.band.drain(..) {
+            self.seen[k] = false;
+        }
+        let a = self.area;
+        let roof = self.top * a;
+        for j in 0..a {
+            let k = roof + j;
+            if self.cells[k] == 0 {
+                self.gas[k] = 1.;
+                self.open.push(k);
+            }
+        }
+        // Flood from the gas reservoir. Closed pores receive no new film.
+        let mut cursor = 0;
+        while cursor < self.open.len() {
+            if cursor % 65536 == 0 {
+                runtime::check()?;
+            }
+            let k = self.open[cursor];
+            cursor += 1;
+            let mut border = false;
+            for q in self.neighbors(k) {
+                let m = self.cells[q];
+                if m == 0 {
+                    if q < roof && self.gas[q] < 0. {
+                        self.gas[q] = 0.;
+                        self.open.push(q);
+                    }
+                } else if (m as usize) < MATERIAL_CAP {
+                    if r.grow {
+                        border |= r.seed == 0 || m == r.seed;
+                    } else if !self.seen[q] && r.rates[m as usize] > 0. {
+                        self.seen[q] = true;
+                        self.band.push(q);
+                    }
+                } else if m == GROWN {
+                    border = true;
+                }
+            }
+            if border && self.allowed[k % a] {
+                self.seen[k] = true;
+                self.band.push(k);
+            }
+        }
+        self.diffuse(r)
+    }
+    fn diffuse(&mut self, r: &Recipe) -> Result<()> {
+        let roof = self.top * self.area;
+        if r.stick == 0. {
+            for &k in &self.open {
+                self.gas[k] = 1.;
+            }
+            return Ok(());
+        }
+        // Local pore spans in physical units. Use the shorter transverse
+        // dimension for trenches, including access through lateral slots.
+        let [x, y, z] = self.pitch;
+        for &k in &self.open {
+            if k >= roof {
+                continue;
+            }
+            self.width[k] = f32::INFINITY;
+        }
+        for (stride, u) in [(1, x), (self.stride, y)] {
+            for &k in &self.open {
+                if k >= roof || self.cells[k - stride] == 0 {
+                    continue;
+                }
+                let mut end = k;
+                while self.cells[end] == 0 {
+                    end += stride;
+                }
+                if self.cells[k - stride] == EDGE && self.cells[end] == EDGE {
+                    continue;
+                }
+                let width = (end - k) as f32 * u / stride as f32;
+                for j in (k..end).step_by(stride) {
+                    self.width[j] = self.width[j].min(width);
+                }
+            }
+        }
+        // For a lateral pocket the vertical clearance also limits transport.
+        for &k in &self.open {
+            if k >= roof || self.cells[k - self.area] == 0 {
+                continue;
+            }
+            let mut end = k;
+            while end < roof && self.cells[end] == 0 {
+                end += self.area;
+            }
+            if end == roof {
+                continue;
+            }
+            let span = (end - k) as f32 * z / self.area as f32;
+            for q in (k..end).step_by(self.area) {
+                self.width[q] = self.width[q].min(span);
+            }
+        }
+        let loss = (3. * r.stick).sqrt();
+        for &k in &self.open {
+            if k >= roof {
+                continue;
+            }
+            let [l, rt, b, t, down, up] = self.neighbors(k);
+            let rates = [
+                self.gas[l].max(self.gas[rt]),
+                self.gas[b].max(self.gas[t]),
+                self.gas[down].max(self.gas[up]),
+            ];
+            let alpha = -loss / self.width[k];
+            self.gas[k] = if x == y && y == z {
+                rates[0].max(rates[1]).max(rates[2]).max(0.) * (alpha * z).exp()
+            } else {
+                (0..3)
+                    .map(|i| rates[i] * (alpha * self.pitch[i]).exp())
+                    .fold(0., f32::max)
+            };
+        }
+        if !r.high {
+            return Ok(());
+        }
+        // Finite-volume reaction-diffusion relaxation. No flux through the
+        // simulation border. Reactive walls are Robin sinks.
+        let weights = [x, y, z].map(|u| 1. / (u * u));
+        for pass in 0..24 {
+            runtime::check()?;
+            let mut err = 0f32;
+            for idx in 0..self.open.len() {
+                let k = self.open[if pass % 2 == 0 {
+                    idx
+                } else {
+                    self.open.len() - 1 - idx
+                }];
+                if k >= roof {
+                    continue;
+                }
+                let mut sum = 0.;
+                let mut w = 0.;
+                for (dir, q) in self.neighbors(k).into_iter().enumerate() {
+                    let ax = dir / 2;
+                    if self.gas[q] >= 0. {
+                        w += weights[ax];
+                        sum += weights[ax] * self.gas[q];
+                    } else if self.cells[q] != EDGE && self.cells[q] != MASK {
+                        w += 0.75 * r.stick / (self.pitch[ax] * self.width[k]);
+                    }
+                }
+                let c = sum / w.max(1e-20);
+                err = err.max((c - self.gas[k]).abs());
+                self.gas[k] = c;
+            }
+            if err < 0.0001 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+const GROWN: u8 = 252;
+// Direct characteristic tracing with voxel-exact face crossings. Travel
+// times are measured along Z. A grazing side impact can reflect once.
+impl Grid {
+    fn ray(
+        &self,
+        j: usize,
+        dir: [f32; 2],
+        shift: [f32; 2],
+        r: &Recipe,
+        hits: &mut Vec<(u32, f32)>,
+    ) {
+        let mut ray = [
+            dir[0] * self.pitch[2] / self.pitch[0],
+            dir[1] * self.pitch[2] / self.pitch[1],
+        ];
+        let step = ray.map(|q| 1. / q.abs());
+        let mut next = [shift[0] * step[0], shift[1] * step[1]];
+        let mut amp = 1. / r.rays.len() as f32;
+        let mut k = j + self.top * self.area;
+        let mut bounce = false;
+        let mut t = 0.;
+        let mut axis = 2;
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > 8 * (self.top + self.nx + self.ny) {
+                break;
+            }
+            let q = if axis == 2 {
+                // Move through an entire clear vertical interval up to the
+                // next side crossing or the highest solid in this column.
+                let clear = (k / self.area).saturating_sub(self.head[k % self.area] + 1);
+                let jump = clear.min((next[0].min(next[1]).ceil() - t) as usize);
+                if jump > 0 {
+                    k -= jump * self.area;
+                    t += jump as f32;
+                    axis = usize::from(next[1] < next[0]);
+                    if next[axis] < t {
+                        continue;
+                    }
+                    axis = 2;
+                }
+                k - self.area
+            } else {
+                let offset = if axis == 0 { 1 } else { self.stride };
+                if ray[axis] < 0. {
+                    k - offset
+                } else {
+                    k + offset
+                }
+            };
+            let m = self.cells[q];
+            if m != 0 {
+                if m == MASK {
+                    return;
+                }
+                if m == EDGE {
+                    if axis == 2 {
+                        return;
+                    }
+                    ray[axis] *= -1.;
+                } else {
+                    let reflected = if axis == 2 || bounce { 0. } else { r.reflect };
+                    // Convert the projected area carried by one incoming ray
+                    // to normal flux per exposed face.
+                    let ratio = if axis == 2 {
+                        1.
+                    } else {
+                        self.pitch[axis] / self.pitch[2]
+                    };
+                    hits.push((
+                        if r.grow { k as u32 } else { q as u32 },
+                        amp * ratio * (1. - reflected),
+                    ));
+                    if reflected == 0. {
+                        return;
+                    }
+                    ray[axis] *= -1.;
+                    amp *= reflected;
+                    bounce = true;
+                }
+            } else {
+                k = q;
+            }
+            if axis == 2 {
+                t += 1.;
+            } else {
+                next[axis] += step[axis];
+            }
+            axis = usize::from(next[1] < next[0]);
+            if next[axis] >= t {
+                axis = 2;
+            }
+        }
+    }
+    fn flux(&self, r: &Recipe, f: &mut [f32], round: usize) -> Result<()> {
+        if r.rays.is_empty() {
+            return Ok(());
+        }
+        for &k in &self.band {
+            f[k] = 0.;
+        }
+        // Cranley-Patterson shifts de-correlate successive time slices.
+        // Four rotated copies keep a centred hole symmetric.
+        let offsets: Vec<_> = (0..r.rays.len())
+            .map(|i| {
+                let n = (round + 1) as f32 + (i / 4) as f32 * 0.731;
+                let a = 0.02 + 0.96 * (n * 0.7548777).fract();
+                let b = 0.02 + 0.96 * (n * 0.5698403).fract();
+                if i % 2 == 0 {
+                    [a, b]
+                } else {
+                    [b, a]
+                }
+            })
+            .collect();
+        // Collect sparse hits in fixed order so thread count does not change
+        // roundoff at the next interface crossing.
+        if self.uniform {
+            let j = self.stride + 1;
+            f[j + (self.top - usize::from(!r.grow)) * self.area] = 1.;
+            return Ok(());
+        }
+        let trace = |j: usize, hits: &mut Vec<(u32, f32)>| {
+            if self.cells[j + self.top * self.area] != 0 {
+                return;
+            }
+            if self.head[j] + 1 == self.top {
+                let q = j + (self.top - usize::from(!r.grow)) * self.area;
+                hits.push((q as u32, 1.));
+            } else {
+                for (&d, &offset) in r.rays.iter().zip(&offsets) {
+                    self.ray(j, d, offset, r, hits);
+                }
+            }
+        };
+        for start in (0..self.area).step_by(32768) {
+            runtime::check()?;
+            let end = (start + 32768).min(self.area);
+            let hit_rows: Vec<_> = (start..end)
+                .into_par_iter()
+                .chunks(256)
+                .map(|rows| {
+                    let mut hits = Vec::with_capacity(rows.len());
+                    for j in rows {
+                        trace(j, &mut hits);
+                    }
+                    hits
+                })
+                .collect();
+            for row in hit_rows {
+                for (k, amount) in row {
+                    f[k as usize] += amount;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn speed(&self, k: usize, r: &Recipe, flux: &[f32], ion: &[f32; MATERIAL_CAP]) -> f32 {
+        let mut gradient = [0f32; 3];
+        let mut c = if r.grow { self.gas[k] } else { 0. };
+        let mut upward = false;
+        let mut horizontal = false;
+        for (side, q) in self.neighbors(k).into_iter().enumerate() {
+            let m = self.cells[q];
+            if r.grow {
+                if m != GROWN
+                    && (m == 0 || m as usize >= MATERIAL_CAP || r.seed != 0 && m != r.seed)
+                {
+                    continue;
+                }
+                upward |= side == 4;
+            } else {
+                if self.gas[q] < 0. {
+                    continue;
+                }
+                upward |= side == 5;
+                c = c.max(self.gas[q]);
+            }
+            horizontal |= side < 4;
+            gradient[side / 2] = 1. / self.pitch[side / 2];
+        }
+        // Upwind norm of the incident faces for the local interface update.
+        let normal = gradient.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let axial = if upward {
+            1. / self.pitch[2]
+        } else if horizontal {
+            gradient[0].max(gradient[1])
+        } else {
+            0.
+        };
+        match r.mode {
+            Mode::Dry => {
+                let m = self.cells[k] as usize;
+                let ions = flux[k] * ion[m];
+                let neutrals = c * r.neutral;
+                // Steady protection coverage from deposition and ion removal.
+                let protection = r.pass * neutrals / (0.03 + ions + r.pass * neutrals);
+                let ref_free = (1.03 + r.pass) / 1.03;
+                let physical = ions * (0.22 + 0.78 * neutrals);
+                let chemical = r.chemical * neutrals;
+                r.rates[m] * ref_free * (1. - protection) * (physical * axial + chemical * normal)
+                    / (1. + r.chemical)
+            }
+            Mode::Wet => r.rates[self.cells[k] as usize] * c * normal,
+            Mode::Ald => -(-r.dose * c).exp_m1() * normal,
+            Mode::Cvd => c * normal,
+            Mode::Pvd => {
+                (flux[k] * (1. - r.stick) * axial + r.stick * c * normal) * (1. - r.sputter)
+            }
+            Mode::Metal => {
+                let depth = (self.top - k / self.area) as f32 * self.pitch[2];
+                let boost = if upward {
+                    r.enhancement * depth / (depth + self.width[k].max(self.pitch[2]))
+                } else {
+                    0.
+                };
+                (1. + boost) * c * normal
+            }
+        }
+    }
+    fn initial_distance(&self, r: &Recipe) -> Result<Vec<f32>> {
+        if !r.high || !matches!(r.mode, Mode::Ald | Mode::Cvd | Mode::Wet) {
+            return Ok(vec![]);
+        }
+        let mut field: Vec<f32> = self
+            .cells
+            .iter()
+            .map(|&m| {
+                if (r.grow && (1..MATERIAL_CAP as u8).contains(&m)) || (!r.grow && m == 0) {
+                    0.
+                } else {
+                    f32::INFINITY
+                }
+            })
+            .collect();
+        let [x, y, z] = self.pitch;
+        let nz = field.len() / self.area;
+        // edt takes (row count, plane count, contiguous length).
+        distance::edt(&mut field, [self.ny + 2, nz, self.stride], [y, z, x], false)?;
+        for v in &mut field {
+            *v = v.sqrt();
+        }
+        Ok(field)
+    }
+    fn evolve(
+        &mut self,
+        v: &Volume,
+        s: &Step,
+        r: &Recipe,
+        total: f32,
+        carry: Option<&Carry>,
+    ) -> Result<(Carry, usize, Option<f32>)> {
+        let mut ion = [0.; MATERIAL_CAP];
+        for (m, i) in ion.iter_mut().enumerate() {
+            let threshold = s
+                .param("thresholdEv", v.materials.reaction(m as u8).threshold)
+                .sqrt();
+            *i = s.param("ionFlux", 1.) * (s.param("ionEv", 150.).sqrt() - threshold).max(0.)
+                / (150f32.sqrt() - law(m as u8).threshold.sqrt());
+        }
+        if let Some(prev) = carry.filter(|p| p.mat == s.mat && p.grow == r.grow) {
+            for &(i, z, f) in &prev.cells {
+                if prev.uniform && !self.uniform {
+                    for y in 0..self.ny {
+                        for x in 0..self.nx {
+                            if let Some(k) = self.at_local(v.w, self.base + y * v.w + x, z as usize)
+                            {
+                                self.progress[k] = f;
+                            }
+                        }
+                    }
+                } else if let Some(k) = self.at_local(v.w, i as usize, z as usize) {
+                    self.progress[k] = f;
+                }
+            }
+        }
+        // In precision mode initialise an implicit distance front. The
+        // signed offset of its zero level evolves only in the exposed band.
+        let distance = self.initial_distance(r)?;
+        let mut flux = vec![
+            0.;
+            if r.rays.is_empty() {
+                0
+            } else {
+                self.cells.len()
+            }
+        ];
+        let mut speed = vec![];
+        let mut elapsed = 0f32;
+        let mut rounds = 0;
+        let mut work = 0usize;
+        let mut changed = vec![];
+        let mut sealed = None;
+        let mut prev_open = 0;
+        let mut removed = 0;
+        let mut prev_top = self.top;
+        let mut first = true;
+        loop {
+            if self.uniform && !r.grow {
+                self.top = self.head[self.stride + 1] + 1;
+            }
+            self.feed(r)?;
+            if r.grow && !first && sealed.is_none() {
+                let added = (self.top - prev_top) * self.nx * self.ny;
+                if self.open.len() + removed < prev_open + added {
+                    sealed = Some(elapsed);
+                }
+            }
+            prev_top = self.top;
+            prev_open = self.open.len();
+            first = false;
+            if elapsed >= total - 1e-6 || self.band.is_empty() {
+                break;
+            }
+            work = work.saturating_add(self.open.len() + self.band.len());
+            if work > 600_000_000 || rounds >= 20000 {
+                return Err(LIMIT.into());
+            }
+            self.flux(r, &mut flux, rounds)?;
+            speed.resize(self.band.len(), 0.);
+            let rate = |k: usize| self.speed(k, r, &flux, &ion);
+            if speed.len() > 8192 {
+                speed
+                    .par_iter_mut()
+                    .zip(&self.band)
+                    .for_each(|(v, &k)| *v = rate(k));
+            } else {
+                for (x, &k) in speed.iter_mut().zip(&self.band) {
+                    *x = rate(k);
+                }
+            }
+            let peak = speed.iter().copied().fold(0., f32::max);
+            if peak <= 1e-10 {
+                break;
+            }
+            let dt = (total - elapsed).min(if r.high { 0.5 / peak } else { 1. / peak });
+            if elapsed + dt == elapsed {
+                return Err(LIMIT.into());
+            }
+            elapsed += dt;
+            rounds += 1;
+            changed.clear();
+            for (&k, &rate) in self.band.iter().zip(&speed) {
+                if rate <= 0. {
+                    continue;
+                }
+                let f = self.progress[k] + rate * dt;
+                if f >= 0.5 - 1e-6 {
+                    changed.push((k, f - 1.));
+                    self.progress[k] = 0.;
+                    self.cells[k] = if r.grow { GROWN } else { 0 };
+                } else {
+                    self.progress[k] = f;
+                }
+            }
+            removed = changed.len();
+            for &(k, remainder) in &changed {
+                let j = k % self.area;
+                let z = k / self.area;
+                if r.grow {
+                    self.head[j] = self.head[j].max(z);
+                    self.top = self.top.max(z + 1);
+                    if (self.top + 2) * self.area > self.cells.len() {
+                        return Err("물리 증착 높이 한도 초과 · 격자 높이를 늘리세요".into());
+                    }
+                } else if z == self.head[j] {
+                    while self.head[j] > 0 && self.cells[j + self.head[j] * self.area] == 0 {
+                        self.head[j] -= 1;
+                    }
+                }
+                // Transfer signed subcell offsets to the next material front.
+                let vertical = if r.grow { k + self.area } else { k - self.area };
+                for q in self.neighbors(k) {
+                    if self.seen[q] || self.progress[q] != 0. {
+                        continue;
+                    }
+                    let m = self.cells[q];
+                    if (r.grow && m == 0)
+                        || (!r.grow
+                            && m != 0
+                            && (m as usize) < MATERIAL_CAP
+                            && r.rates[m as usize] > 0.)
+                    {
+                        if q != vertical && matches!(r.mode, Mode::Dry | Mode::Pvd) {
+                            continue;
+                        }
+                        let delta = if distance.is_empty() {
+                            0.
+                        } else {
+                            let axis = if k.abs_diff(q) == self.area {
+                                2
+                            } else {
+                                usize::from(k.abs_diff(q) != 1)
+                            };
+                            let d = distance[q] - distance[k];
+                            // A shorter step occurs at curved corners. A non-
+                            // increasing distance signals a second, blocked
+                            // front. In that case keep the local face pitch.
+                            if d > 0. {
+                                (1. - d / self.pitch[axis]).clamp(0., 0.5)
+                            } else {
+                                0.
+                            }
+                        };
+                        self.progress[q] = (remainder + delta).clamp(-0.5, 0.49999);
+                    }
+                }
+            }
+        }
+        let mut next = Carry {
+            uniform: self.uniform,
+            grow: r.grow,
+            mat: s.mat,
+            cells: vec![],
+        };
+        for &k in &self.band {
+            let f = self.progress[k];
+            if f.abs() < 1e-6 {
+                continue;
+            }
+            let j = k % self.area;
+            let i = self.base + (j / self.stride - 1) * v.w + j % self.stride - 1;
+            next.cells
+                .push((i as u32, (self.low + k / self.area - 1) as u32, f));
+        }
+        Ok((next, rounds, sealed))
+    }
+    fn save(&self, v: &mut Volume, mat: u8, max: usize) -> Result<()> {
+        let mut table = HashMap::new();
+        let mut bytes = 0;
+        let mut copy = HashMap::new();
+        for (i, id) in v.ids.iter_mut().enumerate() {
+            if i % 8192 == 0 {
+                runtime::check()?;
+            }
+            let src = &v.stacks[*id as usize];
+            if let Some(k) = self.at_local(v.w, i, self.low) {
+                let mut col = src[..self.low.min(src.len())].to_vec();
+                for z in 0..self.top - 1 {
+                    let m = self.cells[k + z * self.area];
+                    col.push(match m {
+                        MASK => 0,
+                        GROWN => mat,
+                        _ => m,
+                    });
+                }
+                trim(&mut col);
+                if col.len() > max {
+                    return Err("물리 공정 높이 한도 초과".into());
+                }
+                *id = intern(&mut table, &col, &mut bytes)?;
+                if self.uniform {
+                    break;
+                }
+            } else if let Some(&key) = copy.get(id) {
+                *id = key;
+            } else {
+                let key = intern(&mut table, src, &mut bytes)?;
+                copy.insert(*id, key);
+                *id = key;
+            }
+        }
+        if self.uniform {
+            v.ids.fill(0);
+        }
+        v.stacks = unpack(table);
+        Ok(())
+    }
+}
+impl Volume {
+    pub(super) fn physical(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<()> {
+        if !mask.is_empty() && !mask.iter().any(|&v| v) {
+            return Ok(());
+        }
+        if !s.nominal().is_finite() || s.nominal() > 100000. {
+            return Err(LIMIT.into());
+        }
+        let mode = match s.op.as_str() {
+            "etch" | "hole" | "multi" => Mode::Dry,
+            "wet" | "release" => Mode::Wet,
+            "ald" | "coat" | "spacer" => Mode::Ald,
+            "cvd" => Mode::Cvd,
+            "pvd" => Mode::Pvd,
+            "metal" => Mode::Metal,
+            _ => {
+                self.carry = None;
+                return self.mechanical(s, mask, max);
+            }
+        };
+        let r = Recipe::make(s, mode);
+        let total = if s.op == "multi" {
+            s.time_s() / 60.
+        } else {
+            s.nominal()
+        };
+        let depth = if r.grow {
+            total * (1. + r.enhancement).max(2.)
+        } else {
+            total
+                * r.rates.iter().copied().fold(0., f32::max)
+                * if r.mode == Mode::Dry {
+                    (s.param("ionFlux", 1.) * s.param("neutralFlux", 1.).max(1.) * 4.).max(2.)
+                } else {
+                    1.
+                }
+        };
+        if !depth.is_finite() || depth > 1e7 {
+            return Err(LIMIT.into());
+        }
+        if total == 0. {
+            return Ok(());
+        }
+        let mut g = Grid::new(self, mask, &r, depth, max)?;
+        let (carry, n, sealed) = g.evolve(self, s, &r, total, self.carry.as_deref())?;
+        g.save(self, s.mat, max)?;
+        self.carry = Some(Arc::new(carry));
+        self.seal_nm = sealed;
+        self.physics_note = format!(
+            "표면 갱신 {n}회 · {} nm 기준",
+            (total * 100.).round() / 100.
+        );
+        if s.op == "multi" {
+            self.physics_note = format!("표면 갱신 {n}회 · {}초", s.time_s());
+        }
+        if s.op == "spacer" {
+            let mut etch = s.clone();
+            etch.op = "etch".into();
+            etch.params.insert(
+                "timeSec".into(),
+                s.nm * s.param("clearPct", 110.) * 0.01 * 60. / self.materials.reaction(s.mat).rate,
+            );
+            let first = self.physics_note.clone();
+            self.physical(&etch.with_reaction(&self.materials), mask, max)?;
+            self.physics_note = format!("증착 {first} · 식각 {}", self.physics_note);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn distance_axes_match_padded_storage() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Physics-Etch.json")).unwrap();
+    let mut engine = Engine::default();
+    let v = engine.run(&p, 0).unwrap();
+    let mut recipe = Recipe::make(&Step::new("ald", 2, 2., -1), Mode::Ald);
+    recipe.high = true;
+    let mut g = Grid::new(&v, &vec![true; v.w * v.d], &recipe, 3., 50).unwrap();
+    g.pitch = [0.5, 1., 2.];
+    g.cells.fill(0);
+    let origin = g.area + g.stride + 1;
+    g.cells[origin] = 1;
+    let d = g.initial_distance(&recipe).unwrap();
+    assert_eq!(d[origin + 1], 0.5);
+    assert_eq!(d[origin + g.stride], 1.);
+    assert_eq!(d[origin + g.area], 2.);
+    assert_eq!(d[origin + 2 + 2 * g.stride + g.area], 3.);
+}

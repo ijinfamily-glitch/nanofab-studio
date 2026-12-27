@@ -231,6 +231,15 @@ impl Project {
         let mut unique = std::collections::BTreeSet::new();
         for s in self.steps.iter().filter(|s| !s.off) {
             let mut n = s.depth_cells(z);
+            if s.physics() > 0 {
+                n = (s.with_reaction(&self.materials).nominal().min(100000.) / z).ceil() as usize;
+                if !matches!(s.op.as_str(), "cmp" | "oxide" | "epi") {
+                    passes += n as f64 * if s.physics() == 2 { 25. } else { 6. };
+                }
+                if matches!(s.op.as_str(), "wet" | "release") {
+                    n = 0;
+                }
+            }
             if matches!(s.op.as_str(), "metal" | "cvd" | "pvd") {
                 n = (n as f32
                     * s.param("bottomPct", 100.)

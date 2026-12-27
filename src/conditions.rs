@@ -1,4 +1,6 @@
 use super::*;
+#[path = "physics_controls.rs"]
+mod physics_controls;
 
 fn material(ui: &mut Ui, list: &Materials, mat: &mut u8, base: bool) {
     material_picker(ui, list, mat, base, false, 0);
@@ -119,6 +121,9 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
         } else {
             s.params.insert("stopMat".into(), stop as f32);
         }
+    }
+    if physics_controls::show(ui, list, s, u, top) {
+        return;
     }
     if s.op == "recess" {
         let mut reference = s.param("referenceMat", 0.) as u8;
@@ -729,6 +734,8 @@ fn ratios(ui: &mut Ui, list: &Materials, s: &mut Step) {
         |ui| {
             ui.label(sub(if wet {
                 "기본값 · 대상 100% · 그 외 0%"
+            } else if cmp && s.physics() > 0 {
+                "재료별 기본값 사용 · 체크하면 기준막 대비 %"
             } else if cmp {
                 "기준 100% · 0은 정지"
             } else {
@@ -767,6 +774,9 @@ fn ratios(ui: &mut Ui, list: &Materials, s: &mut Step) {
     );
 }
 pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
+    if s.physics() > 0 && s.mask < 0 && s.op != "multi" {
+        return;
+    }
     if s.mask >= 0
         || matches!(
             s.op.as_str(),
@@ -774,6 +784,7 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
         )
     {
         ui.collapsing("세부 조건", |ui| {
+            let use_physics = s.physics() > 0;
             let mut param = |k: &str, name: &str, def: f32, lo: f32, hi: f32| {
                 let mut val = *s.params.get(k).unwrap_or(&def);
                 ui.horizontal(|ui| {
@@ -800,6 +811,9 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     param(k, name, 0., -500., 500.)
                 }
                 param("corner", "사각 모서리 nm", 0., 0., 1000.);
+            }
+            if use_physics && s.op != "multi" {
+                return;
             }
             match s.op.as_str() {
                 "etch" | "hole" => {

@@ -1,9 +1,13 @@
 #[path = "contour.rs"]
 mod contour;
+#[path = "mechanics.rs"]
+mod mechanics;
 #[path = "precision.rs"]
 mod precision;
 #[path = "profile.rs"]
 mod profile;
+#[path = "transport.rs"]
+mod transport;
 use crate::model::*;
 use rayon::prelude::*;
 use std::{collections::HashMap, sync::Arc};
@@ -21,6 +25,8 @@ pub struct Volume {
     pub origin: [i64; 2],
     pub peak: usize,
     pub seal_nm: Option<f32>,
+    pub physics_note: String,
+    pub carry: Option<Arc<transport::Carry>>,
     pub ids: Vec<u32>,
     pub stacks: Vec<Vec<u8>>,
 }
@@ -44,6 +50,7 @@ impl Volume {
     }
     pub fn bytes(&self) -> usize {
         self.ids.capacity() * 4
+            + self.carry.as_ref().map_or(0, |c| c.bytes())
             + self.stacks.capacity() * 24
             + self.stacks.iter().map(Vec::capacity).sum::<usize>()
     }
@@ -71,6 +78,7 @@ impl Volume {
             return Err("좌표 범위 초과".into());
         }
         let mut v = Self::new(&p.die);
+        v.materials = p.materials.clone();
         let mut change = None;
         for (i, s) in p.steps[..=end].iter().enumerate() {
             crate::runtime::check()?;
@@ -91,6 +99,8 @@ impl Volume {
             origin: d.origin,
             peak: 0,
             seal_nm: None,
+            physics_note: String::new(),
+            carry: None,
             pitch: d.axes(),
             ids: vec![0; d.w * d.d],
             stacks: vec![vec![]],
@@ -98,6 +108,7 @@ impl Volume {
     }
     fn apply(&mut self, p: &Project, s: &Step) -> Result<(), String> {
         self.seal_nm = None;
+        self.physics_note.clear();
         if s.off {
             return Ok(());
         }
@@ -112,6 +123,10 @@ impl Volume {
         let mask = pattern(p, s);
         crate::runtime::check()?;
         let max = p.die.z_limit();
+        if s.physics() > 0 {
+            return self.physical(&s.with_reaction(&p.materials), &mask, max);
+        }
+        self.carry = None;
         let side = match op {
             "ald" | "coat" | "metal" | "spacer" | "wet" | "release" | "strip" | "lateral" => n,
             "cvd" | "pvd" => (n as f32 * s.param("side", if op == "cvd" { 60. } else { 10. })
@@ -1001,6 +1016,8 @@ impl Checkpoint {
                 origin: v.origin,
                 peak: v.peak,
                 seal_nm: v.seal_nm,
+                physics_note: v.physics_note.clone(),
+                carry: v.carry.clone(),
                 pitch: v.pitch,
             }),
             keys,
@@ -1202,7 +1219,8 @@ fn local(s: &Step) -> bool {
             | "silicide"
             | "clean"
             | "recess"
-    ) && !s.params.contains_key("profileCd")
+    ) && s.physics() == 0
+        && !s.params.contains_key("profileCd")
         && !s.params.contains_key("prAngle")
         && !s.params.contains_key("euclidean")
         && (s.op != "recess" || s.recess_target())

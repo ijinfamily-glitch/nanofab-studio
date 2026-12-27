@@ -35,14 +35,16 @@ pub enum Kind {
     Other,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     pub name: String,
     pub rgb: [u8; 3],
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinetics: Option<crate::kinetics::MaterialLaw>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Materials(pub Vec<Material>);
 
@@ -55,6 +57,11 @@ impl Materials {
     }
     fn custom(&self, id: usize) -> Option<&Material> {
         self.0.get(id.checked_sub(MAT.len())?)
+    }
+    pub fn reaction(&self, id: u8) -> crate::kinetics::MaterialLaw {
+        self.custom(id as usize)
+            .and_then(|m| m.kinetics)
+            .unwrap_or_else(|| crate::kinetics::law(id))
     }
     pub fn name(&self, id: usize) -> &str {
         MAT.get(id)
@@ -96,6 +103,15 @@ impl Materials {
             ));
         }
         for (i, m) in self.0.iter().enumerate() {
+            if let Some(k) = m.kinetics {
+                if !(0.001..=10000.).contains(&k.rate)
+                    || !(0.0..=1000.).contains(&k.threshold)
+                    || !(0.0..=1.).contains(&k.stick)
+                    || !(0.0001..=100.).contains(&k.preston)
+                {
+                    return Err(format!("{} 재료 반응 계수 범위 오류", m.name));
+                }
+            }
             let name = &m.name;
             if name.is_empty()
                 || name.trim() != name
@@ -537,7 +553,7 @@ impl Project {
                         }) && v.fract() == 0.
                     }
                     "seconds" => op == "multi" && (0.01..=36000.).contains(v),
-                    _ => false,
+                    _ => crate::kinetics::valid(op, key, *v),
                 };
                 if !valid {
                     return Err(format!("{}단계 {} 옵션 미지원 또는 범위 초과", i + 1, key));
@@ -551,7 +567,9 @@ impl Project {
             {
                 return Err(format!("{}단계 재료별 비율 오류", i + 1));
             }
-            if op == "ald" && !(1..=d.z_limit()).contains(&s.depth_cells(z)) {
+            if op == "ald"
+                && (s.depth_cells(z) > d.z_limit() || s.physics() == 0 && s.depth_cells(z) == 0)
+            {
                 return Err(format!(
                     "{}단계 ALD 총 두께가 격자 범위를 벗어납니다",
                     i + 1

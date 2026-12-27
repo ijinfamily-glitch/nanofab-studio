@@ -59,7 +59,7 @@ impl Plan {
             if i != self.step && (!self.shared || s.mask != mask) {
                 continue;
             }
-            if s.param("profileCd", 0.) == 1. && delta[2] != 0. {
+            if s.physics() == 0 && s.param("profileCd", 0.) == 1. && delta[2] != 0. {
                 for key in ["topCd", "midCd", "bottomCd"] {
                     if let Some(n) = s.params.get_mut(key) {
                         if *n > 0. {
@@ -189,7 +189,12 @@ impl Margins {
         } else {
             p.steps
                 .iter()
-                .position(|s| !s.off && s.mask >= 0 && s.param("profileCd", 0.) == 1.)
+                .position(|s| {
+                    !s.off
+                        && s.mask >= 0
+                        && (s.param("profileCd", 0.) == 1.
+                            || s.physics() > 0 && matches!(s.op.as_str(), "multi" | "etch"))
+                })
                 .or_else(|| {
                     p.steps.iter().rposition(|s| {
                         !s.off

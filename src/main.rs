@@ -6,6 +6,7 @@ mod engine;
 mod gds;
 mod grid;
 mod inspect;
+mod kinetics;
 mod limit;
 mod metrology;
 mod model;

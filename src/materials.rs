@@ -142,6 +142,48 @@ impl Dialog {
                 Kind::Conductor => "다른 도체에 닿으면 배선 연결 검사에서 연결된 것으로 봅니다.",
                 Kind::Insulator => "구조 분석에서 이 재료의 수직 최소 두께를 검사할 수 있습니다.",
             }));
+            ui.collapsing("물리 모드 · 재료 반응 계수", |ui| {
+                let mut k = self
+                    .draft
+                    .kinetics
+                    .unwrap_or_else(|| crate::kinetics::law(MAT.len() as u8));
+                ui.label(sub("별도 설정이 없는 단계에서 이 값을 사용합니다."));
+                let mut changed = false;
+                Grid::new("material-reaction")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (label, v, lo, hi, speed) in [
+                            (
+                                "기준 건식 식각 속도 (nm/min)",
+                                &mut k.rate,
+                                0.001,
+                                10000.,
+                                0.1,
+                            ),
+                            ("반응 문턱 (eV)", &mut k.threshold, 0., 1000., 0.1),
+                            ("건식 식각 부착 확률", &mut k.stick, 0., 1., 0.001),
+                            ("CMP 계수 (nm/(kPa·m))", &mut k.preston, 0.0001, 100., 0.001),
+                        ] {
+                            ui.label(label);
+                            changed |= ui
+                                .add(
+                                    DragValue::new(v)
+                                        .range(lo..=hi)
+                                        .speed(speed)
+                                        .max_decimals(4),
+                                )
+                                .changed();
+                            ui.end_row();
+                        }
+                    });
+                if changed {
+                    self.draft.kinetics = Some(k);
+                }
+                if self.draft.kinetics.is_some() && ui.small_button("기본 계수 복원").clicked()
+                {
+                    self.draft.kinetics = None;
+                }
+            });
             let new = self.index == list.0.len();
             let mut candidate = list.clone();
             let mut material = self.draft.clone();

@@ -22,6 +22,12 @@ pub(super) fn preset(op: &str, has_masks: bool) -> Step {
         _ => 2,
     };
     let mut s = Step::new(op, mat, 20., -1);
+    if crate::kinetics::supported(op) {
+        s.params.insert("physics".into(), 1.);
+        if !matches!(op, "ald" | "spacer" | "multi") {
+            s.params.insert("timeSec".into(), s.time_s());
+        }
+    }
     if op == "cmp" {
         s.params.insert("cmpRemoval".into(), 1.);
     }

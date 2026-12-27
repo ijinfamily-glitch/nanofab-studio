@@ -53,9 +53,13 @@ impl Sweep {
             "ald" if s.params.contains_key("cycles") => {
                 (Some("cycles"), s.param("cycles", 1.), 1., 100000., " 회")
             }
+            "ald" if s.physics() > 0 => (Some("cycles"), (s.nm * 10.).round(), 1., 100000., " 회"),
+            _ if s.physics() > 0 && s.op != "spacer" => {
+                (Some("timeSec"), s.time_s(), 0.01, 36000., " 초")
+            }
             _ => (None, s.nm, step, 10000., " nm"),
         };
-        let min = if matches!(s.op.as_str(), "cmp" | "recess") {
+        let min = if s.physics() == 0 && matches!(s.op.as_str(), "cmp" | "recess") {
             0.
         } else {
             step

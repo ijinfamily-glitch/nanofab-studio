@@ -380,7 +380,7 @@ impl Studio {
                         ui.label(sub(format!("계산 측벽각 {:.2}° · 0은 비교에서 제외",a.angle)));
                     }else{ui.label(sub("양쪽 벽 사이의 열린 개구를 클릭하세요."));}
                     let s=&self.p.steps[o.idx];
-                    let etch=matches!(s.op.as_str(),"etch"|"hole"|"multi");
+                    let etch=s.physics()==0 && matches!(s.op.as_str(),"etch"|"hole"|"multi");
                     ui.separator();
                     let save=ui.button("이 단계에 정렬값과 실측값 저장").clicked();
                     let do_fit=ui.add_enabled(etch&&actual.is_some()&&o.fit.targets.iter().any(|&n|n>0.),Button::new("CD · 깊이 보정 적용").fill(PALE)).clicked();
