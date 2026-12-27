@@ -211,42 +211,21 @@ impl Volume {
     ) -> Result<(), String> {
         let w = self.w;
         let [sx, sy, sz] = self.pitch.map(crate::grid::ticks).map(|n| n as u32);
-        let mut dist: Vec<u32> = self
+        let mut dist: Vec<_> = self
             .ids
             .iter()
             .enumerate()
-            .map(|(i, &k)| {
-                let top = self.stacks[k as usize].last().copied().unwrap_or(0);
-                if (mask.is_empty() || mask[i]) && top == s.mat {
+            .map(|(i, &id)| {
+                let open =
+                    (mask.is_empty() || mask[i]) && self.stacks[id as usize].last() == Some(&s.mat);
+                if open {
                     u32::MAX
                 } else {
                     0
                 }
             })
             .collect();
-        let advance = |a: u32, step: u32| {
-            if a == 0 {
-                step
-            } else {
-                a.saturating_add(2 * step)
-            }
-        };
-        for i in 0..dist.len() {
-            if i >= w {
-                dist[i] = dist[i].min(advance(dist[i - w], sy))
-            }
-            if i % w > 0 {
-                dist[i] = dist[i].min(advance(dist[i - 1], sx))
-            }
-        }
-        for i in (0..dist.len()).rev() {
-            if i + w < dist.len() {
-                dist[i] = dist[i].min(advance(dist[i + w], sy))
-            }
-            if i % w + 1 < w {
-                dist[i] = dist[i].min(advance(dist[i + 1], sx))
-            }
-        }
+        wall_distance(&mut dist, w, sx, sy)?;
         let slope = s.param("angle", 90.).to_radians().tan();
         let mut table = HashMap::new();
         let mut lookup = HashMap::new();
@@ -670,6 +649,127 @@ fn polish(c: &mut Vec<u8>, s: &Step, target: usize, dish: usize) {
     }
 }
 
+// Multi-source distance transform. Equal distances choose the lower source ID.
+pub(crate) fn nearest_xy(v: &Volume, sites: &mut [(u32, u32)]) -> Result<(), String> {
+    for (lines, len, stride, base, pitch) in [
+        (v.d, v.w, 1, v.w, v.pitch[0]),
+        (v.w, v.d, v.w, 1, v.pitch[1]),
+    ] {
+        let cost = crate::grid::ticks(pitch) as u32;
+        for line in 0..lines {
+            if line % 64 == 0 {
+                crate::runtime::check()?;
+            }
+            for rev in [false, true] {
+                let mut prev = (u32::MAX, u32::MAX);
+                for k in 0..len {
+                    let i = line * base + stride * if rev { len - 1 - k } else { k };
+                    sites[i] = sites[i].min((prev.0.saturating_add(cost), prev.1));
+                    prev = sites[i];
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reference_planes(v: &Volume, s: &Step) -> Result<Vec<(u32, u32)>, String> {
+    let reference = s.param("referenceMat", 0.) as u8;
+    let radius = s.param("reachNm", 0.);
+    let mut sites: Vec<_> = v
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            if v.stacks[id as usize].last() == Some(&reference) {
+                (0, i as u32)
+            } else {
+                (u32::MAX, u32::MAX)
+            }
+        })
+        .collect();
+    nearest_xy(v, &mut sites)?;
+    for (dist, source) in &mut sites {
+        if *source == u32::MAX || (radius > 0. && *dist as f32 / 10. > radius) {
+            *source = u32::MAX;
+        } else {
+            *source = v.stacks[v.ids[*source as usize] as usize].len() as u32;
+        }
+    }
+    Ok(sites)
+}
+
+// Twice the XY distance to the opening edge, in tenths of a nanometre.
+fn wall_distance(dist: &mut [u32], w: usize, sx: u32, sy: u32) -> Result<(), String> {
+    let advance = |a: u32, step: u32| {
+        if a == 0 {
+            step
+        } else {
+            a.saturating_add(2 * step)
+        }
+    };
+    for i in 0..dist.len() {
+        if i % 65536 == 0 {
+            crate::runtime::check()?;
+        }
+        if i >= w {
+            dist[i] = dist[i].min(advance(dist[i - w], sy))
+        }
+        if i % w > 0 {
+            dist[i] = dist[i].min(advance(dist[i - 1], sx))
+        }
+    }
+    for i in (0..dist.len()).rev() {
+        if i % 65536 == 0 {
+            crate::runtime::check()?;
+        }
+        if i + w < dist.len() {
+            dist[i] = dist[i].min(advance(dist[i + w], sy))
+        }
+        if i % w + 1 < w {
+            dist[i] = dist[i].min(advance(dist[i + 1], sx))
+        }
+    }
+
+    Ok(())
+}
+
+fn material_rates(s: &Step) -> [f32; MATERIAL_CAP] {
+    let mut rates = [0.; MATERIAL_CAP];
+    for (k, v) in &s.rates {
+        rates[k.parse::<usize>().unwrap()] = *v;
+    }
+    rates
+}
+
+fn timed_etch(
+    c: &mut Vec<u8>,
+    s: &Step,
+    u: f32,
+    rates: &[f32; MATERIAL_CAP],
+    max_depth: usize,
+    drag: f64,
+) {
+    let mut budget = s.param("seconds", 60.) as f64;
+    let tolerance = (budget * f32::EPSILON as f64 * 0.5).min(0.001);
+    let stop = s.param("stopMat", 0.) as u8;
+    let start = c.len();
+    loop {
+        trim(c);
+        let Some(&m) = c.last() else { break };
+        let depth = start - c.len();
+        if depth >= max_depth || m == stop || rates[m as usize] <= 0. {
+            break;
+        }
+        // Charge each removed cell at its material rate and current depth/CD.
+        let time = 60. * u as f64 / rates[m as usize] as f64 * (1. + drag * depth as f64);
+        if time > budget + tolerance {
+            break;
+        }
+        budget -= time;
+        c.pop();
+    }
+}
 pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize, u: f32) {
     let op = s.op.as_str();
     let m = s.mat;
@@ -706,8 +806,15 @@ pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize,
             polish(c, s, n, (s.param("dish", 0.) / u).round() as usize);
         }
         "selective" | "epi" => {
-            if top == s.param("seedMat", 1.) as u8 {
+            if top == s.param("seedMat", 1.) as u8
+                || (top != 0 && top == s.param("extraSeed", 0.) as u8)
+            {
                 c.resize(c.len() + n, m)
+            } else if top != 0 && op == "selective" {
+                c.resize(
+                    c.len() + (n as f32 * s.param("leakPct", 0.) / 100.).round() as usize,
+                    m,
+                )
             }
         }
         "oxide" | "silicide" => {
@@ -737,15 +844,29 @@ pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize,
             }
         }
         "expose" => {
-            for a in c.iter_mut().rev().take_while(|a| matches!(**a, 9 | 14)) {
+            let depth = s
+                .params
+                .get("exposeNm")
+                .map_or(usize::MAX, |v| (v / u).round() as usize);
+            for a in c
+                .iter_mut()
+                .rev()
+                .take(depth)
+                .take_while(|a| matches!(**a, 9 | 14))
+            {
                 *a = 14
             }
         }
         "ash" | "develop" => {
             let before = c.len();
-            while c
-                .last()
-                .is_some_and(|&a| matches!(a, 9 | 14) && (op == "ash" || (a == 14) != s.negative))
+            let depth = s
+                .params
+                .get("ashNm")
+                .map_or(usize::MAX, |v| (v / u).round() as usize);
+            while before - c.len() < depth
+                && c.last().is_some_and(|&a| {
+                    matches!(a, 9 | 14) && (op == "ash" || (a == 14) != s.negative)
+                })
             {
                 c.pop();
             }
@@ -757,10 +878,9 @@ pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize,
                 }
             }
         }
-        "etch" | "hole" | "clean" | "spacer" | "recess" | "multi" => {
-            let mut t = if op == "multi" {
-                s.param("seconds", 60.) as f64
-            } else if s.recess_target() {
+        "multi" => timed_etch(c, s, u, &material_rates(s), usize::MAX, 0.),
+        "etch" | "hole" | "clean" | "spacer" | "recess" => {
+            let mut t = if s.recess_target() {
                 c.len().saturating_sub(n) as f64
             } else {
                 n as f64
@@ -775,12 +895,6 @@ pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize,
             };
             let stop = s.param("stopMat", 0.) as u8;
             let mut hit = false;
-            let mut rates = [0.; MATERIAL_CAP];
-            if op == "multi" {
-                for (k, v) in &s.rates {
-                    rates[k.parse::<usize>().unwrap()] = *v
-                }
-            }
             while c.len() > limit {
                 trim(c);
                 if c.len() <= limit {
@@ -790,9 +904,7 @@ pub(crate) fn modify(c: &mut Vec<u8>, s: &Step, n: usize, side: usize, h: usize,
                 if a == stop {
                     break;
                 }
-                let cost = if op == "multi" {
-                    60. * u as f64 / rates[a as usize] as f64
-                } else if a == m {
+                let cost = if a == m {
                     hit = true;
                     1.
                 } else if matches!(op, "hole" | "etch") && matches!(a, 9 | 14) {

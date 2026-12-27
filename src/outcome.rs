@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Outcome {
     pub text: String,
+    pub apertures: apertures::Apertures,
     pub site: Option<[usize; 3]>,
     pub openings: Vec<(usize, usize)>,
 }
@@ -18,17 +19,94 @@ impl Outcome {
         let xyz = |i: usize, z: usize| [i % v.w, i / v.w, z];
         let stop = s.param("stopMat", 0.) as u8;
         match s.op.as_str() {
-            "metal" | "fill" => match crate::compressed::void_report(v) {
-                Ok((n, _, site)) => {
-                    out.text = if n == 0 {
-                        "밀폐 공극 없음".into()
-                    } else {
-                        format!("밀폐 공극 {:.3} nm³", volume(n))
-                    };
-                    out.site = site;
+            "resist" | "ash" | "expose" => {
+                let mut lo = usize::MAX;
+                let mut hi = 0;
+                let mut thin = 0;
+                let mut count = 0;
+                let threshold = s.param("minPrNm", 0.);
+                let active = crate::engine::pattern(p, s);
+                let lengths: Vec<_> = v
+                    .stacks
+                    .iter()
+                    .map(|c| {
+                        c.iter()
+                            .rev()
+                            .take_while(|&&m| {
+                                if s.op == "expose" {
+                                    m == 14
+                                } else {
+                                    matches!(m, 9 | 14)
+                                }
+                            })
+                            .count()
+                    })
+                    .collect();
+                for (i, &id) in v.ids.iter().enumerate() {
+                    if !active.is_empty() && !active[i] {
+                        continue;
+                    }
+                    let n = lengths[id as usize];
+                    if n > 0 {
+                        count += 1;
+                        lo = lo.min(n);
+                        hi = hi.max(n);
+                        if s.op == "ash" || v.coordinate(2, n) < threshold {
+                            thin += 1;
+                            out.site
+                                .get_or_insert(xyz(i, v.stacks[id as usize].len() - 1));
+                        }
+                    }
                 }
-                Err(_) => out.text = "공극 검사 미완료".into(),
-            },
+                let label = match s.op.as_str() {
+                    "expose" => "감광 PR",
+                    "ash" => "남은 표면 PR",
+                    _ => "표면 PR",
+                };
+                out.text = if count == 0 {
+                    format!("{label} 없음")
+                } else {
+                    format!("{label} {}–{} nm", v.coordinate(2, lo), v.coordinate(2, hi))
+                };
+                if thin > 0 {
+                    out.text.push_str(&if s.op == "ash" {
+                        format!(" · {thin}곳")
+                    } else {
+                        format!(" · 기준 미만 {thin}곳")
+                    });
+                }
+            }
+            "recess" if s.params.contains_key("referenceMat") => {
+                if let Ok(planes) = crate::engine::reference_planes(old, s) {
+                    let active = crate::engine::pattern(p, s);
+                    let (mut missing, mut valid) = (0, 0);
+                    for (i, (_, z)) in planes.into_iter().enumerate() {
+                        let before = &old.stacks[old.ids[i] as usize];
+                        if (active.is_empty() || active[i]) && before.last() == Some(&s.mat) {
+                            if z == u32::MAX {
+                                missing += 1;
+                                out.site.get_or_insert(xyz(i, before.len() - 1));
+                            } else {
+                                valid += 1;
+                            }
+                        }
+                    }
+                    out.text = format!("기준막 확인 {valid}곳 · 미검출 {missing}곳");
+                }
+            }
+            "metal" | "fill" | "cvd" | "ald" | "pvd" | "coat" => {
+                match crate::compressed::void_report(v) {
+                    Ok((n, _, site)) => {
+                        out.text = if n == 0 {
+                            "밀폐 공극 없음".into()
+                        } else {
+                            format!("밀폐 공극 {:.3} nm³", volume(n))
+                        };
+                        out.site = site;
+                    }
+                    Err(_) => out.text = "공극 검사 미완료".into(),
+                }
+            }
             "release" => {
                 let residual: Vec<_> = v
                     .stacks
@@ -47,6 +125,9 @@ impl Outcome {
             }
             "etch" | "hole" | "multi" | "develop" | "cmp" => {
                 let mask = crate::engine::pattern(p, s);
+                if matches!(s.op.as_str(), "etch" | "hole" | "multi") {
+                    out.apertures = apertures::Apertures::measure(p, idx, old, v, &mask);
+                }
                 let pr = |m| matches!(m, Some(9 | 14));
                 let (mut total, mut hit, mut remain, mut lost) = (0, 0, 0, 0);
                 for (i, (&a, &b)) in old.ids.iter().zip(&v.ids).enumerate() {
@@ -114,14 +195,14 @@ impl Outcome {
 // distance). This is an observable footprint, not an etchant travel time.
 fn reach(mask: &[bool], old: &Volume, v: &Volume, mat: u8) -> Vec<(usize, usize)> {
     use std::collections::VecDeque;
-    let mut sites = vec![(usize::MAX, usize::MAX); mask.len()];
+    let mut sites = vec![(u32::MAX, u32::MAX); mask.len()];
     let mut result = Vec::new();
     let mut queue = VecDeque::new();
     for i in 0..mask.len() {
         if !mask[i] || sites[i].0 == 0 {
             continue;
         }
-        let id = result.len();
+        let id = result.len() as u32;
         result.push((i, 0));
         sites[i] = (0, id);
         queue.push_back(i);
@@ -140,21 +221,8 @@ fn reach(mask: &[bool], old: &Volume, v: &Volume, mat: u8) -> Vec<(usize, usize)
     if result.is_empty() {
         return result;
     }
-    for (lines, len, stride, base, pitch) in [
-        (v.d, v.w, 1, v.w, v.pitch[0]),
-        (v.w, v.d, v.w, 1, v.pitch[1]),
-    ] {
-        let cost = crate::grid::ticks(pitch);
-        for line in 0..lines {
-            for rev in [false, true] {
-                let mut prev = (usize::MAX, usize::MAX);
-                for k in 0..len {
-                    let i = line * base + stride * if rev { len - 1 - k } else { k };
-                    sites[i] = sites[i].min((prev.0.saturating_add(cost), prev.1));
-                    prev = sites[i];
-                }
-            }
-        }
+    if crate::engine::nearest_xy(v, &mut sites).is_err() {
+        return vec![];
     }
     let counts = |vol: &Volume| {
         vol.stacks
@@ -164,6 +232,7 @@ fn reach(mask: &[bool], old: &Volume, v: &Volume, mat: u8) -> Vec<(usize, usize)
     };
     let (before, after) = (counts(old), counts(v));
     for (i, (dist, id)) in sites.into_iter().enumerate() {
+        let (dist, id) = (dist as usize, id as usize);
         if before[old.ids[i] as usize] > after[v.ids[i] as usize] && dist > result[id].1 {
             result[id] = (i, dist);
         }

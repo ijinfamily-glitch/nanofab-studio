@@ -41,7 +41,9 @@ fn material_picker(
 
 pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Option<f32>) {
     let restricted = matches!(s.op.as_str(), "etch" | "hole");
-    let stop_id = if restricted {
+    let stop_id = if s.op == "recess" {
+        s.param("referenceMat", 0.) as u8
+    } else if restricted {
         s.param("stopMat", 0.) as u8
     } else {
         0
@@ -97,7 +99,9 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
                 }
                 if m == stop_id {
                     p.rect_filled(r, 6, Color32::from_white_alpha(140));
-                    resp.on_hover_text("현재 정지층입니다. 먼저 정지층을 바꾸세요.");
+                    resp.on_hover_text(
+                        "정지층 또는 기준막으로 사용 중입니다. 먼저 해당 설정을 바꾸세요.",
+                    );
                 } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     s.mat = m;
                 }
@@ -116,8 +120,24 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             s.params.insert("stopMat".into(), stop as f32);
         }
     }
+    if s.op == "recess" {
+        let mut reference = s.param("referenceMat", 0.) as u8;
+        ui.horizontal(|ui|{
+            ui.label("주변 기준막").on_hover_text("가장 가까운 노출 기준막의 윗면부터 지정한 깊이까지 제거합니다. 없음으로 바꾸면 전체 기준을 씁니다.");
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui|material_picker(ui,list,&mut reference,false,true,s.mat));
+        });
+        if reference != 0 {
+            s.params.remove("recessTarget");
+            s.params.insert("referenceMat".into(), reference as f32);
+            number(ui, s, "reachNm", "탐색 거리 nm", 0., 0., 50000.);
+            ui.label(sub("0은 거리 제한 없음 · 기준막 없으면 유지"));
+        } else {
+            s.params.remove("referenceMat");
+            s.params.remove("reachNm");
+        }
+    }
     let relative = s.cmp_removal() || (s.op == "recess" && !s.recess_target());
-    if matches!(s.op.as_str(), "cmp" | "recess") {
+    if matches!(s.op.as_str(), "cmp" | "recess") && !s.params.contains_key("referenceMat") {
         let mut mode = usize::from(relative);
         segment(
             ui,
@@ -177,6 +197,7 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
     }
     if has_nm(&s.op) && !(s.op == "ald" && s.params.contains_key("cycles")) {
         let text = match s.op.as_str() {
+            "recess" if s.params.contains_key("referenceMat") => "기준 아래",
             "recess" if s.recess_target() => "목표 높이",
             "cmp" if s.cmp_removal() => "제거 두께",
             "fill" | "cmp" => "목표 높이",
@@ -257,7 +278,7 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             }
         });
     }
-    if matches!(s.op.as_str(), "cmp" | "recess") {
+    if matches!(s.op.as_str(), "cmp" | "recess") && !s.params.contains_key("referenceMat") {
         if let Some(h) = top {
             let target = if s.cmp_removal() || (s.op == "recess" && !s.recess_target()) {
                 crate::grid::snap((h - s.nm).max(0.), u)
@@ -358,7 +379,74 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             ui.checkbox(&mut s.negative, "음성 PR");
             number(ui, s, "residueNm", "현상 잔막 nm", 0., 0., 500.);
         }
-        "resist" => number(ui, s, "planarPct", "평탄화 %", 0., 0., 100.),
+        "resist" => {
+            number(ui, s, "planarPct", "평탄화 %", 0., 0., 100.);
+            number(ui, s, "minPrNm", "최소 PR 기준 nm", 0., 0., 10000.);
+        }
+        "ash" | "expose" => {
+            let (key, title) = if s.op == "ash" {
+                ("ashNm", "일부 두께만 제거")
+            } else {
+                ("exposeNm", "노광 깊이 제한")
+            };
+            let mut on = s.params.contains_key(key);
+            if ui.checkbox(&mut on, title).changed() {
+                if on {
+                    s.params.insert(key.into(), u);
+                } else {
+                    s.params.remove(key);
+                }
+            }
+            if let Some(v) = s.params.get_mut(key) {
+                ui.horizontal(|ui| {
+                    ui.label(if key == "ashNm" {
+                        "제거 두께"
+                    } else {
+                        "노광 깊이"
+                    });
+                    if ui
+                        .add(DragValue::new(v).range(u..=10000.).speed(u).suffix(" nm"))
+                        .changed()
+                    {
+                        *v = crate::grid::snap(*v, u);
+                    }
+                });
+            }
+        }
+        "multi" => {
+            number(ui, s, "seconds", "식각 시간 (초)", 60., 0.01, 36000.);
+            number(ui, s, "angle", "측벽각 °", 90., 45., 90.);
+            number(ui, s, "arde", "ARDE 계수", 0., 0., 2.);
+            ui.label(sub("세부 조건에서 재료별 식각 속도 설정"));
+        }
+        "selective" => {
+            let mut seed = s.param("extraSeed", 0.) as u8;
+            ui.horizontal(|ui| {
+                ui.label("추가 시드");
+                material_picker(
+                    ui,
+                    list,
+                    &mut seed,
+                    false,
+                    true,
+                    s.param("seedMat", 1.) as u8,
+                );
+            });
+            if seed == 0 {
+                s.params.remove("extraSeed");
+            } else {
+                s.params.insert("extraSeed".into(), seed as f32);
+            }
+            number(ui, s, "leakPct", "비선택면 성장 %", 0., 0., 100.);
+        }
+        "cvd" => {
+            number(ui, s, "blendNm", "피복 전이 깊이 nm", 0., 0., 10000.);
+            if s.param("blendNm", 0.) > 0. {
+                ui.label(sub(
+                    "세부 조건의 상면 비율에서 바닥 비율까지 점진적으로 적용",
+                ));
+            }
+        }
         "oxide" => {
             number(ui, s, "consumePct", "Si 소모율 %", 44., 0., 100.);
             number(ui, s, "wallNm", "측벽 산화 nm", 0., 0., 500.);
@@ -456,7 +544,9 @@ fn number(ui: &mut Ui, s: &mut Step, k: &str, label: &str, default: f32, lo: f32
                     DragValue::new(&mut val)
                         .range(lo..=hi)
                         .max_decimals(3)
-                        .speed(if k == "gpcNm" {
+                        .speed(if k == "arde" {
+                            0.005
+                        } else if k == "gpcNm" {
                             0.001
                         } else if k.ends_with("Nm") {
                             0.1
@@ -609,6 +699,9 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     });
                     if seed != original {
                         s.params.insert("seedMat".into(), seed as f32);
+                        if s.param("extraSeed", 0.) == seed as f32 {
+                            s.params.remove("extraSeed");
+                        }
                     }
                 }
                 "spacer" => {
@@ -634,7 +727,6 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     ratios(ui, list, s);
                 }
                 "multi" => {
-                    param("seconds", "시간 (초)", 60., 0.01, 36000.);
                     ui.label(sub("재료별 속도 · nm/min"));
                     for i in (MAT.len()..list.len()).chain(1..MAT.len()) {
                         ui.horizontal(|ui| {

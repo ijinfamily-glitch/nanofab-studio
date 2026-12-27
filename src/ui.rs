@@ -1,4 +1,6 @@
 use crate::inspect::Plane;
+#[path = "apertures.rs"]
+mod apertures;
 #[path = "batch.rs"]
 mod batch;
 #[path = "composer.rs"]
@@ -1248,9 +1250,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.11"
+                            "1.12"
                         } else {
-                            "NanoFab Studio    1.11"
+                            "NanoFab Studio    1.12"
                         }));
                     });
                 });
@@ -1516,6 +1518,10 @@ impl Studio {
                                     s.param("cycles", 1.),
                                     s.param("gpcNm", 0.1)
                                 )
+                            } else if !s.off && s.params.contains_key("referenceMat") {
+                                format!("기준막 아래 {} nm", s.nm)
+                            } else if !s.off && s.op == "multi" {
+                                format!("{}초", s.param("seconds", 60.))
                             } else if s.off {
                                 "비활성".into()
                             } else if s.recess_target() {
@@ -1621,6 +1627,8 @@ impl Studio {
     }
     fn inspector(&mut self, ctx: &Context) {
         let mut goto = None;
+        let mut hole = None;
+        let mut export_holes = false;
         let width = if ctx.screen_rect().width() < 1220. {
             240.
         } else {
@@ -1728,6 +1736,17 @@ impl Studio {
                         }
                         if let Some(work) = self.view.as_ref().filter(|_| at_step) {
                             let report = &work.outcome;
+                            if matches!(s.op.as_str(), "etch" | "multi" | "hole") {
+                                if work.effect.is_none() || work.v.ids.len() > 1_048_576 {
+                                    ui.label(sub(
+                                        "자동 검사 범위 초과 · 관심 영역을 잘라 검사하세요.",
+                                    ));
+                                } else if s.op == "multi" && !s.params.contains_key("stopMat") {
+                                    ui.label(sub(
+                                        "정지층을 선택하면 개구별 도달률을 확인할 수 있습니다.",
+                                    ));
+                                }
+                            }
                             if !report.text.is_empty() {
                                 ui.label(sub(&report.text).color(if report.site.is_some() {
                                     Color32::from_rgb(172, 83, 0)
@@ -1740,6 +1759,12 @@ impl Studio {
                                     goto = Some(site);
                                 }
                             }
+                            hole = report.apertures.panel(
+                                ui,
+                                &work.v,
+                                self.review.marker,
+                                &mut export_holes,
+                            );
                             if !report.openings.is_empty() {
                                 ui.collapsing(
                                     format!("개구 {}개 · 측방 거리", report.openings.len()),
@@ -2003,6 +2028,24 @@ impl Studio {
             });
         if let Some(site) = goto {
             self.through(1, site);
+        }
+        if let Some(site) = hole {
+            self.through(1, site);
+            self.tab = 0;
+        }
+        if export_holes {
+            if let (Some(work), Some(path)) = (&self.view, dialog(Some("openings.csv"), "csv")) {
+                let result = std::fs::File::create(path).and_then(|file| {
+                    work.outcome
+                        .apertures
+                        .write(&work.v, &mut std::io::BufWriter::new(file))
+                });
+                self.message(
+                    result
+                        .map(|_| "개구별 검사 CSV 저장 완료".into())
+                        .map_err(|e| e.to_string()),
+                );
+            }
         }
     }
     fn center(&mut self, ui: &mut Ui) {

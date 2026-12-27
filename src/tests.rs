@@ -1631,3 +1631,138 @@ fn unseeded_mouth_closure_and_bottom_up_void_control() {
     assert_eq!(crate::compressed::void_report(&v).unwrap(), (0, 0, None));
     assert_eq!(v.at(10, 10, 17), 8);
 }
+
+#[test]
+fn multi_rates_angle_and_arde_bound_actual_removed_depth() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 6, 4., -1));
+    p.steps.push(Step::new("deposit", 2, 4., -1));
+    let mut s = tuned("multi", 7, 1., 0, &[("seconds", 10.), ("stopMat", 1.)]);
+    s.rates.insert("2".into(), 60.);
+    s.rates.insert("6".into(), 30.);
+    s.rates.insert("1".into(), 120.);
+    p.steps.push(s);
+    let mut e = Engine::default();
+    let flat = e.run(&p, 3).unwrap();
+    assert_eq!(flat.col(10, 10).len(), 11);
+    p.steps[3].params.insert("angle".into(), 45.);
+    let angled = e.run(&p, 3).unwrap();
+    assert_eq!(angled.col(5, 10).len(), 17);
+    assert_eq!(angled.col(10, 10).len(), 13);
+    assert_eq!(angled.col(3, 10).len(), 18);
+    p.steps[3].params.insert("angle".into(), 90.);
+    p.steps[3].params.insert("arde".into(), 1.);
+    // Four cells of oxide cost 4.6 s. The following two cost 2.8 and 3.0 s.
+    let slowed = e.run(&p, 3).unwrap();
+    assert_eq!(slowed.col(10, 10).len(), 13);
+    p.steps[3].params.insert("seconds".into(), 100.);
+    assert_eq!(e.run(&p, 3).unwrap().col(10, 10).len(), 10);
+    p.steps[3].rates.insert("2".into(), 0.);
+    assert_eq!(run(&p).col(10, 10).len(), 18);
+}
+#[test]
+fn local_reference_uses_real_nearby_surfaces_and_skips_missing_sites() {
+    let mut p: Project =
+        serde_json::from_str(include_str!("../examples/Local-Recess.json")).unwrap();
+    let v = run(&p);
+    assert_eq!((v.col(25, 60).len(), v.col(115, 60).len()), (46, 62));
+    assert_eq!((v.col(10, 60).len(), v.col(100, 60).len()), (52, 68));
+    p.steps[5].params.insert("reachNm".into(), 5.);
+    let v = run(&p);
+    assert_eq!(v.col(25, 60).len(), 76);
+    assert_eq!(v.col(14, 60).len(), 46);
+    p.steps[5].params.insert("referenceMat".into(), 8.);
+    assert_eq!(run(&p).col(14, 60).len(), 76);
+    p.steps[5].params.insert("referenceMat".into(), 7.);
+    assert!(p.validate().is_err());
+    p.steps[5].params.insert("referenceMat".into(), 2.);
+    p.steps[5].params.insert("recessTarget".into(), 1.);
+    assert!(p.validate().is_err());
+}
+#[test]
+fn reference_search_honors_xy_pitch() {
+    let p = sample().regrid([2.5, 1., 1.]).unwrap();
+    let v = run(&p);
+    let mut sites = vec![(u32::MAX, u32::MAX); v.ids.len()];
+    sites[1] = (0, 1);
+    sites[2 * v.w] = (0, 2);
+    crate::engine::nearest_xy(&v, &mut sites).unwrap();
+    assert_eq!(sites[0], (20, 2));
+    assert_eq!(sites[v.w + 1], (10, 1));
+}
+#[test]
+fn pr_depth_limits_and_partial_ash_leave_material_intact() {
+    let mut p = sample();
+    p.steps.extend([
+        Step::new("resist", 9, 8., -1),
+        tuned("expose", 9, 1., 0, &[("exposeNm", 3.)]),
+        Step::new("develop", 9, 1., -1),
+        tuned("ash", 9, 1., -1, &[("ashNm", 2.)]),
+    ]);
+    let a = Engine::default().run(&p, 2).unwrap();
+    assert_eq!(&a.col(9, 9)[10..], &[9, 9, 9, 9, 9, 14, 14, 14]);
+    let v = run(&p);
+    assert_eq!((v.col(10, 10).len(), v.col(0, 0).len()), (13, 16));
+    assert_eq!(v.stats()[14], 0);
+    p.steps[4].params.clear();
+    assert_eq!(run(&p).height(), 10);
+    p.steps[2].params.insert("exposeNm".into(), 0.5);
+    assert!(p.validate().is_err());
+}
+#[test]
+fn selective_two_seeds_and_background_film_are_distinct() {
+    let mut p = sample();
+    p.masks.push(Mask {
+        name: "M2".into(),
+        rects: vec![[0, 0, 4, 4]],
+        ..Default::default()
+    });
+    p.steps.extend([
+        Step::new("deposit", 6, 3., 0),
+        Step::new("deposit", 2, 3., 1),
+        tuned(
+            "selective",
+            7,
+            10.,
+            -1,
+            &[("extraSeed", 6.), ("leakPct", 20.)],
+        ),
+    ]);
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 23);
+    assert_eq!(v.col(16, 16).len(), 20);
+    assert_eq!(v.col(0, 0).len(), 15);
+    p.steps[3].params.clear();
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 13);
+    assert_eq!(v.col(0, 0).len(), 13);
+}
+#[test]
+fn cvd_blends_intermediate_plateau_coverage() {
+    let mut p = sample();
+    p.masks.push(Mask {
+        name: "low".into(),
+        rects: vec![[0, 0, 4, 4]],
+        ..Default::default()
+    });
+    p.steps.extend([
+        Step::new("deposit", 6, 10., 0),
+        Step::new("deposit", 2, 5., 1),
+        tuned(
+            "cvd",
+            7,
+            10.,
+            -1,
+            &[
+                ("topPct", 100.),
+                ("bottomPct", 20.),
+                ("blendNm", 10.),
+                ("side", 0.),
+            ],
+        ),
+    ]);
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 30);
+    assert_eq!(v.col(0, 0).len(), 21);
+    assert_eq!(v.col(19, 19).len(), 12);
+}

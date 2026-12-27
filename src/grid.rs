@@ -142,7 +142,12 @@ impl Project {
             {
                 s.nm = z;
             }
-            if !aligned(s.nm, z) || s.op == "stack" && !aligned(s.param("secondNm", 10.), z) {
+            if ["ashNm", "exposeNm"]
+                .iter()
+                .any(|k| s.params.get(*k).is_some_and(|&nm| !aligned(nm, z)))
+                || !aligned(s.nm, z)
+                || s.op == "stack" && !aligned(s.param("secondNm", 10.), z)
+            {
                 return Err(format!(
                     "{}의 막 두께를 {z} nm 격자로 표현할 수 없습니다",
                     s.name
@@ -291,7 +296,8 @@ impl Project {
                 combinations = combinations.saturating_mul(steps.min(32) + 1).min(area);
                 per_site = per_site.max(32);
             }
-            if s.params.contains_key("bow")
+            if s.params.contains_key("referenceMat")
+                || s.params.contains_key("bow")
                 || s.params.contains_key("notch")
                 || s.params.contains_key("arde")
                 || s.param("angle", 90.) < 90.

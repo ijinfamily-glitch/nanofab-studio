@@ -1,7 +1,11 @@
 // Optional geometry models, in grid cells. Disabled defaults preserve v1 recipes.
 use super::*;
 pub(super) fn enabled(s: &Step) -> bool {
-    if s.param("tilt", 0.) > 0. {
+    if s.param("tilt", 0.) > 0.
+        || s.param("angle", 90.) < 90. && s.op == "multi"
+        || s.params.contains_key("referenceMat")
+        || s.param("blendNm", 0.) > 0.
+    {
         return true;
     }
     [
@@ -22,6 +26,34 @@ pub(super) fn enabled(s: &Step) -> bool {
     .any(|k| s.params.contains_key(*k))
 }
 impl Volume {
+    fn aperture_width(&self, width: &mut [u32]) -> Result<(), String> {
+        let w = self.w;
+        let [sx, sy, _] = self.pitch.map(crate::grid::ticks);
+        for (lines, len, stride, base, step) in [(self.d, w, 1, w, sx), (w, self.d, w, 1, sy)] {
+            for j in 0..lines {
+                if j % 64 == 0 {
+                    crate::runtime::check()?;
+                }
+                let idx = |k| j * base + k * stride;
+                let mut k = 0;
+                while k < len {
+                    if width[idx(k)] == 0 {
+                        k += 1;
+                        continue;
+                    }
+                    let start = k;
+                    while k < len && width[idx(k)] != 0 {
+                        k += 1;
+                    }
+                    for l in start..k {
+                        width[idx(l)] = width[idx(l)].min(((k - start) * step) as u32);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn rewrite(
         &mut self,
         max: usize,
@@ -72,6 +104,79 @@ impl Volume {
         let nm = |k: &str| (s.param(k, 0.) / u).round() as usize;
         let pct = |k: &str| (n as f32 * s.param(k, 100.) / 100.).round() as usize;
         match s.op.as_str() {
+            "recess" => {
+                let plane = reference_planes(self, s)?;
+                self.rewrite(
+                    max,
+                    |i, _| {
+                        (
+                            if active(i) && plane[i].1 != u32::MAX {
+                                plane[i].1 as usize
+                            } else {
+                                usize::MAX
+                            },
+                            0,
+                        )
+                    },
+                    |c, z, _| {
+                        if z == usize::MAX {
+                            return;
+                        }
+                        let target = z.saturating_sub(n);
+                        while c.len() > target && c.last() == Some(&s.mat) {
+                            c.pop();
+                            trim(c);
+                        }
+                    },
+                )
+            }
+            "multi" => {
+                let rates = material_rates(s);
+                let angle = s.param("angle", 90.);
+                let arde = s.param("arde", 0.);
+                let slope = angle.to_radians().tan();
+                let stop = s.param("stopMat", 0.) as u8;
+                let mut width: Vec<_> = self
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| {
+                        let m = self.stacks[id as usize].last().copied().unwrap_or(0);
+                        if active(i) && m != stop && rates[m as usize] > 0. {
+                            u32::MAX
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                let mut dist = vec![];
+                if angle < 90. {
+                    dist = width.clone();
+                    wall_distance(&mut dist, w, sx as u32, sy as u32)?;
+                }
+                if arde > 0. {
+                    self.aperture_width(&mut width)?;
+                }
+                self.rewrite(
+                    max,
+                    |i, _| {
+                        if width[i] == 0 {
+                            return (0, 0);
+                        }
+                        let cap = if angle < 90. {
+                            (dist[i] as f32 * slope / (2 * sz) as f32).round() as usize
+                        } else {
+                            usize::MAX
+                        };
+                        (cap, width[i] as usize)
+                    },
+                    |c, cap, cd| {
+                        if cd > 0 {
+                            timed_etch(c, s, u, &rates, cap, arde as f64 * sz as f64 / cd as f64);
+                        }
+                    },
+                )
+            }
             "cvd" | "pvd" => {
                 // Sweep from the source, retaining the highest projected obstacle.
                 let tilt = s.param("tilt", 0.);
@@ -115,6 +220,9 @@ impl Volume {
                             z
                         } else if z == h {
                             z + top
+                        } else if s.param("blendNm", 0.) > 0. {
+                            let t = ((h - z) as f32 * u / s.param("blendNm", 0.)).min(1.);
+                            z + (top as f32 * (1. - t) + bottom as f32 * t).round() as usize
                         } else {
                             z + bottom
                         }
@@ -321,30 +429,7 @@ impl Volume {
                         }
                     })
                     .collect();
-                for (lines, len, stride, base, step) in
-                    [(self.d, w, 1, w, sx), (w, self.d, w, 1, sy)]
-                {
-                    for j in 0..lines {
-                        if j % 64 == 0 {
-                            crate::runtime::check()?;
-                        }
-                        let idx = |k| j * base + k * stride;
-                        let mut k = 0;
-                        while k < len {
-                            if width[idx(k)] == 0 {
-                                k += 1;
-                                continue;
-                            }
-                            let start = k;
-                            while k < len && width[idx(k)] != 0 {
-                                k += 1;
-                            }
-                            for l in start..k {
-                                width[idx(l)] = width[idx(l)].min(((k - start) * step) as u32);
-                            }
-                        }
-                    }
-                }
+                self.aperture_width(&mut width)?;
                 let arde = s.param("arde", 0.);
                 let original: Vec<_> = self
                     .ids

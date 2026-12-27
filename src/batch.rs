@@ -69,7 +69,10 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
             let (k, v) = opt.split_once('=').ok_or_else(err)?;
             let k = k.trim();
             let value = v.trim();
-            let f = if matches!(k, "stopMat" | "secondMat" | "seedMat") {
+            let f = if matches!(
+                k,
+                "stopMat" | "secondMat" | "seedMat" | "referenceMat" | "extraSeed"
+            ) {
                 value
                     .parse::<u8>()
                     .ok()

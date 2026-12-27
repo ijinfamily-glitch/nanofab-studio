@@ -407,6 +407,34 @@ impl Project {
                 let valid = match key.as_str() {
                     "dx" | "dy" | "bias" => s.mask >= 0 && v.abs() <= 1000.,
                     "corner" => s.mask >= 0 && (0.0..=1000.).contains(v),
+                    "referenceMat" => {
+                        op == "recess"
+                            && !s.recess_target()
+                            && (1.0..count as f32).contains(v)
+                            && v.fract() == 0.
+                            && *v != 14.
+                            && *v != s.mat as f32
+                    }
+                    "reachNm" => {
+                        op == "recess"
+                            && s.params.contains_key("referenceMat")
+                            && (0.0..=50000.).contains(v)
+                    }
+                    "exposeNm" => {
+                        op == "expose" && (z..=10000.).contains(v) && crate::grid::aligned(*v, z)
+                    }
+                    "ashNm" => {
+                        op == "ash" && (z..=10000.).contains(v) && crate::grid::aligned(*v, z)
+                    }
+                    "minPrNm" => op == "resist" && (0.0..=10000.).contains(v),
+                    "extraSeed" => {
+                        op == "selective"
+                            && (1.0..count as f32).contains(v)
+                            && v.fract() == 0.
+                            && *v != 14.
+                    }
+                    "leakPct" => op == "selective" && (0.0..=100.).contains(v),
+                    "blendNm" => op == "cvd" && (0.0..=10000.).contains(v),
                     "overPct" => matches!(op, "etch" | "hole") && (0.0..=500.).contains(v),
                     "planarPct" => op == "resist" && (0.0..=100.).contains(v),
                     "residueNm" => op == "develop" && (0.0..=500.).contains(v),
@@ -422,7 +450,7 @@ impl Project {
                     "footNm" => op == "spacer" && (0.0..=s.nm).contains(v),
                     "cornerNm" => op == "spacer" && (0.0..=500.).contains(v),
                     "bow" | "notch" => matches!(op, "etch" | "hole") && (0.0..=500.).contains(v),
-                    "arde" => matches!(op, "etch" | "hole") && (0.0..=2.).contains(v),
+                    "arde" => matches!(op, "etch" | "hole" | "multi") && (0.0..=2.).contains(v),
                     "topPct" | "bottomPct" => {
                         matches!(op, "cvd" | "pvd" | "metal") && (0.0..=200.).contains(v)
                     }
@@ -433,7 +461,7 @@ impl Project {
                     "windowNm" | "densityDish" | "erosion" => {
                         op == "cmp" && (0.0..=1000.).contains(v)
                     }
-                    "angle" => matches!(op, "hole" | "etch") && (45.0..=90.).contains(v),
+                    "angle" => matches!(op, "hole" | "etch" | "multi") && (45.0..=90.).contains(v),
                     "prRatio" | "selectivity" => {
                         matches!(op, "hole" | "etch") && (0.0..=1000.).contains(v)
                     }

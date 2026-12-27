@@ -228,7 +228,8 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
     let horizontal = matches!(s.op.as_str(), "cvd" | "pvd")
         && (s.params.contains_key("topPct")
             || s.params.contains_key("bottomPct")
-            || s.param("tilt", 0.) > 0.);
+            || s.param("tilt", 0.) > 0.
+            || s.param("blendNm", 0.) > 0.);
     let grow = matches!(
         s.op.as_str(),
         "ald" | "coat" | "metal" | "spacer" | "cvd" | "pvd"
