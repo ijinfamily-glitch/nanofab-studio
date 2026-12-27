@@ -14,6 +14,7 @@ pub(super) struct Row {
     pub hit: usize,
     pub depth: [usize; 2],
     center: [f32; 2],
+    probe: [usize; 2],
 }
 impl Row {
     fn status(&self) -> usize {
@@ -136,13 +137,19 @@ impl Apertures {
             // Prefer a failing cell near the middle, including for nonconvex masks.
             let mut best = f32::INFINITY;
             let mut site = [0; 3];
+            let mut probe = [0; 2];
+            let mut nearest = f32::INFINITY;
             for &i in &queue {
-                if hit < area && reached(i) {
-                    continue;
-                }
                 let (x, y) = (i % v.w, i / v.w);
                 let d = ((x as f32 - center[0]) * v.pitch[0]).powi(2)
                     + ((y as f32 - center[1]) * v.pitch[1]).powi(2);
+                if d < nearest {
+                    nearest = d;
+                    probe = [x, y];
+                }
+                if hit < area && reached(i) {
+                    continue;
+                }
                 if d < best {
                     best = d;
                     site = [x, y, v.col(x, y).len().saturating_sub(1)];
@@ -155,6 +162,7 @@ impl Apertures {
                 hit,
                 depth,
                 center,
+                probe,
             };
             out.counts[row.status()] += 1;
             out.rows.push(row);
@@ -172,13 +180,16 @@ impl Apertures {
     }
 
     pub fn write(&self, v: &Volume, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        writeln!(w,"\u{feff}opening,status,criterion,material_id,X_nm,Y_nm,top_nm,area_nm2,hit_nm2,hit_pct,min_drop_nm,max_drop_nm")?;
+        writeln!(w,"\u{feff}opening,status,criterion,material_id,X_nm,Y_nm,top_nm,area_nm2,hit_nm2,hit_pct,min_drop_nm,max_drop_nm,cd_top_nm,cd_mid_nm,cd_bottom_nm")?;
         let cell = v.pitch[0] as f64 * v.pitch[1] as f64;
         for row in &self.rows {
             let [x, y, _] = row.site;
+            let cd = crate::inspect::opening(v, row.probe[0], row.probe[1])
+                .map(|o| o.cd.map(|n| n.to_string()).join(","))
+                .unwrap_or_else(|| ",,".into());
             writeln!(
                 w,
-                "{},{},{},{},{},{},{},{:.2},{:.2},{:.4},{},{}",
+                "{},{},{},{},{},{},{},{:.2},{:.2},{:.4},{},{},{cd}",
                 row.id,
                 self.status_label(row.status()),
                 if self.stop == 0 {
@@ -240,6 +251,11 @@ impl Apertures {
                     ui.label(sub(format!("{label} {n}")).color(if n==0{MUTED}else{color}));
                 }
             });
+            let row=selected.and_then(|pos|self.rows.iter().find(|r|r.site==pos)).unwrap_or(&self.rows[0]);
+            if let Some(o)=crate::inspect::opening(v,row.probe[0],row.probe[1]){
+                let [a,b,c]=o.cd;
+                ui.label(sub(format!("#{}  X CD 상·중·하  {a} / {b} / {c} nm",row.id))).on_hover_text("개구 중심에 가장 가까운 칸에서 양쪽 벽 사이를 측정합니다.");
+            }
             if self.rows.len()<=2048{
                 let (r,resp)=ui.allocate_exact_size(vec2(ui.available_width(),92.),Sense::click());
                 ui.painter().rect_filled(r,6,WHITE);

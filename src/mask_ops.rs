@@ -15,6 +15,7 @@ pub(super) struct Options {
     pub diagonal: bool,
     pub rounding: f32,
     pub bias: f32,
+    spacing: f32,
     pub reverse: bool,
 }
 impl Drawing {
@@ -427,6 +428,25 @@ impl Editor {
             });
         }
         if n > 1 {
+            ui.horizontal(|ui| {
+                ui.label("간격");
+                ui.add(
+                    DragValue::new(&mut self.options.spacing)
+                        .range(0.0..=10000.)
+                        .speed(d.unit)
+                        .suffix(" nm"),
+                );
+                for (axis, name) in ["가로", "세로"].iter().enumerate() {
+                    if ui
+                        .small_button(*name)
+                        .on_hover_text("왼쪽 또는 아래쪽 도형 기준 · 외곽 간격과 시작선 정렬")
+                        .clicked()
+                    {
+                        let spacing = (self.options.spacing / d.unit).round();
+                        self.edit(|a| a.arrange(axis, d, Some(spacing)));
+                    }
+                }
+            });
             if n == 2 {
                 let mut pair = self
                     .drawing
@@ -449,6 +469,24 @@ impl Editor {
             });
         } else if n == 1 {
             let i = *self.drawing.selected.first().unwrap();
+            let size = |a: &Item| {
+                if let Item::Path(p) = a {
+                    p.points.len()
+                } else {
+                    4
+                }
+            };
+            let items = &self.drawing.items;
+            if items.len() > 1 && items.iter().map(size).sum::<usize>() * size(&items[i]) <= 250000
+            {
+                let min = items
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| i != j)
+                    .map(|(_, o)| gap(&items[i], o))
+                    .fold(f32::INFINITY, f32::min);
+                ui.label(sub(format!("최근접 간격  {:.2} nm", min * d.unit)));
+            }
             if let Item::Box(rect) = self.drawing.items[i] {
                 ui.collapsing("모서리 가공", |ui| {
                     let max = (rect.width().min(rect.height()) / 2.).floor();
@@ -551,8 +589,11 @@ impl Drawing {
         Ok(())
     }
     fn distribute(&mut self, k: usize, d: &Die) -> Result<(), String> {
+        self.arrange(k, d, None)
+    }
+    fn arrange(&mut self, k: usize, d: &Die, spacing: Option<f32>) -> Result<(), String> {
         let mut ids: Vec<_> = self.selected.iter().copied().collect();
-        if ids.len() < 3 {
+        if ids.len() < if spacing.is_some() { 2 } else { 3 } {
             return Err("도형을 3개 이상 선택하세요".into());
         }
         ids.sort_by(|&a, &b| {
@@ -564,7 +605,8 @@ impl Drawing {
             .iter()
             .map(|&i| self.items[i].bounds().size()[k])
             .sum::<f32>();
-        let space = (end - start - total) / (ids.len() - 1) as f32;
+        let space = spacing.unwrap_or((end - start - total) / (ids.len() - 1) as f32);
+        let line = self.items[ids[0]].bounds().min[1 - k];
         if space < 0. {
             return Err("도형이 겹칩니다. 양 끝 간격을 넓히세요".into());
         }
@@ -574,6 +616,9 @@ impl Drawing {
             let r = item.bounds();
             let mut delta = Vec2::ZERO;
             delta[k] = (pos - r.min[k]).round();
+            if spacing.is_some() {
+                delta[1 - k] = (line - r.min[1 - k]).round();
+            }
             item.translate(delta);
             if !item.valid(d) {
                 return Err("도면 경계를 확인하세요".into());
@@ -614,6 +659,19 @@ mod tests {
         e.live.before = Some(engine.run(&p, 3).unwrap());
         let q = pos2(51., 12.);
         assert_eq!(e.snap_edges(q, q, 3., &p.die).y, 13.);
+    }
+    #[test]
+    fn gap_and_edge_alignment() {
+        let mut d = Drawing::default();
+        for p in [pos2(20., 13.), pos2(3., 7.), pos2(30., 4.)] {
+            d.items
+                .push(Item::Box(Rect::from_min_size(p, vec2(4., 3.))));
+        }
+        d.selected.extend([0, 1, 2]);
+        d.arrange(0, &Die::default(), Some(6.)).unwrap();
+        assert_eq!(gap(&d.items[1], &d.items[0]), 6.);
+        assert_eq!(gap(&d.items[0], &d.items[2]), 6.);
+        assert!(d.items.iter().all(|i| i.bounds().min.y == 7.));
     }
     #[test]
     fn grid_logic() {

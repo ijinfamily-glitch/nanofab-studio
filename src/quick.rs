@@ -289,6 +289,7 @@ impl Studio {
             (Key::Num1, Go::View(0)),
             (Key::Num2, Go::View(1)),
             (Key::Num3, Go::View(2)),
+            (Key::Num4, Go::View(3)),
         ] {
             if ctx.input(|i| i.key_pressed(key)) {
                 self.execute(go);

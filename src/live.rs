@@ -75,6 +75,7 @@ fn image(
     step: usize,
     engine: &mut Engine,
     camera: Option<Camera>,
+    fast: bool,
 ) -> Result<Simulation, String> {
     let prev = engine.run(p, step.checked_sub(1).ok_or("기판 단계")?)?;
     let v = engine.run(p, step)?;
@@ -83,7 +84,7 @@ fn image(
     if label.is_empty() {
         label = format!("높이 {} nm", v.coordinate(2, v.height()));
     }
-    let image = render_volume(&v, camera)?;
+    let image = render_preview(&v, camera, fast)?;
     Ok(Simulation {
         image,
         label,
@@ -93,6 +94,9 @@ fn image(
 }
 
 fn render_volume(v: &Volume, camera: Option<Camera>) -> Result<ColorImage, String> {
+    render_preview(v, camera, false)
+}
+fn render_preview(v: &Volume, camera: Option<Camera>, fast: bool) -> Result<ColorImage, String> {
     let editor = camera.is_some();
     crate::runtime::check()?;
     let mesh = Mesh::build(v, Slice::default())?;
@@ -101,8 +105,20 @@ fn render_volume(v: &Volume, camera: Option<Camera>) -> Result<ColorImage, Strin
         v,
         &mesh,
         camera.unwrap_or_default(),
-        if editor { 720 } else { 500 },
-        if editor { 480 } else { 230 },
+        if fast {
+            360
+        } else if editor {
+            720
+        } else {
+            500
+        },
+        if fast {
+            240
+        } else if editor {
+            480
+        } else {
+            230
+        },
         false,
     );
     Ok(im)
@@ -130,7 +146,7 @@ struct PreviewResult {
     label: String,
 }
 enum Job {
-    Simulate(Arc<Project>, usize),
+    Simulate(Arc<Project>, usize, bool),
     Rotate(PreviewResult),
 }
 type Input = (u64, Job, Camera);
@@ -154,8 +170,8 @@ impl Worker {
             while let Ok((n, job, camera)) = inbox.recv() {
                 crate::runtime::begin(signal.clone(), n);
                 let result = (|| {
-                    let (p, i) = match job {
-                        Job::Simulate(p, i) => (p, i),
+                    let (p, i, fast) = match job {
+                        Job::Simulate(p, i, fast) => (p, i, fast),
                         Job::Rotate(mut result) => {
                             // Reuse both simulated volumes when only the camera moved.
                             let render = |snap: &Snapshot| -> Result<Snapshot, String> {
@@ -190,7 +206,13 @@ impl Worker {
                             original_camera = camera;
                         }
                     }
-                    let sim = image(&p, i, &mut engine, original.is_some().then_some(camera))?;
+                    let sim = image(
+                        &p,
+                        i,
+                        &mut engine,
+                        original.is_some().then_some(camera),
+                        fast,
+                    )?;
                     Ok(PreviewResult {
                         camera,
                         draft: Snapshot::new(&ctx, sim.volume, sim.image),
@@ -223,6 +245,7 @@ pub(super) struct Preview {
     due: Option<Instant>,
     output: Option<PreviewResult>,
     updating: bool,
+    fast: bool,
     rotating: bool,
     camera: Camera,
     section: SectionView,
@@ -237,6 +260,11 @@ impl Preview {
         draft: Result<Project, String>,
         source: Option<&Project>,
     ) {
+        let drag = source.is_some() && ctx.input(|i| i.pointer.primary_down());
+        if self.fast && !drag {
+            self.last = None;
+            self.fast = false;
+        }
         let p = match draft {
             Ok(p)
                 if self
@@ -260,11 +288,38 @@ impl Preview {
         let w = self
             .worker
             .get_or_insert_with(|| Worker::new(ctx.clone(), source));
-        if let Some(p) = p {
+        // Finish the in-flight draft during continuous mouse motion. On
+        // release invalidate it and request a full-size render immediately.
+        let defer = drag && self.updating && self.due.is_none() && p.is_some();
+        if defer {
+            ctx.request_repaint_after(Duration::from_millis(24));
+        }
+        if let Some(p) = p.filter(|_| !defer) {
+            self.fast = drag;
             self.last = Some((Arc::new(p), step));
             self.due = Some(
-                Instant::now() + Duration::from_millis(if source.is_some() { 90 } else { 155 }),
+                Instant::now()
+                    + Duration::from_millis(
+                        if self
+                            .last
+                            .as_ref()
+                            .is_some_and(|(p, _)| p.die.w * p.die.d <= 120_000)
+                        {
+                            if source.is_some() {
+                                24
+                            } else {
+                                40
+                            }
+                        } else if source.is_some() {
+                            64
+                        } else {
+                            100
+                        },
+                    ),
             );
+            if drag {
+                self.due = Some(Instant::now());
+            }
             self.rotating = false;
             w.ticket.fetch_add(1, Ordering::Relaxed);
             self.updating = true;
@@ -299,7 +354,7 @@ impl Preview {
                 ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
             } else if let Some((p, i)) = &self.last {
                 if w.tx
-                    .try_send((id, Job::Simulate(p.clone(), *i), self.camera))
+                    .try_send((id, Job::Simulate(p.clone(), *i, self.fast), self.camera))
                     .is_ok()
                 {
                     self.due = None;
@@ -697,6 +752,7 @@ pub(super) fn additions(prev: &Volume, now: &Volume) -> Option<Arc<Volume>> {
         pitch: now.pitch,
         origin: now.origin,
         peak: now.peak,
+        seal_nm: None,
     }))
 }
 
@@ -812,7 +868,7 @@ mod tests {
             image: img,
             previous: before,
             ..
-        } = image(&p, p.steps.len() - 1, &mut engine, None).unwrap();
+        } = image(&p, p.steps.len() - 1, &mut engine, None, false).unwrap();
         assert_eq!(
             before.height(),
             engine.run(&p, p.steps.len() - 2).unwrap().height()

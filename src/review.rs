@@ -74,6 +74,8 @@ pub(super) struct Review {
     pub limit: f32,
     pub material: usize,
     pub auto: bool,
+    pub integrated: bool,
+    pub pair: Option<[u8; 2]>,
 }
 impl Review {
     pub fn dimensions_changed(&mut self) {

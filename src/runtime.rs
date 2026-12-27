@@ -94,3 +94,7 @@ fn sample() -> Option<(f64, u64)> {
 fn sample() -> Option<(f64, u64)> {
     None
 }
+
+pub fn resident() -> usize {
+    sample().map_or(0, |(_, n)| n as usize)
+}

@@ -17,6 +17,8 @@ mod focus;
 mod live;
 #[path = "materials.rs"]
 mod materials;
+#[path = "metrics.rs"]
+mod metrics;
 #[path = "outcome.rs"]
 mod outcome;
 #[path = "probe.rs"]
@@ -27,8 +29,12 @@ mod quick;
 mod review;
 #[path = "sequence.rs"]
 mod sequence;
+#[path = "sweep.rs"]
+mod sweep;
 #[path = "tools.rs"]
 mod tools;
+#[path = "views.rs"]
+mod views;
 use crate::{
     engine::{Engine, Volume},
     model::*,
@@ -195,6 +201,9 @@ fn style(ctx: &Context) {
 }
 type Computed = Result<Arc<Volume>, String>;
 struct Analysis {
+    report: metrics::Report,
+    costs: Vec<Option<crate::engine::StageCost>>,
+    cache_bytes: usize,
     added: Option<Arc<Volume>>,
     effect: Option<live::Effect>,
     outcome: outcome::Outcome,
@@ -210,6 +219,7 @@ enum Action {
 }
 type SectionKey = (Plane, bool, Vec2, Vec2, f32, [usize; 2]);
 struct Job {
+    rules: metrics::Rules,
     id: u64,
     project: Project,
     end: usize,
@@ -219,6 +229,14 @@ struct Job {
 }
 type Inbox = Arc<Mutex<Option<Job>>>;
 struct Workspace {
+    notes: Vec<String>,
+    contact: Option<([u8; 2], f64)>,
+    costs: Vec<Option<crate::engine::StageCost>>,
+    cache_bytes: usize,
+    full: Option<Mesh>,
+    motion_scale: f32,
+    last_draw: f32,
+    quad: [Option<(Slice, TextureHandle)>; 3],
     added: Option<Arc<Volume>>,
     only_added: bool,
     v: Arc<Volume>,
@@ -240,6 +258,7 @@ pub struct Studio {
     grid_state: Die,
     review: review::Review,
     batch: batch::Batch,
+    sweep: Option<sweep::Sweep>,
     sequence: sequence::Sequence,
     tab: usize,
     opacity: [u8; MATERIAL_CAP],
@@ -325,6 +344,14 @@ impl Studio {
                     .zip(result.as_ref().ok())
                     .map(|(e, v)| outcome::Outcome::measure(&job.project, job.end, &e.previous, v))
                     .unwrap_or_default();
+                let report = result
+                    .as_ref()
+                    .ok()
+                    .map(|v| {
+                        job.rules
+                            .check(v, &outcome, effect.is_some() && v.ids.len() <= 1_048_576)
+                    })
+                    .unwrap_or_default();
                 let added = if job.compare && job.project.die.w * job.project.die.d <= 1_048_576 {
                     effect
                         .as_ref()
@@ -353,6 +380,9 @@ impl Studio {
                         start.elapsed().as_secs_f32() * 1000.,
                         detail,
                         Analysis {
+                            report,
+                            costs: engine.costs.clone(),
+                            cache_bytes: engine.cached_bytes(),
                             outcome,
                             effect,
                             trace,
@@ -389,6 +419,7 @@ impl Studio {
             docs: documents::Documents::load(),
             search: Default::default(),
             probe: None,
+            sweep: None,
             reveal_layer: false,
             pending_cut: None,
             grid_state: p.die.clone(),
@@ -483,6 +514,18 @@ impl Studio {
         let end = self.end();
         let trace = self.sequence.trace.take();
         *self.inbox.lock().unwrap() = Some(Job {
+            rules: metrics::Rules {
+                nets: self.review.nets.clone(),
+                film: self.review.integrated.then_some((
+                    if self.review.material == 0 {
+                        2
+                    } else {
+                        self.review.material as u8
+                    },
+                    self.review.limit,
+                )),
+                pair: self.review.pair,
+            },
             id: self.gen,
             project: self.p.clone(),
             end,
@@ -732,7 +775,9 @@ impl Studio {
                         self.through(axis, [x, y, v.col(x, y).len().saturating_sub(1)]);
                         self.reveal_layer = true;
                     }
-                    if self.review.auto {
+                    if self.review.integrated {
+                        self.review.findings = analysis.report.findings;
+                    } else if self.review.auto {
                         self.review.findings = crate::audit::wiring(&v, &self.review.nets);
                     }
                     let mesh = self.view.as_ref().and_then(|old| {
@@ -765,6 +810,14 @@ impl Studio {
                         });
                     }
                     self.view = Some(Workspace {
+                        notes: analysis.report.notes,
+                        contact: analysis.report.contact,
+                        costs: analysis.costs,
+                        cache_bytes: analysis.cache_bytes,
+                        full: None,
+                        motion_scale: 1.,
+                        last_draw: 0.,
+                        quad: Default::default(),
                         outcome: analysis.outcome,
                         added: analysis.added,
                         only_added: false,
@@ -808,7 +861,8 @@ impl Studio {
                 }
             }
         }
-        let modal = self.material_dialog.is_some()
+        let modal = self.sweep.is_some()
+            || self.material_dialog.is_some()
             || self.search.open
             || self.batch.open
             || self.mask.is_some()
@@ -872,6 +926,7 @@ impl Studio {
         CentralPanel::default()
             .frame(egui::Frame::NONE.fill(WHITE))
             .show(ctx, |ui| self.center(ui));
+        self.sweep_dialog(ctx);
         self.batch_dialog(ctx);
         self.comparisons(ctx);
         self.focus_window(ctx);
@@ -1164,8 +1219,8 @@ impl Studio {
                             vec2(available, 38.),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add_space(((available - 188.) * 0.5).max(0.));
-                                segment(ui, &["분할", "3D", "단면"], &mut self.mode, 59.)
+                                ui.add_space(((available - 213.) * 0.5).max(0.));
+                                segment(ui, &["분할", "3D", "단면", "4분할"], &mut self.mode, 50.)
                             },
                         );
                     });
@@ -1250,9 +1305,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.12"
+                            "1.13"
                         } else {
-                            "NanoFab Studio    1.12"
+                            "NanoFab Studio    1.13"
                         }));
                     });
                 });
@@ -1713,6 +1768,12 @@ impl Studio {
                             .filter(|_| at_step)
                             .and_then(|v| v.previous_top);
                         conditions::basic(ui, &self.p.materials, s, u, top);
+                        if !s.off
+                            && (has_nm(&s.op) || s.op == "multi")
+                            && ui.small_button("세 조건 비교  ·  A / B / C").clicked()
+                        {
+                            self.sweep = Some(sweep::Sweep::new(s, idx, self.slice, u));
+                        }
                         if at_step {
                             if let Some((changed, label)) = self
                                 .view
@@ -2059,6 +2120,11 @@ impl Studio {
             ui.centered_and_justified(|ui| ui.label("구조 계산 중…"));
             return;
         };
+        if self.mode == 3 {
+            self.four(ui, &mut ws);
+            self.view = Some(ws);
+            return;
+        }
         let bounds = ui.max_rect();
         let (mut left, mut right) = (bounds, bounds);
         if self.mode == 0 {
@@ -2114,12 +2180,14 @@ impl Studio {
                                 )
                                 .clicked()
                             {
+                                ws.full = None;
                                 ws.mesh = None;
                                 ws.frame = None;
                             }
                         } else {
                             if ws.only_added {
                                 ws.only_added = false;
+                                ws.full = None;
                                 ws.mesh = None;
                                 ws.frame = None;
                             }
@@ -2395,7 +2463,34 @@ impl Studio {
             .as_ref()
             .is_none_or(|(s, m)| *s != key || m.line != diag || m.region != self.review.box_xy)
         {
-            match Mesh::update(displayed, key, self.opacity, diag, self.review.box_xy, None) {
+            let reuse = key.cut
+                && key.axis < 2
+                && diag.is_none()
+                && self.review.box_xy.is_none()
+                && displayed.ids.len() >= 32_768
+                && self.opacity.iter().all(|&n| n == 100);
+            if reuse && ws.full.as_ref().is_none_or(|m| m.hidden() != key.hidden) {
+                ws.full = Mesh::build(
+                    displayed,
+                    Slice {
+                        cut: false,
+                        hidden: key.hidden,
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            }
+            let clipped = if reuse {
+                ws.full
+                    .as_ref()
+                    .and_then(|m| m.clipped(displayed, key, self.opacity))
+            } else {
+                None
+            };
+            match clipped.map_or_else(
+                || Mesh::update(displayed, key, self.opacity, diag, self.review.box_xy, None),
+                Ok,
+            ) {
                 Ok(m) => {
                     ws.mesh = Some((key, m));
                     ws.frame = None
@@ -2415,7 +2510,18 @@ impl Studio {
             }
         }
         let mesh = &ws.mesh.as_ref().unwrap().1;
-        let high = !resp.dragged() && scroll.abs() < 0.1;
+        let high = !resp.dragged()
+            && scroll.abs() < 0.1
+            && !ui.ctx().is_being_dragged(resp.id)
+            && !ui.input(|i| {
+                i.pointer.primary_down()
+                    && (resp.hovered()
+                        || self.mode != 1
+                            && self.slice.cut
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| ui.max_rect().contains(p)))
+            });
         let scale = if high {
             (ui.ctx().pixels_per_point() * 1.55).min(3.)
         } else if mesh.ray || mesh.len() > 35000 {
@@ -2432,7 +2538,8 @@ impl Studio {
         } else {
             5_000_000.
         };
-        let scale = scale.min((budget / r.area()).sqrt());
+        let scale =
+            (scale * if high { 1. } else { ws.motion_scale }).min((budget / r.area()).sqrt());
         let (w, h) = (
             (r.width() * scale).max(2.) as usize,
             (r.height() * scale).max(2.) as usize,
@@ -2442,7 +2549,22 @@ impl Studio {
             .as_ref()
             .is_none_or(|(c, q, f, _)| *c != self.cam || *q != high || f.w != w || f.h != h)
         {
+            let started = Instant::now();
             let (img, frame) = render::render(displayed, mesh, self.cam, w, h, high);
+            ws.last_draw = started.elapsed().as_secs_f32() * 1000.;
+            if !high {
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    ui.ctx().request_repaint_after(Duration::from_millis(60));
+                }
+                let target = if ws.last_draw > 16. {
+                    0.82
+                } else if ws.last_draw < 8. {
+                    1.1
+                } else {
+                    1.
+                };
+                ws.motion_scale = (ws.motion_scale * target).clamp(0.45, 1.);
+            }
             let img = if high {
                 downsample(img, ui.ctx().pixels_per_point() / scale)
             } else {
@@ -2533,7 +2655,12 @@ impl Studio {
                 let xyz = std::array::from_fn::<usize, 3, _>(|i| {
                     (xyz[i].floor() as usize).min(self.slice.dims(&ws.v)[i] - 1)
                 });
-                if resp.clicked()
+                if resp.clicked() && !self.pending && ui.input(|i| i.modifiers.shift) {
+                    self.play = None;
+                    self.sequence.trace = Some(xyz);
+                    self.probe = Some(xyz);
+                    self.review.marker = Some(xyz);
+                } else if resp.clicked()
                     && !self.pending
                     && (self.ab.is_none() || self.tab == 2 || ui.input(|i| i.modifiers.alt))
                 {
@@ -2679,26 +2806,32 @@ impl Studio {
         );
         if ws.section.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut tex = ColorImage::new(screen, Color32::TRANSPARENT);
-            for (y, row) in tex.pixels.chunks_mut(screen[0]).enumerate() {
-                let j = (((img.bottom()
-                    - win.top()
-                    - (y as f32 + 0.5) * win.height() / screen[1] as f32)
-                    / scale) as usize)
-                    .min(ny - 1);
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    let i = (((win.left() - img.left()
-                        + (x as f32 + 0.5) * win.width() / screen[0] as f32)
-                        / (scale * pitch)) as usize)
-                        .min(nx - 1);
-                    let m = s.raw(v, i, j);
-                    if let Some((old, _)) = &self.reference {
-                        let prior = s.raw(old, i, j);
-                        *pixel = live::difference(prior, m);
-                    } else if m != 0 && s.s.visible(m) != 0 {
-                        *pixel = v.materials.color(m)
+            use rayon::prelude::*;
+            let reference = self.reference.as_ref().map(|(v, _)| v);
+            tex.pixels
+                .par_chunks_mut(screen[0])
+                .with_min_len(24)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let j = (((img.bottom()
+                        - win.top()
+                        - (y as f32 + 0.5) * win.height() / screen[1] as f32)
+                        / scale) as usize)
+                        .min(ny - 1);
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let i = (((win.left() - img.left()
+                            + (x as f32 + 0.5) * win.width() / screen[0] as f32)
+                            / (scale * pitch)) as usize)
+                            .min(nx - 1);
+                        let m = s.raw(v, i, j);
+                        if let Some(old) = reference {
+                            let prior = s.raw(old, i, j);
+                            *pixel = live::difference(prior, m);
+                        } else if m != 0 && s.s.visible(m) != 0 {
+                            *pixel = v.materials.color(m)
+                        }
                     }
-                }
-            }
+                });
             ws.section = Some((
                 key,
                 ui.ctx()
@@ -2960,7 +3093,7 @@ impl Studio {
                 ui.set_width(485.);
                 ui.label(title("NanoFab Studio 사용법"));
                 ScrollArea::vertical().max_height(ctx.screen_rect().height()-165.).show(ui,|ui|{
-                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","단면에서 Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."] {ui.label(t);ui.add_space(4.);}
+                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D 또는 단면에서 Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 실측 보정, 전기 특성, 장비별 물리 모델은 포함하지 않습니다."] {ui.label(t);ui.add_space(4.);}
                 });
                 if button(ui,"확인",true).clicked(){self.help=false;}
             });

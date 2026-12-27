@@ -66,6 +66,9 @@ fn blend(dst: &mut u32, src: Color32) {
 }
 #[derive(Default)]
 struct Paint {
+    previous: Vec<egui::ClippedPrimitive>,
+    size: (usize, usize, f32),
+    frame: Vec<u32>,
     images: HashMap<TextureId, ColorImage>,
 }
 impl Paint {
@@ -78,6 +81,44 @@ impl Paint {
         shapes: Vec<egui::ClippedPrimitive>,
         textures: egui::TexturesDelta,
     ) {
+        // Keep complete scanlines so the rasterizer starts UV interpolation
+        // at the same X as a full repaint, including translucent triangles.
+        let mut dirty = vec![self.size != (w, h, scale); h];
+        if self.size == (w, h, scale) {
+            for i in 0..shapes.len().max(self.previous.len()) {
+                let old = self.previous.get(i);
+                let new = shapes.get(i);
+                if let (Some(a), Some(b)) = (old, new) {
+                    if let (Primitive::Mesh(x), Primitive::Mesh(y)) = (&a.primitive, &b.primitive) {
+                        if a.clip_rect == b.clip_rect
+                            && x == y
+                            && !textures.set.iter().any(|(id, _)| *id == x.texture_id)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                for item in old.into_iter().chain(new) {
+                    if let Primitive::Mesh(mesh) = &item.primitive {
+                        let r = mesh.calc_bounds().intersect(item.clip_rect);
+                        let top = ((r.top() * scale).floor() as usize).saturating_sub(1);
+                        let end = ((r.bottom() * scale).ceil() as usize)
+                            .saturating_add(1)
+                            .min(h);
+                        if top < end {
+                            dirty[top..end].fill(true);
+                        }
+                    }
+                }
+            }
+        }
+        self.size = (w, h, scale);
+        self.frame.resize(w * h, 0);
+        for (y, changed) in dirty.iter().enumerate() {
+            if *changed {
+                self.frame[y * w..(y + 1) * w].fill(0);
+            }
+        }
         for (id, delta) in textures.set {
             let size = delta.image.size();
             let src = match delta.image {
@@ -97,8 +138,8 @@ impl Paint {
                 self.images.insert(id, src);
             }
         }
-        for shape in shapes {
-            let Primitive::Mesh(mesh) = shape.primitive else {
+        for shape in &shapes {
+            let Primitive::Mesh(mesh) = &shape.primitive else {
                 continue;
             };
             let Some(tex) = self.images.get(&mesh.texture_id) else {
@@ -128,7 +169,10 @@ impl Paint {
                 let u = b.uv - a.uv;
                 let v = c.uv - a.uv;
                 let uv_delta = (u * side.y - v * axis.y) / det;
-                for y in lo..hi {
+                for (y, changed) in dirty.iter().enumerate().take(hi).skip(lo) {
+                    if !changed {
+                        continue;
+                    }
                     let py = y as f32 + 0.5;
                     let (mut l, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
                     for k in 0..3 {
@@ -146,7 +190,7 @@ impl Paint {
                     if left >= end {
                         continue;
                     }
-                    let line = &mut dst[y * w + left..y * w + end];
+                    let line = &mut self.frame[y * w + left..y * w + end];
                     if plain && flat {
                         if a.color.a() == 255 {
                             line.fill(rgb(a.color))
@@ -191,6 +235,8 @@ impl Paint {
                 }
             }
         }
+        dst.copy_from_slice(&self.frame);
+        self.previous = shapes;
         for id in textures.free {
             self.images.remove(&id);
         }
@@ -332,4 +378,60 @@ pub fn run(file: Option<PathBuf>, limited: bool) {
         next: None,
     };
     el.run_app(&mut host).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn cached_scanlines_match_full_paint_after_move_texture_and_removal() {
+    use egui::{
+        epaint::{ImageDelta, Mesh},
+        pos2, Rect, TexturesDelta,
+    };
+    let make = |y: f32| {
+        let mut m = Mesh::default();
+        m.add_colored_rect(
+            Rect::from_min_max(pos2(1., y), pos2(17., y + 5.)),
+            Color32::from_white_alpha(155),
+        );
+        egui::ClippedPrimitive {
+            clip_rect: Rect::EVERYTHING,
+            primitive: Primitive::Mesh(m),
+        }
+    };
+    let mut paint = Paint::default();
+    let mut dst = vec![0; 400];
+    for (y, color, update) in [
+        (1., Color32::WHITE, true),
+        (6., Color32::WHITE, false),
+        (6., Color32::RED, true),
+        (0., Color32::RED, false),
+    ] {
+        let mut shapes = vec![make(10.)];
+        if y > 0. {
+            shapes.push(make(y));
+        }
+        let mut delta = TexturesDelta::default();
+        delta.set.push((
+            TextureId::default(),
+            ImageDelta::full(
+                ColorImage::new([1, 1], color),
+                egui::TextureOptions::NEAREST,
+            ),
+        ));
+        for shape in &mut shapes {
+            if let Primitive::Mesh(m) = &mut shape.primitive {
+                for v in &mut m.vertices {
+                    v.uv = pos2(0.5, 0.5);
+                }
+            }
+        }
+        let mut expected = vec![0; 400];
+        Paint::default().draw(&mut expected, 20, 20, 1., shapes.clone(), delta.clone());
+        if !update {
+            delta.set.clear();
+        }
+        dst.fill(42);
+        paint.draw(&mut dst, 20, 20, 1., shapes, delta);
+        assert_eq!(dst, expected);
+    }
 }

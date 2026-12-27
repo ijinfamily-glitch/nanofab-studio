@@ -285,7 +285,12 @@ impl Project {
                 } else if s.op == "strip" {
                     1
                 } else {
-                    (s.nm / x.min(y).min(z)).round().max(1.) as usize
+                    let factor = if s.op == "wet" {
+                        s.ratios.values().copied().fold(100., f32::max) / 100.
+                    } else {
+                        1.
+                    };
+                    (s.nm * factor / x.min(y).min(z)).round().max(1.) as usize
                 };
                 passes += steps as f64
                     * if matches!(s.op.as_str(), "wet" | "release" | "strip" | "lateral") {

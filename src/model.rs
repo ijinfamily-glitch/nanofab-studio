@@ -434,7 +434,10 @@ impl Project {
                             && *v != 14.
                     }
                     "leakPct" => op == "selective" && (0.0..=100.).contains(v),
-                    "blendNm" => op == "cvd" && (0.0..=10000.).contains(v),
+                    "roundRim" => op == "spacer" && matches!(*v, 0. | 1.),
+                    "epiX" | "epiY" => op == "epi" && (0.0..=200.).contains(v),
+                    "densityPct" => op == "cmp" && (-100.0..=100.).contains(v),
+                    "blendNm" => matches!(op, "ald" | "cvd") && (0.0..=10000.).contains(v),
                     "overPct" => matches!(op, "etch" | "hole") && (0.0..=500.).contains(v),
                     "planarPct" => op == "resist" && (0.0..=100.).contains(v),
                     "residueNm" => op == "develop" && (0.0..=500.).contains(v),
@@ -507,7 +510,7 @@ impl Project {
                 }
             }
             if !s.ratios.is_empty()
-                && (!matches!(op, "cmp" | "hole" | "etch")
+                && (!matches!(op, "cmp" | "hole" | "etch" | "wet")
                     || s.ratios.iter().any(|(&m, r)| {
                         !(1..count).contains(&(m as usize)) || m == 14 || !(0.0..=1000.).contains(r)
                     }))

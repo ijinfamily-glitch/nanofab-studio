@@ -9,6 +9,10 @@ pub(super) fn enabled(s: &Step) -> bool {
         return true;
     }
     [
+        "densityPct",
+        "epiX",
+        "epiY",
+        "roundRim",
         "footNm",
         "cornerNm",
         "bow",
@@ -282,6 +286,7 @@ impl Volume {
                         .map(|&id| self.stacks[id as usize].len())
                         .collect();
                     let mut rim = vec![0usize; count];
+                    let rounded = s.param("roundRim", 0.) == 1.;
                     for (lines, len, stride, base, pitch) in
                         [(self.d, w, 1, w, sx), (w, self.d, w, 1, sy)]
                     {
@@ -289,13 +294,32 @@ impl Volume {
                             crate::runtime::check()?;
                             for rev in [false, true] {
                                 let mut distance = usize::MAX;
+                                let mut on_wall = false;
                                 let mut last = usize::MAX;
                                 for k in 0..len {
                                     let i = j * base + stride * if rev { len - 1 - k } else { k };
-                                    if heights[i] > last {
+                                    // A sloped spacer rises by one voxel at each tread.
+                                    // Measure the arc from the outside edge, once per wall.
+                                    if rounded {
+                                        let wall = active(i)
+                                            && self.stacks[self.ids[i] as usize].last()
+                                                == Some(&s.mat);
+                                        if !wall {
+                                            distance = usize::MAX;
+                                        } else if !on_wall && heights[i] > last {
+                                            distance = 0;
+                                        }
+                                        on_wall = wall;
+                                    } else if heights[i] > last {
                                         distance = 0;
                                     }
-                                    let cut = corner.saturating_sub(distance / sz);
+                                    let cut = if rounded {
+                                        let r = corner as f32;
+                                        let d = (r - distance as f32 / sz as f32).max(0.);
+                                        (r - (r * r - d * d).max(0.).sqrt()).round() as usize
+                                    } else {
+                                        corner.saturating_sub(distance / sz)
+                                    };
                                     rim[i] = rim[i].max(cut);
                                     distance = distance.saturating_add(pitch);
                                     last = heights[i];
@@ -354,16 +378,25 @@ impl Volume {
                         density[y * w + x] = ((100 * sum + area / 2) / area) as u8;
                     }
                 }
+                let response = s.param("densityPct", 0.) / 100.;
                 self.rewrite(
                     max,
-                    |i, _| {
+                    |i, c| {
                         let f = density[i] as f32 / 100.;
+                        let removal = c.len().saturating_sub(n);
+                        let adjusted = if response == 0. || removal == 0 {
+                            n
+                        } else {
+                            c.len().saturating_sub(
+                                (removal as f32 * (1. + response * f)).round() as usize
+                            )
+                        };
                         (
-                            (nm("erosion") as f32 * f).round() as usize,
+                            adjusted.saturating_sub((nm("erosion") as f32 * f).round() as usize),
                             nm("dish") + (nm("densityDish") as f32 * (1. - f)).round() as usize,
                         )
                     },
-                    |c, loss, dish| polish(c, s, n.saturating_sub(loss), dish),
+                    |c, target, dish| polish(c, s, target, dish),
                 )
             }
             "epi" => {
@@ -383,7 +416,14 @@ impl Volume {
                     })
                     .collect();
                 let mut next = heights.clone();
-                for axes in self.layers(nm("lateralNm")) {
+                let reach = nm("lateralNm");
+                let rates = ["epiX", "epiY"].map(|k| s.param(k, 100.) / 100.);
+                let counts = [0, 1].map(|axis| {
+                    (reach as f32 * u * rates[axis] / self.pitch[axis]).round() as usize
+                });
+                let rounds = counts[0].max(counts[1]).max(reach);
+                for pass in 1..=rounds {
+                    let axes = counts.map(|n| n * pass / rounds != n * (pass - 1) / rounds);
                     crate::runtime::check()?;
                     let mut changed = false;
                     for (i, a) in next.iter_mut().enumerate() {
@@ -397,14 +437,14 @@ impl Volume {
                             if !axes[axis] {
                                 continue;
                             }
-                            let v = heights[j] - slope * self.pitch[axis] / u;
+                            let v = heights[j] - slope * self.pitch[axis] / (u * rates[axis]);
                             if v > z && v > *a {
                                 *a = v;
                                 changed = true;
                             }
                         }
                     }
-                    if !changed && self.pitch == [u; 3] {
+                    if !changed && axes == [true, true] {
                         break;
                     }
                     std::mem::swap(&mut next, &mut heights);

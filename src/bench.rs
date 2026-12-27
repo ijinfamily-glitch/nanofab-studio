@@ -53,7 +53,32 @@ pub fn run() -> String {
             }
         }
         times.sort_by(f64::total_cmp);
-        report.push_str(&format!("{} | {} stacks | {} cells | {:.3} MiB stacks+IDs | {:.2} ms process | {} faces, {:.2} ms mesh | 900x450 CPU raster p50 {:.2} ms, p95 {:.2} ms\n",p.name,v.stacks.len(),v.w*v.d*v.height(),v.bytes()as f64/1048576.,calc,mesh.len(),build,times[15],times[28]));
+        let reuse = if v.ids.len() >= 32768 {
+            let full = Mesh::build(&v, Slice::default()).unwrap();
+            let mut cuts = Vec::new();
+            for i in 0..9 {
+                let now = Instant::now();
+                let Some(cut) = full.clipped(
+                    &v,
+                    Slice {
+                        pos: v.d * (i + 1) / 10,
+                        ..s
+                    },
+                    [100; crate::model::MATERIAL_CAP],
+                ) else {
+                    break;
+                };
+                std::hint::black_box(cut);
+                cuts.push(now.elapsed().as_secs_f64() * 1000.);
+            }
+            cuts.sort_by(f64::total_cmp);
+            cuts.get(4)
+                .map(|n| format!(" | cached Y cut p50 {n:.2} ms"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        report.push_str(&format!("{} | {} stacks | {} cells | {:.3} MiB stacks+IDs | {:.2} ms process | {} faces, {:.2} ms mesh | 900x450 CPU raster p50 {:.2} ms, p95 {:.2} ms{reuse}\n",p.name,v.stacks.len(),v.w*v.d*v.height(),v.bytes()as f64/1048576.,calc,mesh.len(),build,times[15],times[28]));
     }
     report
 }

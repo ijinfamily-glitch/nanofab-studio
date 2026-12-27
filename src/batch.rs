@@ -6,6 +6,7 @@ pub(super) struct Batch {
     pub open: bool,
     copy: Vec<Step>,
     group: String,
+    recipe: String,
     count: usize,
     sheet: String,
     error: String,
@@ -178,6 +179,30 @@ impl Studio {
                 .join("  →  ")));
         }
         let mut insertion = None;
+        ui.collapsing("공정 라이브러리 · 프로젝트에 저장",|ui|{
+            let mut library=self.p.extra.get("nativeRecipes").and_then(|r|serde_json::from_value::<Vec<(String,Vec<Step>)>>(r.clone()).ok()).unwrap_or_default();
+            let mut save=false;
+            ui.horizontal(|ui|{
+                ui.add(TextEdit::singleline(&mut self.batch.recipe).hint_text("묶음 이름").char_limit(36));
+                let name=self.batch.recipe.trim();
+                if ui.add_enabled(!name.is_empty()&&!steps.is_empty()&&library.len()<64&&!library.iter().any(|(n,_)|n==name),Button::new("선택 저장")).clicked(){
+                    library.push((name.to_owned(),steps.clone()));self.batch.recipe.clear();save=true;
+                }
+            });
+            ui.label(sub("현재 프로젝트의 마스크와 재료 번호를 공유합니다. 이름은 중복 없이 최대 64개까지 저장됩니다."));
+            let mut remove=None;
+            ScrollArea::vertical().id_salt("library").max_height(120.).show(ui,|ui|{
+                for (i,(name,group)) in library.iter().enumerate(){
+                    ui.horizontal(|ui|{
+                        if ui.button("뒤에 추가").clicked(){insertion=Some(Ok(group.clone()));}
+                        if ui.small_button("삭제").clicked(){remove=Some(i);}
+                        ui.label(format!("{name} · {}단계",group.len()));
+                    });
+                }
+            });
+            if let Some(i)=remove{library.remove(i);save=true;}
+            if save{self.p.extra.insert("nativeRecipes".into(),serde_json::json!(library));}
+        });
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!steps.is_empty(), Button::new("선택 복사"))

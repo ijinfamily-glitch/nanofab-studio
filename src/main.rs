@@ -18,6 +18,13 @@ fn main() {
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(16);
+    // Reserve two logical CPUs on 16-thread desktops for the event loop and OS.
+    let workers =
+        if workers == 16 && std::thread::available_parallelism().is_ok_and(|n| n.get() < 18) {
+            14
+        } else {
+            workers
+        };
     rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build_global()

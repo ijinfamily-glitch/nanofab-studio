@@ -71,6 +71,9 @@ pub struct Mesh {
     hi: [f32; 3],
 }
 impl Mesh {
+    pub fn hidden(&self) -> u32 {
+        self.slice.hidden
+    }
     pub fn len(&self) -> usize {
         self.faces.len()
     }
@@ -208,116 +211,273 @@ impl Mesh {
             }
             Some(flags)
         });
-        // Coalesce identical pairs of adjacent columns before comparing sidewalls.
+        // In row-major memory a full scan of each X boundary is cache-hostile.
+        // A contiguous prepass flags only X boundaries where a stack changes.
+        let parallel = vol.ids.len() >= 250_000 && dirty.is_none();
+        let edges = if parallel {
+            vol.ids[l[1] * vol.w..h[1] * vol.w]
+                .par_chunks(vol.w * 64)
+                .map(|group| {
+                    let mut found = vec![0u8; vol.w + 1];
+                    for row in group.chunks_exact(vol.w) {
+                        // Adjacent, contiguous lanes let LLVM vectorize the comparison.
+                        for (flag, p) in found[1..vol.w].iter_mut().zip(row.windows(2)) {
+                            *flag |= u8::from(p[0] != p[1]);
+                        }
+                    }
+                    found
+                })
+                .reduce(
+                    || vec![0u8; vol.w + 1],
+                    |mut a, b| {
+                        for (i, j) in a.iter_mut().zip(b) {
+                            *i |= j;
+                        }
+                        a
+                    },
+                )
+        } else {
+            vec![]
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let used = AtomicUsize::new(out.faces.len());
         for axis in 0..2 {
             let u = 1 - axis;
-            for y in l[axis]..=h[axis] {
-                if dirty.as_ref().is_some_and(|f| !f[axis][y]) {
-                    continue;
-                }
-                let pair = |x: usize| {
-                    let id = |b: usize| {
-                        if axis == 1 {
-                            vol.ids[b * vol.w + x]
-                        } else {
-                            vol.ids[x * vol.w + b]
-                        }
-                    };
-                    (
-                        if y > l[axis] { Some(id(y - 1)) } else { None },
-                        if y < h[axis] { Some(id(y)) } else { None },
-                    )
+            let chunk = if parallel { 64 } else { h[axis] - l[axis] + 1 };
+            let work = |start: usize| -> Option<Vec<Face>> {
+                let mut faces = Vec::new();
+                let mut emit = |f: Face| {
+                    if faces.len() % 1024 == 0
+                        && used.fetch_add(1024, Ordering::Relaxed) >= 1_500_000
+                    {
+                        return None;
+                    }
+                    faces.push(f);
+                    Some(())
                 };
-                let mut x = l[u];
-                while x < h[u] {
-                    let (a, b) = pair(x);
-                    let mut end = x + 1;
-                    while end < h[u] && pair(end) == (a, b) {
-                        end += 1
+                for y in start..(start + chunk).min(h[axis] + 1) {
+                    if parallel && axis == 0 && y != l[0] && y != h[0] && edges[y] == 0 {
+                        continue;
                     }
-                    if out.faces.len() > 1_500_000 {
-                        out.faces = vec![];
-                        out.ray = true;
-                        return Ok(out);
+                    if dirty.as_ref().is_some_and(|f| !f[axis][y]) {
+                        continue;
                     }
-                    let col = |id: Option<u32>| id.map_or(&[][..], |k| &vol.stacks[k as usize][..]);
-                    let (c, d) = (col(a), col(b));
-                    let mat = |c: &[u8], z: usize| s.visible(c.get(z).copied().unwrap_or(0));
-                    if a != b && solid {
-                        let (ha, hb) = (top(a), top(b));
-                        if ha != hb {
-                            let mut p = [0., 0., ha.min(hb) as f32];
-                            p[u] = x as f32;
-                            p[axis] = y as f32;
-                            out.faces.push(Face {
-                                p,
-                                u,
-                                v: 2,
-                                a: (end - x) as f32,
-                                b: ha.abs_diff(hb) as f32,
-                                sign: if ha > hb { 1. } else { -1. },
-                                m: 0,
-                                stack: if ha > hb { a.unwrap() } else { b.unwrap() },
-                            })
-                        }
-                    } else if a != b {
-                        let mut z = 0;
-                        let limit = h[2].min(c.len().max(d.len()));
-                        let side = |z| {
-                            let (m, n) = (mat(c, z), mat(d, z));
-                            if n == 0 && m != 0 {
-                                (m, 1.)
-                            } else if m == 0 && n != 0 {
-                                (n, -1.)
+                    let pair = |x: usize| {
+                        let id = |b: usize| {
+                            if axis == 1 {
+                                vol.ids[b * vol.w + x]
                             } else {
-                                (0, 0.)
+                                vol.ids[x * vol.w + b]
                             }
                         };
-                        while z < limit {
-                            let (m, sign) = side(z);
-                            let mut k = z + 1;
-                            while k < limit && side(k).1 == sign {
-                                k += 1
-                            }
-                            if m != 0 {
-                                let mut p = [0., 0., z as f32];
+                        (
+                            if y > l[axis] { Some(id(y - 1)) } else { None },
+                            if y < h[axis] { Some(id(y)) } else { None },
+                        )
+                    };
+                    let mut x = l[u];
+                    while x < h[u] {
+                        let (a, b) = pair(x);
+                        let mut end = x + 1;
+                        while end < h[u] && pair(end) == (a, b) {
+                            end += 1
+                        }
+                        let col =
+                            |id: Option<u32>| id.map_or(&[][..], |k| &vol.stacks[k as usize][..]);
+                        let (c, d) = (col(a), col(b));
+                        let mat = |c: &[u8], z: usize| s.visible(c.get(z).copied().unwrap_or(0));
+                        if a != b && solid {
+                            let (ha, hb) = (top(a), top(b));
+                            if ha != hb {
+                                let mut p = [0., 0., ha.min(hb) as f32];
                                 p[u] = x as f32;
                                 p[axis] = y as f32;
-                                out.faces.push(Face {
+                                emit(Face {
                                     p,
                                     u,
                                     v: 2,
                                     a: (end - x) as f32,
-                                    b: (k - z) as f32,
-                                    sign,
-                                    m,
-                                    stack: if sign > 0. { a.unwrap() } else { b.unwrap() },
-                                })
+                                    b: ha.abs_diff(hb) as f32,
+                                    sign: if ha > hb { 1. } else { -1. },
+                                    m: 0,
+                                    stack: if ha > hb { a.unwrap() } else { b.unwrap() },
+                                })?;
                             }
-                            z = k;
-                        }
-                    }
-                    if axis == 1 {
-                        if let Some(k) = b {
-                            for &(z, sign, m) in &horizontal[k as usize] {
-                                out.faces.push(Face {
-                                    p: [x as f32, y as f32, z as f32],
-                                    u: 0,
-                                    v: 1,
-                                    a: (end - x) as f32,
-                                    b: 1.,
-                                    sign,
-                                    m,
-                                    stack: k,
-                                })
+                        } else if a != b {
+                            let mut z = 0;
+                            let limit = h[2].min(c.len().max(d.len()));
+                            let side = |z| {
+                                let (m, n) = (mat(c, z), mat(d, z));
+                                if n == 0 && m != 0 {
+                                    (m, 1.)
+                                } else if m == 0 && n != 0 {
+                                    (n, -1.)
+                                } else {
+                                    (0, 0.)
+                                }
+                            };
+                            while z < limit {
+                                let (m, sign) = side(z);
+                                let mut k = z + 1;
+                                while k < limit && side(k).1 == sign {
+                                    k += 1
+                                }
+                                if m != 0 {
+                                    let mut p = [0., 0., z as f32];
+                                    p[u] = x as f32;
+                                    p[axis] = y as f32;
+                                    emit(Face {
+                                        p,
+                                        u,
+                                        v: 2,
+                                        a: (end - x) as f32,
+                                        b: (k - z) as f32,
+                                        sign,
+                                        m,
+                                        stack: if sign > 0. { a.unwrap() } else { b.unwrap() },
+                                    })?;
+                                }
+                                z = k;
                             }
                         }
+                        if axis == 1 {
+                            if let Some(k) = b {
+                                for &(z, sign, m) in &horizontal[k as usize] {
+                                    emit(Face {
+                                        p: [x as f32, y as f32, z as f32],
+                                        u: 0,
+                                        v: 1,
+                                        a: (end - x) as f32,
+                                        b: 1.,
+                                        sign,
+                                        m,
+                                        stack: k,
+                                    })?;
+                                }
+                            }
+                        }
+                        x = end;
                     }
-                    x = end;
                 }
+                Some(faces)
+            };
+            let runs: Option<Vec<_>> = if parallel {
+                (l[axis]..h[axis] + 1)
+                    .into_par_iter()
+                    .step_by(chunk)
+                    .map(work)
+                    .collect()
+            } else {
+                work(l[axis]).map(|r| vec![r])
+            };
+            let Some(runs) = runs else {
+                out.faces = vec![];
+                out.ray = true;
+                return Ok(out);
+            };
+            for run in runs {
+                out.faces.extend(run);
             }
         }
         Ok(out)
+    }
+    // Clip an immutable full mesh for XZ/YZ navigation. Only the new wall
+    // exposes interior material. It uses the same stack sampler as a full build.
+    pub fn clipped(&self, v: &Volume, s: Slice, opacity: [u8; MATERIAL_CAP]) -> Option<Self> {
+        if self.ray
+            || self.slice.cut
+            || self.line.is_some()
+            || self.region.is_some()
+            || self.opacity != opacity
+            || self.slice.hidden != s.hidden
+            || !s.cut
+            || s.axis > 1
+        {
+            return None;
+        }
+        let axis = s.axis;
+        let plane = if axis == 0 { s.pos + 1 } else { s.pos };
+        let mut out = Self {
+            ray: false,
+            line: None,
+            region: None,
+            slice: s,
+            opacity,
+            faces: Vec::with_capacity(self.faces.len()),
+            stretch: self.stretch,
+            lo: self.lo,
+            hi: self.hi,
+        };
+        if axis == 0 {
+            out.hi[0] = plane as f32;
+        } else {
+            out.lo[1] = plane as f32;
+        }
+        let z = plane as f32;
+        for mut f in self.faces.iter().copied() {
+            let origin = f.p[axis];
+            if f.u != axis && f.v != axis {
+                if (axis == 0 && origin >= z) || (axis == 1 && origin <= z) {
+                    continue;
+                }
+            } else {
+                let length = if f.u == axis { &mut f.a } else { &mut f.b };
+                if axis == 0 {
+                    *length = length.min(z - origin);
+                } else if origin < z {
+                    *length -= z - origin;
+                    f.p[axis] = z;
+                }
+                if *length <= 0. {
+                    continue;
+                }
+            }
+            out.faces.push(f);
+        }
+        let u = 1 - axis;
+        let n = if axis == 0 { v.d } else { v.w };
+        let id = |i: usize| {
+            if axis == 0 {
+                v.ids[i * v.w + s.pos]
+            } else {
+                v.ids[s.pos * v.w + i]
+            }
+        };
+        let mut i = 0;
+        while i < n {
+            let k = id(i);
+            let mut end = i + 1;
+            while end < n && id(end) == k {
+                end += 1;
+            }
+            let col = &v.stacks[k as usize];
+            let mut start = None;
+            for j in 0..=col.len() {
+                let m = s.visible(col.get(j).copied().unwrap_or(0));
+                if m != 0 {
+                    start.get_or_insert((j, m));
+                } else if let Some((first, m)) = start.take() {
+                    if out.faces.len() >= 1_500_000 {
+                        return None;
+                    }
+                    let mut p = [0., 0., first as f32];
+                    p[axis] = z;
+                    p[u] = i as f32;
+                    out.faces.push(Face {
+                        p,
+                        u,
+                        v: 2,
+                        a: (end - i) as f32,
+                        b: (j - first) as f32,
+                        sign: if axis == 0 { 1. } else { -1. },
+                        m,
+                        stack: k,
+                    });
+                }
+            }
+            i = end;
+        }
+        Some(out)
     }
 }
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]

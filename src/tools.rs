@@ -242,7 +242,7 @@ impl Studio {
     }
     pub(super) fn analysis(&mut self, ui: &mut Ui) {
         ui.add_space(5.);
-        ui.label(title("자유 단면"));
+        ui.label(title("검사와 계측"));
         let Some(v) = self.view.as_ref().map(|ws| ws.v.clone()) else {
             ui.label("계산 결과 대기 중");
             return;
@@ -251,6 +251,12 @@ impl Studio {
             ui.label("계산 중");
             return;
         }
+        self.metrics(ui, &v);
+        if self.review.integrated {
+            self.finding_ui(ui, &v);
+        }
+        ui.separator();
+        ui.label(title("자유 단면"));
         self.view_tools(ui, &v);
         ui.label(sub(if self.review.box_mode {
             "영역의 두 모서리를 찍으세요"
@@ -434,7 +440,9 @@ impl Studio {
                 }
             }
         }
-        self.finding_ui(ui, &v);
+        if !self.review.integrated {
+            self.finding_ui(ui, &v);
+        }
         self.electrical(ui, &v);
         if button(ui, "3D 공극 · Seam 검사", false).clicked() {
             self.report = vec![match crate::compressed::voids(&v) {

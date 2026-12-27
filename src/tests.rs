@@ -1766,3 +1766,172 @@ fn cvd_blends_intermediate_plateau_coverage() {
     assert_eq!(v.col(0, 0).len(), 21);
     assert_eq!(v.col(19, 19).len(), 12);
 }
+
+#[test]
+fn clipped_mesh_matches_full_sections() {
+    let mut p = sample();
+    p.steps.extend([
+        Step::new("deposit", 2, 8., 0),
+        Step::new("deposit", 5, 3., -1),
+    ]);
+    let v = run(&p);
+    for hidden in [0, 1 << 2] {
+        let full = Mesh::build(
+            &v,
+            Slice {
+                hidden,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for axis in 0..2 {
+            for pos in [0, 4, 8, 19] {
+                let s = Slice {
+                    axis,
+                    pos,
+                    cut: true,
+                    hidden,
+                };
+                let cut = full.clipped(&v, s, [100; MATERIAL_CAP]).unwrap();
+                let reference = Mesh::build(&v, s).unwrap();
+                let image = |mesh| {
+                    render(&v, mesh, Camera::default(), 290, 170, false)
+                        .0
+                        .pixels
+                };
+                let diff = image(&cut)
+                    .into_iter()
+                    .zip(image(&reference))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(diff, 0, "axis {axis} pos {pos} hidden {hidden}");
+            }
+        }
+    }
+}
+#[test]
+fn wet_rates_and_cmp_density_change_actual_layers() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 6., 0));
+    let mut wet = Step::new("wet", 2, 4., -1);
+    wet.ratios.insert(1, 50.);
+    p.steps.push(wet);
+    let v = run(&p);
+    assert_eq!(v.col(0, 0).len(), 8);
+    assert_eq!(v.col(9, 9).len(), 12);
+    p.steps[2] = tuned("cmp", 2, 14., -1, &[("densityPct", 100.)]);
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 12);
+    assert_eq!(v.col(0, 0).len(), 10);
+}
+#[test]
+fn lateral_epi_and_depth_ald() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 3, 8., 0));
+    p.steps.push(tuned(
+        "epi",
+        19,
+        4.,
+        -1,
+        &[
+            ("seedMat", 3.),
+            ("lateralNm", 2.),
+            ("facet", 45.),
+            ("epiY", 0.),
+        ],
+    ));
+    let v = run(&p);
+    assert_eq!(v.col(4, 9).last(), Some(&19));
+    assert_eq!(v.col(9, 4).last(), Some(&1));
+    p.steps[2] = tuned("ald", 4, 4., -1, &[("blendNm", 16.), ("deepPct", 0.)]);
+    let v = run(&p);
+    assert_eq!(v.col(10, 10).len(), 22);
+    assert_eq!(v.col(0, 0).len(), 12);
+}
+#[test]
+fn compressed_stripes_match_one_worker() {
+    let mut p = sample();
+    p.die.w = 160;
+    p.die.d = 128;
+    p.masks[0].rects = vec![[10, 27, 86, 120], [93, 30, 110, 124]];
+    p.steps.push(Step::new("deposit", 2, 9., 0));
+    p.steps.push(tuned(
+        "ald",
+        4,
+        3.,
+        -1,
+        &[("blendNm", 9.), ("deepPct", 45.)],
+    ));
+    let mut wet = Step::new("wet", 4, 3., -1);
+    wet.ratios.insert(2, 60.);
+    p.steps
+        .extend([wet, tuned("metal", 8, 3., -1, &[("bottomPct", 150.)])]);
+    let simulate = |n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+            .install(|| run(&p))
+    };
+    let a = simulate(1);
+    let b = simulate(4);
+    assert_eq!(a.stacks, b.stacks);
+    assert_eq!(a.ids, b.ids);
+}
+#[test]
+fn cvd_seal_on_undercut() {
+    let mut v = (*run(&sample())).clone();
+    v.stacks = vec![
+        vec![1; 12],
+        vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+        vec![1; 2],
+    ];
+    for y in 4..16 {
+        for x in 4..16 {
+            v.ids[y * 20 + x] = if (9..11).contains(&x) && (9..11).contains(&y) {
+                2
+            } else {
+                1
+            };
+        }
+    }
+    assert_eq!(crate::compressed::voids(&v).unwrap().0, 0);
+    let s = tuned(
+        "cvd",
+        4,
+        2.,
+        -1,
+        &[("side", 100.), ("topPct", 0.), ("bottomPct", 0.)],
+    );
+    crate::compressed::apply(&mut v, &s, 2, &[], 128).unwrap();
+    assert_eq!(v.seal_nm, Some(1.));
+    assert!(crate::compressed::voids(&v).unwrap().0 > 0);
+}
+#[test]
+fn incremental_mask_prefix_before_ald_matches_replay() {
+    let mut p = sample();
+    p.steps
+        .extend([Step::new("deposit", 2, 6., 0), Step::new("ald", 5, 2., -1)]);
+    let mut engine = Engine::default();
+    engine.run(&p, 2).unwrap();
+    p.masks[0].rects[0][0] += 2;
+    let patched = engine.run(&p, 2).unwrap();
+    assert!(engine.costs[1].as_ref().unwrap().partial);
+    let fresh = run(&p);
+    for i in 0..400 {
+        assert_eq!(patched.col(i % 20, i / 20), fresh.col(i % 20, i / 20));
+    }
+}
+#[test]
+fn rounded_spacer_retains_more_of_the_upper_rim() {
+    let mut p = sample();
+    p.steps.extend([
+        Step::new("deposit", 2, 10., 0),
+        tuned("spacer", 6, 4., -1, &[("cornerNm", 4.)]),
+    ]);
+    let bevel = run(&p);
+    p.steps[2].params.insert("roundRim".into(), 1.);
+    let arc = run(&p);
+    assert!(arc.stats()[6] > bevel.stats()[6]);
+    assert_eq!(arc.stats()[2], bevel.stats()[2]);
+}

@@ -16,6 +16,7 @@ pub struct Volume {
     pub pitch: [f32; 3],
     pub origin: [i64; 2],
     pub peak: usize,
+    pub seal_nm: Option<f32>,
     pub ids: Vec<u32>,
     pub stacks: Vec<Vec<u8>>,
 }
@@ -28,15 +29,6 @@ impl Volume {
             + (cell * crate::grid::ticks(self.pitch[i])) as i64) as f32
             / 10.
     }
-    // A depth increment advances each face only when its axis has accumulated
-    // a cell. All directions share an iteration for a cubic grid.
-    pub fn layers(&self, n: usize) -> impl Iterator<Item = [bool; 3]> {
-        let t = self.pitch.map(crate::grid::ticks);
-        let count = t.map(|a| (n * t[2] + a / 2) / a);
-        let total = *count.iter().max().unwrap();
-        (1..=total).map(move |i| count.map(|c| i * c / total != (i - 1) * c / total))
-    }
-
     pub fn height(&self) -> usize {
         self.stacks.iter().map(Vec::len).max().unwrap_or(0)
     }
@@ -94,12 +86,14 @@ impl Volume {
             unit: d.axes()[2],
             origin: d.origin,
             peak: 0,
+            seal_nm: None,
             pitch: d.axes(),
             ids: vec![0; d.w * d.d],
             stacks: vec![vec![]],
         }
     }
     fn apply(&mut self, p: &Project, s: &Step) -> Result<(), String> {
+        self.seal_nm = None;
         if s.off {
             return Ok(());
         }
@@ -121,7 +115,8 @@ impl Volume {
                 .round() as usize,
             _ => 0,
         };
-        if (op == "ald" && s.param("deepPct", 100.) != 100.)
+        if (op == "wet" && !s.ratios.is_empty())
+            || (op == "ald" && (s.param("deepPct", 100.) != 100. || s.param("blendNm", 0.) > 0.))
             || s.has_plating_conditions()
             || (op == "release" && s.param("undercut", 0.) == 1.)
             || (op == "oxide" && s.param("wallNm", 0.) > 0.)
@@ -995,6 +990,7 @@ impl Checkpoint {
                 unit: v.unit,
                 origin: v.origin,
                 peak: v.peak,
+                seal_nm: v.seal_nm,
                 pitch: v.pitch,
             }),
             keys,
@@ -1031,22 +1027,33 @@ impl Checkpoint {
         })
     }
 }
+#[derive(Default, Clone, Copy)]
+pub struct StageCost {
+    pub ms: f32,
+    pub bytes: usize,
+    pub partial: bool,
+}
 #[derive(Default)]
 pub struct Engine {
     prev: Option<Project>,
     cache: Vec<(usize, Checkpoint)>,
+    pub costs: Vec<Option<StageCost>>,
+    budget: usize,
 }
 impl Engine {
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.iter().map(|(_, v)| v.bytes()).sum()
+    }
     fn cache(&mut self, i: usize, entry: Checkpoint) {
         let cost = entry.bytes();
         while !self.cache.is_empty()
-            && (self.cache.len() >= 16
-                || self.cache.iter().map(|(_, v)| v.bytes()).sum::<usize>() + cost
-                    > 512 * 1024 * 1024)
+            && (self.cache.len() >= 64 || self.cached_bytes() + cost > self.budget)
         {
             self.cache.remove(0);
         }
-        self.cache.push((i, entry));
+        if cost <= self.budget {
+            self.cache.push((i, entry));
+        }
     }
 
     pub fn run(&mut self, p: &Project, end: usize) -> Result<Arc<Volume>, String> {
@@ -1070,15 +1077,37 @@ impl Engine {
                     })
                     .count()
             });
+        // 12 GB soft working budget shared with UI, preview and analysis.
+        // Keep at most 1.5 GiB per engine, shedding old checkpoints under pressure.
+        let estimate = (p.estimate().mib * 1048576.) as usize;
+        let headroom = 12_000_000_000usize.saturating_sub(crate::runtime::resident().max(estimate));
+        self.budget = (headroom / 4).min(1536 << 20);
+        while !self.cache.is_empty() && self.cached_bytes() > self.budget {
+            self.cache.remove(0);
+        }
+        self.costs.truncate(same);
+        self.costs.resize(p.steps.len(), None);
+        let patch_start = std::time::Instant::now();
+        // Patch the longest cached prefix with independent columns. Later
+        // neighborhood-dependent operations must still see the entire result.
+        let mut last = end;
         let patched = if same > 0 && same <= end {
-            let get = |index| {
-                self.cache
+            self.prev.as_ref().and_then(|old| {
+                let stop = p.steps[same..=end]
                     .iter()
-                    .find(|(i, _)| *i == index)
-                    .map(|(_, v)| v.restore())
-            };
-            get(same - 1).zip(get(end)).and_then(|(base, prior)| {
-                patch_columns(self.prev.as_ref()?, p, same, end, &base, &prior)
+                    .zip(&old.steps[same..])
+                    .take(129)
+                    .take_while(|(a, b)| local(a) && local(b))
+                    .count()
+                    + same;
+                let (index, prior) = self
+                    .cache
+                    .iter()
+                    .filter(|(i, _)| (same..stop).contains(i))
+                    .max_by_key(|(i, _)| *i)?;
+                let (_, base) = self.cache.iter().find(|(i, _)| *i == same - 1)?;
+                last = *index;
+                patch_columns(old, p, same, last, &base.restore(), &prior.restore())
             })
         } else if same == 0 && p.die.auto {
             self.prev.as_ref().and_then(|old| {
@@ -1092,9 +1121,16 @@ impl Engine {
         self.cache.retain(|(i, _)| *i < same);
         self.prev = Some(p.clone());
         if let Some(v) = patched {
+            self.costs[last] = Some(StageCost {
+                ms: patch_start.elapsed().as_secs_f32() * 1000.,
+                bytes: v.bytes(),
+                partial: true,
+            });
             let v = Arc::new(v);
-            self.cache(end, Checkpoint::live(v.clone()));
-            return Ok(v);
+            self.cache(last, Checkpoint::live(v.clone()));
+            if last == end {
+                return Ok(v);
+            }
         }
         let (start, mut v) = match self
             .cache
@@ -1109,12 +1145,19 @@ impl Engine {
         v.materials = p.materials.clone();
         for i in start..=end {
             crate::runtime::check()?;
+            let t = std::time::Instant::now();
             v.apply(p, &p.steps[i])
                 .map_err(|err| format!("{}단계 · {}", i + 1, err))?;
             v.peak = v.peak.max(v.height());
+            self.costs[i] = Some(StageCost {
+                ms: t.elapsed().as_secs_f32() * 1000.,
+                bytes: v.bytes(),
+                partial: false,
+            });
             if i == end
                 || (i + 1 == end && v.bytes() <= 64 * 1024 * 1024)
-                || v.bytes() <= 4_000_000 && end - i < 12
+                || v.bytes() <= 4_000_000 && end - i < 48
+                || (v.bytes() <= 64 << 20 && (i % 8 == 0 || !local(&p.steps[i])))
             {
                 if i == end {
                     let v = Arc::new(v);
@@ -1148,7 +1191,9 @@ fn local(s: &Step) -> bool {
             | "oxide"
             | "silicide"
             | "clean"
-    ) && !s.cmp_removal()
+            | "recess"
+    ) && (s.op != "recess" || s.recess_target())
+        && !s.cmp_removal()
         && s.param("planarPct", 0.) == 0.
         && s.param("wallNm", 0.) == 0.
         && !profile::enabled(s)
@@ -1262,7 +1307,7 @@ fn patch_columns(
     input: &Volume,
     prior: &Volume,
 ) -> Option<Volume> {
-    if start > end || old.steps.len() <= end || end - start > 32 {
+    if start > end || old.steps.len() <= end || end - start > 128 {
         return None;
     }
     let mut dirty = vec![false; input.ids.len()];
@@ -1281,7 +1326,13 @@ fn patch_columns(
             && a.nm == b.nm
             && a.negative == b.negative
             && a.rates == b.rates
-            && a.params == b.params
+            && a.params
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "dx" | "dy" | "corner" | "bias"))
+                .eq(b
+                    .params
+                    .iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "dx" | "dy" | "corner" | "bias")))
             && a.films == b.films
             && a.cap == b.cap
             && a.ratios == b.ratios;

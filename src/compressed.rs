@@ -174,6 +174,24 @@ fn exterior(
     }
     Ok((pool, ids))
 }
+fn horizontal_profile(s: &Step) -> bool {
+    matches!(s.op.as_str(), "cvd" | "pvd")
+        && (s.params.contains_key("topPct")
+            || s.params.contains_key("bottomPct")
+            || s.param("tilt", 0.) > 0.
+            || s.param("blendNm", 0.) > 0.)
+}
+fn enclosed(pool: &Pool, ids: &[u32]) -> u64 {
+    let counts: Vec<_> = pool
+        .cols
+        .iter()
+        .map(|c| c.iter().filter(|&&m| m == 0).count() as u64)
+        .collect();
+    if counts.iter().all(|&n| n == 0) {
+        return 0;
+    }
+    ids.iter().map(|&id| counts[id as usize]).sum()
+}
 pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> Result<()> {
     let strip = s.op == "strip";
     let oxide = s.op == "oxide";
@@ -220,16 +238,25 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
         bottom = 0;
     }
     let rates = [x, y, top, bottom, dx, dy];
-    let rounds = if strip {
+    let gradient = s.op == "ald" && s.param("blendNm", 0.) > 0.;
+    let wet = s.op == "wet" && !s.ratios.is_empty();
+    let mut wet_rates = [[0usize; 3]; crate::model::MATERIAL_CAP];
+    if wet {
+        wet_rates[s.mat as usize] = [x, y, top];
+        for (&m, &pct) in &s.ratios {
+            wet_rates[m as usize] = counts(n as f32 * v.unit * pct / 100.);
+        }
+    }
+    let track = s.op == "cvd" && horizontal_profile(s);
+    let mut initial_void = None;
+    let rounds = if wet {
+        wet_rates.iter().flatten().copied().max().unwrap_or(0)
+    } else if strip {
         1
     } else {
         rates.into_iter().max().unwrap().max(1)
     };
-    let horizontal = matches!(s.op.as_str(), "cvd" | "pvd")
-        && (s.params.contains_key("topPct")
-            || s.params.contains_key("bottomPct")
-            || s.param("tilt", 0.) > 0.
-            || s.param("blendNm", 0.) > 0.);
+    let horizontal = horizontal_profile(s);
     let grow = matches!(
         s.op.as_str(),
         "ald" | "coat" | "metal" | "spacer" | "cvd" | "pvd"
@@ -239,159 +266,258 @@ pub fn apply(v: &mut Volume, s: &Step, n: usize, mask: &[bool], max: usize) -> R
         crate::runtime::check()?;
         let axes = rates.map(|r| step * r / rounds != (step - 1) * r / rounds);
         let (pool, ids) = exterior(v, strip.then_some(s.mat), mask, &roofs)?;
-        let mut dest = Pool::default();
-        let mut lookup = HashMap::new();
-        let mut last = None;
-        let mut changed = false;
-        for (i, out) in v.ids.iter_mut().enumerate() {
-            if i % 65536 == 0 {
-                crate::runtime::check()?;
+        if track && v.seal_nm.is_none() {
+            let n = enclosed(&pool, &ids);
+            if n > *initial_void.get_or_insert(n) {
+                v.seal_nm = Some((step - 1) as f32 / rounds as f32 * s.nm);
             }
-            let center = ids[i];
-            let active = !roofs.is_empty() || mask.is_empty() || mask[i];
-            let mut key = [center; 5];
-            if active && !strip {
-                for (k, j) in crate::engine::neighbors(i, v.w, ids.len())
-                    .iter()
-                    .enumerate()
-                {
-                    if axes[k / 2] || axes[4 + k / 2] {
-                        key[k + 1] = j.map_or(center, |j| ids[j]);
-                    }
+        }
+        let advance = |rate: usize| step * rate / rounds != (step - 1) * rate / rounds;
+        let wet_axes = wet_rates.map(|a| a.map(advance));
+        let gradient_axes: Vec<_> = if gradient {
+            (0..h)
+                .map(|z| {
+                    let f = (((h - z) as f32 * v.unit) / s.param("blendNm", 0.)).min(1.);
+                    counts(n as f32 * v.unit * (1. - f * (1. - s.param("deepPct", 100.) / 100.)))
+                        .map(advance)
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let width = v.w;
+        let unit = v.unit;
+        let process = |start: usize, output: &mut [u32], budget: usize| -> Result<(Pool, bool)> {
+            let mut dest = Pool::default();
+            let mut lookup = HashMap::new();
+            let mut last = None;
+            let mut changed = false;
+            for (offset, out) in output.iter_mut().enumerate() {
+                let i = start + offset;
+                if i.is_multiple_of(65536) {
+                    crate::runtime::check()?;
                 }
-                if !oxide && !scheduled {
-                    key[1..].sort_unstable();
-                }
-            }
-            let k = (key, active);
-            if let Some((prev, x)) = last {
-                if k == prev {
-                    *out = x;
-                    continue;
-                }
-            }
-            if let Some(&x) = lookup.get(&k) {
-                *out = x;
-            } else {
-                let src = &pool.cols[center as usize];
-                let mut c = src.clone();
+                let center = ids[i];
+                let active = !roofs.is_empty() || mask.is_empty() || mask[i];
+                let mut key = [center; 5];
                 if active && !strip {
-                    let near = key[1..].iter().map(|&id| &pool.cols[id as usize]);
-                    if grow || oxide {
-                        c.resize(
-                            (src.len() + 1).max(near.clone().map(Vec::len).max().unwrap_or(0)),
-                            OPEN,
-                        );
+                    for (k, j) in crate::engine::neighbors(i, width, ids.len())
+                        .iter()
+                        .enumerate()
+                    {
+                        if wet || gradient || axes[k / 2] || axes[4 + k / 2] {
+                            key[k + 1] = j.map_or(center, |j| ids[j]);
+                        }
                     }
-                    for (z, m) in c.iter_mut().enumerate() {
-                        let at = |a: &[u8], i| a.get(i).copied().unwrap_or(OPEN);
-                        if oxide {
-                            let si = |a| matches!(a, 1 | 3 | 12 | 13);
-                            let air_side = *m == OPEN;
-                            if (air_side || si(*m))
-                                && near.clone().enumerate().any(|(k, col)| {
-                                    let other = at(col, z);
-                                    if air_side {
-                                        axes[k / 2] && (si(other) || matches!(other, INNER | WALL))
-                                    } else {
-                                        axes[4 + k / 2] && matches!(other, OPEN | WALL | INNER)
+                    if !oxide && !scheduled && !wet && !gradient {
+                        key[1..].sort_unstable();
+                    }
+                }
+                let k = (key, active);
+                if let Some((prev, x)) = last {
+                    if k == prev {
+                        *out = x;
+                        continue;
+                    }
+                }
+                if let Some(&x) = lookup.get(&k) {
+                    *out = x;
+                } else {
+                    let src = &pool.cols[center as usize];
+                    let mut c = src.clone();
+                    if active && !strip {
+                        let near = key[1..].iter().map(|&id| &pool.cols[id as usize]);
+                        if grow || oxide {
+                            c.resize(
+                                (src.len() + 1).max(near.clone().map(Vec::len).max().unwrap_or(0)),
+                                OPEN,
+                            );
+                        }
+                        for (z, m) in c.iter_mut().enumerate() {
+                            let at = |a: &[u8], i| a.get(i).copied().unwrap_or(OPEN);
+                            if oxide {
+                                let si = |a| matches!(a, 1 | 3 | 12 | 13);
+                                let air_side = *m == OPEN;
+                                if (air_side || si(*m))
+                                    && near.clone().enumerate().any(|(k, col)| {
+                                        let other = at(col, z);
+                                        if air_side {
+                                            axes[k / 2]
+                                                && (si(other) || matches!(other, INNER | WALL))
+                                        } else {
+                                            axes[4 + k / 2] && matches!(other, OPEN | WALL | INNER)
+                                        }
+                                    })
+                                {
+                                    *m = if air_side { WALL } else { INNER };
+                                }
+                                continue;
+                            }
+                            if wet {
+                                if (*m as usize) < wet_axes.len() {
+                                    let enabled = wet_axes[*m as usize];
+                                    if (enabled[2]
+                                        && (at(src, z + 1) == OPEN
+                                            || z > 0 && at(src, z - 1) == OPEN))
+                                        || near
+                                            .clone()
+                                            .enumerate()
+                                            .any(|(k, c)| enabled[k / 2] && at(c, z) == OPEN)
+                                    {
+                                        *m = OPEN;
+                                        changed = true;
                                     }
+                                }
+                                continue;
+                            }
+                            if *m != if grow { OPEN } else { s.mat } {
+                                continue;
+                            }
+                            let touches = |x: u8| {
+                                if plated && seed != 0 {
+                                    x == seed || x == PLATED
+                                } else if grow {
+                                    !air(x)
+                                } else {
+                                    x == OPEN
+                                }
+                            };
+                            let deep = scheduled && z < h;
+                            let dyn_axes = gradient_axes.get(z);
+                            if (dyn_axes.map_or(axes[if deep { 3 } else { 2 }], |a| a[2])
+                                && !horizontal
+                                && s.op != "lateral"
+                                && ((!plated && touches(at(src, z + 1)))
+                                    || z > 0 && touches(at(src, z - 1))))
+                                || (plated && axes[2] && touches(at(src, z + 1)))
+                                || near.clone().enumerate().any(|(k, other)| {
+                                    dyn_axes.map_or(
+                                        !scheduled || axes[if deep { 4 + k / 2 } else { k / 2 }],
+                                        |a| a[k / 2],
+                                    ) && touches(at(other, z))
                                 })
                             {
-                                *m = if air_side { WALL } else { INNER };
+                                *m = if plated {
+                                    PLATED
+                                } else if grow {
+                                    s.mat
+                                } else {
+                                    OPEN
+                                };
+                                changed = true;
                             }
-                            continue;
-                        }
-                        if *m != if grow { OPEN } else { s.mat } {
-                            continue;
-                        }
-                        let touches = |x: u8| {
-                            if plated && seed != 0 {
-                                x == seed || x == PLATED
-                            } else if grow {
-                                !air(x)
-                            } else {
-                                x == OPEN
-                            }
-                        };
-                        let deep = scheduled && z < h;
-                        if (axes[if deep { 3 } else { 2 }]
-                            && !horizontal
-                            && s.op != "lateral"
-                            && ((!plated && touches(at(src, z + 1)))
-                                || z > 0 && touches(at(src, z - 1))))
-                            || (plated && axes[2] && touches(at(src, z + 1)))
-                            || near.clone().enumerate().any(|(k, other)| {
-                                (!scheduled || axes[if deep { 4 + k / 2 } else { k / 2 }])
-                                    && touches(at(other, z))
-                            })
-                        {
-                            *m = if plated {
-                                PLATED
-                            } else if grow {
-                                s.mat
-                            } else {
-                                OPEN
-                            };
-                            changed = true;
                         }
                     }
-                }
-                for m in &mut c {
-                    match *m {
-                        OPEN | CAP => *m = 0,
-                        STRIP => *m = s.mat,
-                        _ => {}
-                    }
-                }
-                while c.last() == Some(&0) {
-                    c.pop();
-                }
-                if step == rounds && oxide && active {
-                    // Superpose vertical oxidation on the original Si surface.
-                    let mut original = c.clone();
-                    for m in &mut original {
+                    for m in &mut c {
                         match *m {
-                            WALL => *m = 0,
-                            INNER => *m = 1,
+                            OPEN | CAP => *m = 0,
+                            STRIP => *m = s.mat,
                             _ => {}
                         }
                     }
-                    while original.last() == Some(&0) {
-                        original.pop();
+                    while c.last() == Some(&0) {
+                        c.pop();
                     }
-                    crate::engine::modify(&mut original, s, n, 0, h, v.unit);
-                    if original.len() > c.len() {
-                        c.resize(original.len(), 0);
-                    }
-                    for (m, t) in c.iter_mut().zip(original) {
-                        if t == s.mat {
-                            *m = t;
+                    if step == rounds && oxide && active {
+                        // Superpose vertical oxidation on the original Si surface.
+                        let mut original = c.clone();
+                        for m in &mut original {
+                            match *m {
+                                WALL => *m = 0,
+                                INNER => *m = 1,
+                                _ => {}
+                            }
+                        }
+                        while original.last() == Some(&0) {
+                            original.pop();
+                        }
+                        crate::engine::modify(&mut original, s, n, 0, h, unit);
+                        if original.len() > c.len() {
+                            c.resize(original.len(), 0);
+                        }
+                        for (m, t) in c.iter_mut().zip(original) {
+                            if t == s.mat {
+                                *m = t;
+                            }
                         }
                     }
-                }
-                if step == rounds && (oxide || plated) {
-                    for m in &mut c {
-                        if matches!(*m, WALL | INNER | PLATED) {
-                            *m = s.mat;
+                    if step == rounds && (oxide || plated) {
+                        for m in &mut c {
+                            if matches!(*m, WALL | INNER | PLATED) {
+                                *m = s.mat;
+                            }
                         }
                     }
+                    if c.len() > max {
+                        return Err("측벽 높이 한도 초과".into());
+                    }
+                    *out = dest.add(c)?;
+                    if dest.bytes > budget {
+                        return Err("shard".into());
+                    }
+                    if lookup.len() > 1_000_000 {
+                        lookup.clear()
+                    }
+                    lookup.insert(k, *out);
                 }
-                if c.len() > max {
-                    return Err("측벽 높이 한도 초과".into());
-                }
-                *out = dest.add(c)?;
-                if lookup.len() > 1_000_000 {
-                    lookup.clear()
-                }
-                lookup.insert(k, *out);
+                last = Some((k, *out));
             }
-            last = Some((k, *out));
-        }
+            Ok((dest, changed))
+        };
+        // Each stripe reads the same immutable exterior, including its neighbors
+        // in adjacent stripes. Re-intern in scan order for reproducible IDs.
+        let lanes = rayon::current_num_threads()
+            .min(16)
+            .min(ids.len() / 8192)
+            .max(1);
+        let span = ids.len().div_ceil(lanes);
+        let batches = if lanes == 1 {
+            None
+        } else {
+            let work: Result<Vec<_>> = v
+                .ids
+                .par_chunks_mut(span)
+                .enumerate()
+                .map(|(i, part)| process(i * span, part, (384 << 20) / lanes))
+                .collect();
+            match work {
+                Ok(parts) => Some(parts),
+                Err(e) if e == "shard" => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let (dest, changed) = if let Some(parts) = batches {
+            let mut dest = Pool::default();
+            let mut changed = false;
+            let mut maps = Vec::new();
+            for (part, any) in parts {
+                changed |= any;
+                maps.push(
+                    part.cols
+                        .into_iter()
+                        .map(|c| dest.add(c))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+            v.ids
+                .par_chunks_mut(span)
+                .zip(maps)
+                .for_each(|(chunk, map)| {
+                    for id in chunk {
+                        *id = map[*id as usize];
+                    }
+                });
+            (dest, changed)
+        } else {
+            process(0, &mut v.ids, usize::MAX)?
+        };
         v.stacks = dest.cols;
-        if !changed && cubic && !scheduled && !oxide {
+        if !changed && cubic && !scheduled && !oxide && !wet {
             break;
         }
+    }
+    if track && v.seal_nm.is_none() && voids(v)?.0 > initial_void.unwrap_or(0) {
+        v.seal_nm = Some(s.nm);
     }
     Ok(())
 }

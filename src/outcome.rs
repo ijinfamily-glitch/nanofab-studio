@@ -188,8 +188,64 @@ impl Outcome {
             }
             _ => {}
         }
+        if let Some(nm) = v.seal_nm {
+            out.text
+                .push_str(&format!("\n공극 증가 · 봉합 추정 {nm:.2} nm"));
+        }
+        if s.op == "epi" && s.param("lateralNm", 0.) > 0. {
+            if let Some(i) = merge_site(old, v, s.param("seedMat", 1.) as u8) {
+                out.text = "에피 성장부 연결 가능 · XY 투영".into();
+                out.site = Some(xyz(i, v.stacks[v.ids[i] as usize].len().saturating_sub(1)));
+            }
+        }
         out
     }
+}
+// Label separate seed islands, then expand together through grown columns.
+fn merge_site(old: &Volume, v: &Volume, seed: u8) -> Option<usize> {
+    let n = v.ids.len();
+    let mut labels = vec![0; n];
+    let mut q = Vec::new();
+    let mut head = 0;
+    for (i, label) in labels.iter_mut().enumerate() {
+        let c = &old.stacks[old.ids[i] as usize];
+        if v.stacks[v.ids[i] as usize].len() > c.len() {
+            *label = if c.last() == Some(&seed) { 1 } else { 2 };
+        }
+    }
+    for i in 0..n {
+        if labels[i] != 1 {
+            continue;
+        }
+        labels[i] = i + 3;
+        q.push(i);
+        while head < q.len() {
+            for j in crate::engine::neighbors(q[head], v.w, n)
+                .into_iter()
+                .flatten()
+            {
+                if labels[j] == 1 {
+                    labels[j] = i + 3;
+                    q.push(j);
+                }
+            }
+            head += 1;
+        }
+    }
+    head = 0;
+    while head < q.len() {
+        let i = q[head];
+        head += 1;
+        for j in crate::engine::neighbors(i, v.w, n).into_iter().flatten() {
+            if labels[j] == 2 {
+                labels[j] = labels[i];
+                q.push(j);
+            } else if labels[j] > 2 && labels[j] != labels[i] {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 // Assign projected removal to the nearest connected opening in XY (grid path
 // distance). This is an observable footprint, not an etchant travel time.
@@ -288,4 +344,27 @@ mod tests {
         assert!(r.text.contains("PR 관통 1104곳"), "{}", r.text);
         assert_eq!(r.site, Some([24, 48, 22]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_seed_growth_reports_first_bridge() {
+    let mut p = example(4);
+    p.masks = vec![Mask {
+        name: "seed".into(),
+        rects: vec![[2, 2, 6, 7], [8, 2, 12, 7]],
+        ..Default::default()
+    }];
+    p.steps.push(Step::new("deposit", 3, 10., 0));
+    let mut epi = Step::new("epi", 19, 10., -1);
+    for (k, val) in [("seedMat", 3.), ("lateralNm", 5.), ("facet", 45.)] {
+        epi.params.insert(k.into(), val);
+    }
+    p.steps.push(epi);
+    let mut e = Engine::default();
+    let old = e.run(&p, 1).unwrap();
+    let v = e.run(&p, 2).unwrap();
+    assert!(merge_site(&old, &v, 3).is_some());
+    p.steps[2].params.insert("epiX".into(), 0.);
+    assert!(merge_site(&old, &e.run(&p, 2).unwrap(), 3).is_none());
 }

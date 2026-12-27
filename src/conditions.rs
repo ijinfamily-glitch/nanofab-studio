@@ -194,6 +194,10 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             );
         }
         number(ui, s, "deepPct", "단차 아래 피복 %", 100., 0., 100.);
+        number(ui, s, "blendNm", "연속 전이 깊이 nm", 0., 0., 10000.);
+    }
+    if s.op == "wet" {
+        ratios(ui, list, s);
     }
     if has_nm(&s.op) && !(s.op == "ald" && s.params.contains_key("cycles")) {
         let text = match s.op.as_str() {
@@ -277,6 +281,22 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
                 }
             }
         });
+        let id = ui.make_persistent_id("nm-limit");
+        let max =
+            ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || (s.nm * 2.).clamp(100., 10000.)));
+        let mut value = s.nm;
+        ui.spacing_mut().slider_width = ui.available_width();
+        let response = ui.add(
+            Slider::new(&mut value, lo..=max.max(s.nm))
+                .show_value(false)
+                .step_by(u as f64),
+        );
+        if response.changed() {
+            s.nm = crate::grid::snap(value, u).max(lo);
+        }
+        if !response.dragged() {
+            ui.data_mut(|d| d.remove::<f32>(id));
+        }
     }
     if matches!(s.op.as_str(), "cmp" | "recess") && !s.params.contains_key("referenceMat") {
         if let Some(h) = top {
@@ -415,6 +435,20 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
         }
         "multi" => {
             number(ui, s, "seconds", "식각 시간 (초)", 60., 0.01, 36000.);
+            let mut t = s.param("seconds", 60.);
+            let id = ui.make_persistent_id("time-limit");
+            let max = ui
+                .data_mut(|d| *d.get_temp_mut_or_insert_with(id, || (2. * t).clamp(120., 36000.)));
+            let slider = ui.add_sized(
+                [ui.available_width(), 18.],
+                Slider::new(&mut t, 0.01..=max).show_value(false),
+            );
+            if slider.changed() {
+                s.params.insert("seconds".into(), (t * 100.).round() / 100.);
+            }
+            if !slider.dragged() {
+                ui.data_mut(|d| d.remove::<f32>(id));
+            }
             number(ui, s, "angle", "측벽각 °", 90., 45., 90.);
             number(ui, s, "arde", "ARDE 계수", 0., 0., 2.);
             ui.label(sub("세부 조건에서 재료별 식각 속도 설정"));
@@ -512,6 +546,10 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
         }
         "spacer" => {
             number(ui, s, "cornerNm", "모서리 절삭 nm", 0., 0., 500.);
+            let mut round = s.param("roundRim", 0.) == 1.;
+            if ui.checkbox(&mut round, "원호 모서리").changed() {
+                s.params.insert("roundRim".into(), round as u8 as f32);
+            }
             if s.param("footNm", 0.) > s.nm {
                 s.params.insert("footNm".into(), s.nm);
             }
@@ -598,21 +636,28 @@ fn film(
 }
 fn ratios(ui: &mut Ui, list: &Materials, s: &mut Step) {
     let cmp = s.op == "cmp";
+    let wet = s.op == "wet";
     ui.collapsing(
-        if cmp {
+        if wet {
+            "재료별 식각률 %"
+        } else if cmp {
             "재료별 연마율 %"
         } else {
             "재료별 하부 선택비"
         },
         |ui| {
-            ui.label(sub(if cmp {
+            ui.label(sub(if wet {
+                "기본값 · 대상 100% · 그 외 0%"
+            } else if cmp {
                 "기준 100% · 0은 정지"
             } else {
                 "체크 해제 시 공통값 적용"
             }));
             for i in (MAT.len()..list.len()).chain(1..MAT.len()) {
                 let m = i as u8;
-                if m == 14 || s.param("stopMat", 0.) == i as f32 || (!cmp && (m == s.mat || m == 9))
+                if m == 14
+                    || s.param("stopMat", 0.) == i as f32
+                    || (!wet && !cmp && (m == s.mat || m == 9))
                 {
                     continue;
                 }
@@ -622,7 +667,7 @@ fn ratios(ui: &mut Ui, list: &Materials, s: &mut Step) {
                         if on {
                             s.ratios.insert(
                                 m,
-                                if cmp {
+                                if cmp || wet {
                                     100.
                                 } else {
                                     s.param("selectivity", 0.)
@@ -689,6 +734,8 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                 "selective" | "epi" => {
                     if s.op == "epi" {
                         param("lateralNm", "측방 성장 nm", 0., 0., 500.);
+                        param("epiX", "X 성장률 %", 100., 0., 200.);
+                        param("epiY", "Y 성장률 %", 100., 0., 200.);
                         param("facet", "경사면 각도 °", 54.7, 1., 89.);
                     }
                     let original = s.param("seedMat", 1.) as u8;
@@ -724,6 +771,7 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     param("windowNm", "밀도 반경 nm", 0., 0., 1000.);
                     param("densityDish", "밀도 디싱 nm", 0., 0., 1000.);
                     param("erosion", "침식 nm", 0., 0., 1000.);
+                    param("densityPct", "밀도 연마 편차 %", 0., -100., 100.);
                     ratios(ui, list, s);
                 }
                 "multi" => {
