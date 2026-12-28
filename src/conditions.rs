@@ -677,10 +677,20 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
         number(ui, s, "scatterPct", "산란 피복 %", 0., 0., 100.);
     }
 }
-fn number(ui: &mut Ui, s: &mut Step, k: &str, label: &str, default: f32, lo: f32, hi: f32) {
+pub(super) fn number(
+    ui: &mut Ui,
+    s: &mut Step,
+    k: &str,
+    label: &str,
+    default: f32,
+    lo: f32,
+    hi: f32,
+) {
     let mut val = s.param(k, default);
     ui.horizontal(|ui| {
-        ui.label(label);
+        if appearance::parameter(ui, &mut s.params, k, label, default) {
+            val = default;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(
@@ -807,7 +817,9 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
             let mut param = |k: &str, name: &str, def: f32, lo: f32, hi: f32| {
                 let mut val = *s.params.get(k).unwrap_or(&def);
                 ui.horizontal(|ui| {
-                    ui.label(name);
+                    if appearance::parameter(ui, &mut s.params, k, name, def) {
+                        val = def;
+                    }
                     if ui
                         .add(
                             DragValue::new(&mut val)

@@ -1,4 +1,15 @@
 use crate::inspect::Plane;
+#[path = "appearance.rs"]
+mod appearance;
+#[path = "experiment.rs"]
+mod experiment;
+#[path = "lab.rs"]
+mod lab;
+#[path = "targets.rs"]
+mod targets;
+#[path = "viewport.rs"]
+mod viewport;
+const WARN: Color32 = Color32::from_rgb(197, 66, 30);
 #[path = "apertures.rs"]
 mod apertures;
 #[path = "batch.rs"]
@@ -209,9 +220,11 @@ fn style(ctx: &Context) {
 }
 type Computed = Result<Arc<Volume>, String>;
 struct Analysis {
+    targets: Vec<targets::Row>,
     report: metrics::Report,
     costs: Vec<Option<crate::engine::StageCost>>,
     cache_bytes: usize,
+    impact: Option<Arc<Volume>>,
     removed: Option<Arc<Volume>>,
     added: Option<Arc<Volume>>,
     effect: Option<live::Effect>,
@@ -238,6 +251,7 @@ struct Job {
 }
 type Inbox = Arc<Mutex<Option<Job>>>;
 struct Workspace {
+    targets: Vec<targets::Row>,
     notes: Vec<String>,
     contact: Option<([u8; 2], crate::metrology::Area)>,
     costs: Vec<Option<crate::engine::StageCost>>,
@@ -246,6 +260,7 @@ struct Workspace {
     motion_scale: f32,
     last_draw: f32,
     quad: [Option<(Slice, TextureHandle)>; 3],
+    impact: Option<Arc<Volume>>,
     removed: Option<Arc<Volume>>,
     added: Option<Arc<Volume>>,
     part: usize,
@@ -260,6 +275,9 @@ struct Workspace {
     comparisons: [Option<(Plane, TextureHandle)>; 4],
 }
 pub struct Studio {
+    layout: appearance::LayoutPrefs,
+    persisted: appearance::LayoutPrefs,
+    lab: lab::Lab,
     direct: direct::Direct,
     docs: documents::Documents,
     search: quick::Search,
@@ -347,6 +365,7 @@ impl Studio {
                 };
                 let start = Instant::now();
                 crate::runtime::begin(signal.clone(), job.id);
+                let targets = targets::evaluate(&mut engine, &job.project, job.end);
                 let result = engine.run(&job.project, job.end);
                 let effect = result.as_ref().ok().and_then(|v| {
                     if job.end == 0 || (!job.compare && !live::affordable(&job.project)) {
@@ -384,6 +403,13 @@ impl Studio {
                 } else {
                     None
                 };
+                let impact = if job.compare && (added.is_some() || removed.is_some()) {
+                    effect
+                        .as_ref()
+                        .and_then(|e| live::delta(&e.previous, result.as_ref().ok()?, true))
+                } else {
+                    None
+                };
                 let trace = job
                     .trace
                     .map(|xyz| Volume::last_change(&job.project, job.end, xyz));
@@ -404,12 +430,14 @@ impl Studio {
                         start.elapsed().as_secs_f32() * 1000.,
                         detail,
                         Analysis {
+                            targets,
                             report,
                             costs: engine.costs.clone(),
                             cache_bytes: engine.cached_bytes(),
                             outcome,
                             effect,
                             trace,
+                            impact,
                             removed,
                             added,
                         },
@@ -425,7 +453,11 @@ impl Studio {
             .expect("physics example");
         let mid = p.die.d / 2;
         crate::recovery::identify(&mut p);
+        let layout = appearance::LayoutPrefs::load(ctx);
         let mut a = Self {
+            layout,
+            persisted: layout,
+            lab: Default::default(),
             direct: Default::default(),
             index: p.steps.len() - 1,
             review: Default::default(),
@@ -472,7 +504,7 @@ impl Studio {
             ms: 0.,
             error: String::new(),
             toast: None,
-            mode: 0,
+            mode: layout.mode,
             slice: Slice {
                 axis: 1,
                 pos: mid,
@@ -491,7 +523,7 @@ impl Studio {
             composer: None,
             mask: None,
             editor: None,
-            split: 0.5,
+            split: layout.split,
             grid: false,
             confirm: None,
             limited: false,
@@ -532,6 +564,7 @@ impl Studio {
         {
             self.ab = None;
         }
+        self.lab.cancel_run();
         self.gen += 1;
         self.ticket
             .store(self.gen, std::sync::atomic::Ordering::Relaxed);
@@ -594,6 +627,7 @@ impl Studio {
                 self.docs.opened(path, original);
             }
             Action::Load(mut p) => {
+                self.lab = Default::default();
                 self.docs.current = None;
                 self.search = Default::default();
                 self.probe = None;
@@ -864,7 +898,20 @@ impl Studio {
                             )
                         });
                     }
+                    if let Some((xyz, axis)) = self.lab.locate.take() {
+                        self.focus_location(xyz, &v);
+                        self.through(axis, xyz);
+                    } else if let Some(xyz) =
+                        self.lab.track(self.end(), &analysis.targets, self.probe)
+                    {
+                        self.probe = Some(xyz);
+                        self.review.marker = Some(xyz);
+                        if self.slice.axis < 2 {
+                            self.slice.pos = xyz[self.slice.axis];
+                        }
+                    }
                     self.view = Some(Workspace {
+                        targets: analysis.targets,
                         notes: analysis.report.notes,
                         contact: analysis.report.contact,
                         costs: analysis.costs,
@@ -876,6 +923,7 @@ impl Studio {
                         outcome: analysis.outcome,
                         added: analysis.added,
                         part: 0,
+                        impact: analysis.impact,
                         removed: analysis.removed,
                         previous_top,
                         effect,
@@ -950,7 +998,13 @@ impl Studio {
         let old_display = self.sequence.mode;
         let before = (self.p.clone(), self.index);
         let generation = self.gen;
+        let dark = self.layout.dark;
         self.header(ctx);
+        if self.layout.dark != dark {
+            if let Some(ws) = &mut self.view {
+                ws.frame = None;
+            }
+        }
         let old_slice = self.slice;
         if !modal && !ctx.wants_keyboard_input() && !self.search.open {
             if ctx
@@ -987,6 +1041,15 @@ impl Studio {
         CentralPanel::default()
             .frame(egui::Frame::NONE.fill(WHITE))
             .show(ctx, |ui| self.center(ui));
+        if self.lab.open
+            && before.0 == self.p
+            && before.1 == self.index
+            && self.mask.is_none()
+            && self.composer.is_none()
+            && self.design.is_none()
+        {
+            self.lab_window(ctx);
+        }
         self.picked_dialog(ctx);
         self.design_dialog(ctx);
         self.sweep_dialog(ctx);
@@ -1038,6 +1101,7 @@ impl Studio {
             self.run();
             ctx.request_repaint()
         }
+        self.persist_layout(ctx);
         self.sequence.moved = false;
         if let Some(t) = self.backup {
             if t.elapsed() >= Duration::from_millis(900) {
@@ -1091,6 +1155,11 @@ impl Studio {
             .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    let compact = ctx.screen_rect().width() < 1190.;
+                    if compact {
+                        ui.spacing_mut().button_padding.x = 6.;
+                        ui.spacing_mut().item_spacing.x = 5.;
+                    }
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(r, 10, BLUE);
@@ -1107,9 +1176,14 @@ impl Studio {
                             Stroke::NONE,
                         ));
                     }
-                    ui.label(RichText::new("NanoFab").font(bold(19.)));
+                    if !compact {
+                        ui.label(RichText::new("NanoFab").font(bold(19.)));
+                    }
                     ui.add_space(6.);
                     ui.menu_button("프로젝트", |ui| {
+                        ui.checkbox(&mut self.layout.dark, "다크 모드");
+                        ui.checkbox(&mut self.layout.focus, "양쪽 패널 숨기기    F11");
+                        ui.separator();
                         if ui.button("열기    Ctrl+O").clicked() {
                             ui.close_menu();
                             if let Some(path) = dialog(None, "json") {
@@ -1168,80 +1242,115 @@ impl Studio {
                             }
                         }
                         ui.separator();
-                        ui.label(sub("물리 공정 · 시작 예제"));
-                        for (name, source) in [
-                            (
-                                "식각 · 개구 폭 비교",
-                                include_str!("../examples/Physics-Etch.json"),
-                            ),
-                            (
-                                "DRAM · 원통형 전극",
-                                include_str!("../examples/Physics-DRAM.json"),
-                            ),
-                            (
-                                "NAND · 채널 홀 피복",
-                                include_str!("../examples/Physics-NAND.json"),
-                            ),
-                            (
-                                "NAND · 게이트 치환과 계단형 접속",
-                                include_str!("../examples/NAND-Stairs.json"),
-                            ),
-                        ] {
-                            if ui.button(name).clicked() {
-                                ui.close_menu();
-                                self.request(Action::Load(
-                                    serde_json::from_str(source).expect("physics example"),
-                                ));
-                            }
+                        if ui.button("콘택트 · 목표 검사와 DOE").clicked() {
+                            ui.close_menu();
+                            self.request(Action::Load(
+                                serde_json::from_str(include_str!("../examples/Target-DOE.json"))
+                                    .unwrap(),
+                            ));
                         }
-                        ui.label(sub("DRAM · 공정 통합"));
-                        for (name, source) in [
-                            (
-                                "원통형 · Cylinder",
-                                include_str!("../examples/DRAM-Cylinder.json"),
-                            ),
-                            (
-                                "필러형 · Pillar",
-                                include_str!("../examples/DRAM-Pillar.json"),
-                            ),
-                        ] {
-                            if ui.button(name).clicked() {
-                                ui.close_menu();
-                                self.request(Action::Load(
-                                    serde_json::from_str(source).expect("bundled DRAM recipe"),
-                                ));
+                        ui.menu_button("물리 공정 · DRAM · NAND", |ui| {
+                            for (name, source) in [
+                                (
+                                    "식각 · 개구 폭 비교",
+                                    include_str!("../examples/Physics-Etch.json"),
+                                ),
+                                (
+                                    "DRAM · 원통형 전극",
+                                    include_str!("../examples/Physics-DRAM.json"),
+                                ),
+                                (
+                                    "NAND · 채널 홀 피복",
+                                    include_str!("../examples/Physics-NAND.json"),
+                                ),
+                                (
+                                    "NAND · 게이트 치환과 계단형 접속",
+                                    include_str!("../examples/NAND-Stairs.json"),
+                                ),
+                            ] {
+                                if ui.button(name).clicked() {
+                                    ui.close_menu();
+                                    self.request(Action::Load(
+                                        serde_json::from_str(source).expect("physics example"),
+                                    ));
+                                }
                             }
-                        }
-                        ui.label(sub("예제 및 새 설계"));
-                        for (i, name) in EXAMPLES.iter().enumerate() {
-                            if ui.button(*name).clicked() {
-                                ui.close_menu();
-                                self.request(Action::Load(Project::automatic_example(i)))
+                            ui.label(sub("DRAM · 공정 통합"));
+                            for (name, source) in [
+                                (
+                                    "원통형 · Cylinder",
+                                    include_str!("../examples/DRAM-Cylinder.json"),
+                                ),
+                                (
+                                    "필러형 · Pillar",
+                                    include_str!("../examples/DRAM-Pillar.json"),
+                                ),
+                            ] {
+                                if ui.button(name).clicked() {
+                                    ui.close_menu();
+                                    self.request(Action::Load(
+                                        serde_json::from_str(source).expect("bundled DRAM recipe"),
+                                    ));
+                                }
                             }
-                        }
+                        });
+                        ui.menu_button("예제 및 새 설계", |ui| {
+                            for (i, name) in EXAMPLES.iter().enumerate() {
+                                if ui.button(*name).clicked() {
+                                    ui.close_menu();
+                                    self.request(Action::Load(Project::automatic_example(i)))
+                                }
+                            }
+                        });
                     });
-                    if button(ui, "격자", false).clicked() {
+                    if appearance::tool_button(ui, "격자", 0).clicked() {
                         self.open_grid()
                     }
-                    if button(
+                    if appearance::tool_button(
                         ui,
-                        if ctx.screen_rect().width() < 1200. {
+                        if compact {
                             "검색"
                         } else {
                             "검색    Ctrl K"
                         },
-                        false,
+                        1,
                     )
                     .on_hover_text("Ctrl+K 빠른 실행 · Ctrl+F 단계 찾기")
                     .clicked()
                     {
                         self.open_search(false);
                     }
-                    if button(ui, "설계 도구", false)
+                    if button(ui, if compact { "설계" } else { "설계 도구" }, false)
                         .on_hover_text("목표 탐색 · 변수 연동 · 이상 추적 · 공정 묶음")
                         .clicked()
                     {
                         self.design = Some(design::Panel::new(&self.p, self.index, self.probe));
+                    }
+                    let fails = self
+                        .view
+                        .as_ref()
+                        .filter(|_| !self.pending)
+                        .map_or(0, |ws| ws.targets.iter().filter(|g| !g.pass()).count());
+                    let lab = if fails > 0 {
+                        format!("검증 {fails}")
+                    } else {
+                        "검증".into()
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(lab).font(bold(13.)).color(if fails > 0 {
+                                WARN
+                            } else {
+                                BLUE
+                            }))
+                            .fill(PALE)
+                            .corner_radius(8),
+                        )
+                        .on_hover_text("설계 목표 · 단면 추적 · DOE · 성능 분석")
+                        .clicked()
+                    {
+                        self.lab.open = !self.lab.open;
+                        self.play = None;
                     }
                     if has_mask(&self.p.steps[self.index].op) {
                         if button(ui, "마스크 편집", true)
@@ -1320,23 +1429,43 @@ impl Studio {
                             self.help = true
                         }
                         ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                            if button(ui, "다시", false).clicked() {
+                            if appearance::tool_button(ui, "다시", 3)
+                                .on_hover_text("다시 실행")
+                                .clicked()
+                            {
                                 self.history(true)
                             }
                         });
                         ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                            if button(ui, "취소", false).clicked() {
+                            if appearance::tool_button(ui, "취소", 2)
+                                .on_hover_text("실행 취소")
+                                .clicked()
+                            {
                                 self.history(false)
                             }
                         });
-                        ui.add_space(10.);
+                        if button(
+                            ui,
+                            if self.layout.focus {
+                                "패널"
+                            } else {
+                                "확대"
+                            },
+                            false,
+                        )
+                        .on_hover_text("F11 · 양쪽 패널 표시 전환")
+                        .clicked()
+                        {
+                            self.layout.focus = !self.layout.focus;
+                        }
                         let available = ui.available_width();
                         ui.allocate_ui_with_layout(
                             vec2(available, 38.),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add_space(((available - 213.) * 0.5).max(0.));
-                                segment(ui, &["분할", "3D", "단면", "4분할"], &mut self.mode, 50.)
+                                let each = ((available - 10.) / 4.).clamp(38., 52.);
+                                ui.add_space(((available - each * 4. - 6.) * 0.5).max(0.));
+                                segment(ui, &["분할", "3D", "단면", "4분할"], &mut self.mode, each)
                             },
                         );
                     });
@@ -1421,9 +1550,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.19"
+                            "1.20"
                         } else {
-                            "NanoFab Studio    1.19"
+                            "NanoFab Studio    1.20"
                         }));
                     });
                 });
@@ -1457,7 +1586,7 @@ impl Studio {
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show_separator_line(true)
-            .show(ctx, |ui| {
+            .show_animated(ctx, !self.layout.focus, |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.p.name)
                         .font(bold(16.))
@@ -1839,7 +1968,7 @@ impl Studio {
                     .inner_margin(Margin::symmetric(17, 15)),
             )
             .show_separator_line(true)
-            .show(ctx, |ui| {
+            .show_animated(ctx, !self.layout.focus, |ui| {
                 let width = (ui.available_width() - 6.) / 3.;
                 segment(
                     ui,
@@ -1857,8 +1986,10 @@ impl Studio {
                         .show(ui, |ui| self.analysis(ui));
                     return;
                 }
+                self.quick_condition(ui);
                 panel_scroll(ui);
                 ScrollArea::vertical()
+                    .id_salt(("step-body", self.index))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let w = ui.available_width();
@@ -2330,7 +2461,7 @@ impl Studio {
                     |ui| {
                         let old_part=ws.part;
                         if (ws.added.is_some() || ws.removed.is_some()) && self.sequence.mode==2{
-                            for (idx,text,visible) in [(1,"추가분",ws.added.is_some()),(2,"제거분",ws.removed.is_some())]{
+                            for (idx,text,visible) in [(3,"변화",ws.impact.is_some()),(1,"추가",ws.added.is_some()),(2,"제거",ws.removed.is_some())]{
                                 if visible && ui.selectable_label(ws.part==idx,text).on_hover_text("현재 공정에서 해당 재료만 분리해 표시 · 다시 누르면 전체 보기").clicked(){
                                     ws.part=if ws.part==idx{0}else{idx};
                                 }
@@ -2357,7 +2488,7 @@ impl Studio {
                             ui.label(sub("드래그 회전   ·   휠 확대"));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if button(ui, "맞춤", false).clicked() {
+                            if ui.available_width()>105. && button(ui, "맞춤", false).clicked() {
                                 self.cam = Camera::default()
                             }
                             if ui.available_width() > 149. && button(ui, "위", false).clicked() {
@@ -2367,7 +2498,7 @@ impl Studio {
                                     ..Default::default()
                                 }
                             }
-                            if button(ui, "앞", false).clicked() {
+                            if ui.available_width()>103. && button(ui, "앞", false).clicked() {
                                 self.cam = Camera {
                                     el: 0.,
                                     az: 0.,
@@ -2594,9 +2725,13 @@ impl Studio {
         let displayed = match ws.part {
             1 => ws.added.as_ref().unwrap_or(&ws.v),
             2 => ws.removed.as_ref().unwrap_or(&ws.v),
+            3 => ws.impact.as_ref().unwrap_or(&ws.v),
             _ => &ws.v,
         };
         let mut key = self.slice;
+        if ws.part == 3 {
+            key.hidden = 0;
+        }
         key.pos = key.pos.min(key.dims(displayed)[key.axis] - 1);
         let diag = self.ab.filter(|_| key.cut);
         if self.ab.is_some() {
@@ -2698,8 +2833,11 @@ impl Studio {
             .is_none_or(|(c, q, f, _)| *c != self.cam || *q != high || f.w != w || f.h != h)
         {
             let started = Instant::now();
-            let (img, frame) =
+            let (mut img, frame) =
                 render::render_surface(displayed, mesh, self.cam, w, h, high, self.smooth);
+            if self.layout.dark {
+                frame.dim_background(&mut img);
+            }
             ws.last_draw = started.elapsed().as_secs_f32() * 1000.;
             if !high {
                 if !ui.input(|i| i.pointer.primary_down()) {
@@ -2808,7 +2946,8 @@ impl Studio {
                 |ui| self.slice_controls(ui, &ws.v),
             );
         }
-        if let Some(pos) = resp.hover_pos() {
+        self.gizmos(ui, r, frame, &ws.v, ws.part);
+        if let Some(pos) = resp.hover_pos().filter(|_| ws.part == 0) {
             let q = (pos - r.min) / r.size();
             if let Some((xyz, m)) = frame.pick(q.x, q.y) {
                 let xyz = std::array::from_fn::<usize, 3, _>(|i| {

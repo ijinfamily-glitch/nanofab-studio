@@ -48,7 +48,7 @@ impl Monitor {
     }
 }
 #[cfg(target_os = "linux")]
-fn sample() -> Option<(f64, u64)> {
+fn cpu_seconds() -> Option<f64> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -57,6 +57,17 @@ fn sample() -> Option<(f64, u64)> {
     if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
         return None;
     }
+    Some(time.tv_sec as f64 + time.tv_nsec as f64 / 1e9)
+}
+pub fn cpu_ms() -> f64 {
+    #[cfg(target_os = "linux")]
+    let t = cpu_seconds();
+    #[cfg(not(target_os = "linux"))]
+    let t = sample().map(|(t, _)| t);
+    t.unwrap_or_default() * 1000.
+}
+#[cfg(target_os = "linux")]
+fn sample() -> Option<(f64, u64)> {
     let kb = std::fs::read_to_string("/proc/self/status")
         .ok()?
         .lines()
@@ -67,7 +78,7 @@ fn sample() -> Option<(f64, u64)> {
                 .parse::<u64>()
                 .ok()
         })?;
-    Some((time.tv_sec as f64 + time.tv_nsec as f64 / 1e9, kb * 1024))
+    Some((cpu_seconds()?, kb * 1024))
 }
 #[cfg(windows)]
 fn sample() -> Option<(f64, u64)> {

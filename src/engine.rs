@@ -1098,6 +1098,7 @@ impl Checkpoint {
 }
 #[derive(Default, Clone, Copy)]
 pub struct StageCost {
+    pub cpu_ms: f32,
     pub ms: f32,
     pub bytes: usize,
     pub partial: bool,
@@ -1182,6 +1183,7 @@ impl Engine {
         }
         self.costs.truncate(same);
         self.costs.resize(p.steps.len(), None);
+        let cpu = crate::runtime::cpu_ms();
         let patch_start = std::time::Instant::now();
         // Patch the longest cached prefix with independent columns. Later
         // neighborhood-dependent operations must still see the entire result.
@@ -1217,6 +1219,7 @@ impl Engine {
         self.prev = Some(p.clone());
         if let Some(v) = patched {
             self.costs[last] = Some(StageCost {
+                cpu_ms: (crate::runtime::cpu_ms() - cpu).max(0.) as f32,
                 ms: patch_start.elapsed().as_secs_f32() * 1000.,
                 bytes: v.bytes(),
                 partial: true,
@@ -1240,11 +1243,13 @@ impl Engine {
         v.materials = p.materials.clone();
         for i in start..=end {
             crate::runtime::check()?;
+            let cpu = crate::runtime::cpu_ms();
             let t = std::time::Instant::now();
             v.apply(p, &p.steps[i])
                 .map_err(|err| format!("{}단계 · {}", i + 1, err))?;
             v.peak = v.peak.max(v.height());
             self.costs[i] = Some(StageCost {
+                cpu_ms: (crate::runtime::cpu_ms() - cpu).max(0.) as f32,
                 ms: t.elapsed().as_secs_f32() * 1000.,
                 bytes: v.bytes(),
                 partial: false,

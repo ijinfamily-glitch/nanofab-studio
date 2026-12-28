@@ -30,6 +30,9 @@ pub(super) struct LayoutTools {
     landing: bool,
     enclosure: f32,
     audit: Checks,
+    cache: Option<(Vec<Item>, Settings)>,
+    confirmed: Option<(usize, Vec<Item>, Settings)>,
+    opacity: BTreeMap<usize, f32>,
     bg: Option<Background>,
 }
 impl LayoutTools {
@@ -58,6 +61,9 @@ impl LayoutTools {
             landing: false,
             enclosure: 0.,
             audit: Default::default(),
+            cache: None,
+            confirmed: None,
+            opacity: Default::default(),
             bg: None,
         }
     }
@@ -195,6 +201,7 @@ impl Editor {
                 mask = Drawing::read(&self.masks[idx]);
                 &mask
             };
+            let color = color.gamma_multiply(self.tools.opacity.get(&idx).copied().unwrap_or(1.));
             for item in &draw.items {
                 paint_tinted(p, item, map, false, color.gamma_multiply(0.28), color);
             }
@@ -261,7 +268,7 @@ impl Editor {
         }
         ui.separator();
         ui.label(title("참조 마스크 · 읽기 전용"));
-        ui.label(sub("색상과 표시 여부를 개별 지정"));
+        ui.label(sub("표시 · 색상 · 불투명도 · 편집 잠금"));
         for (idx, m) in self.masks.iter().enumerate() {
             if idx == self.index {
                 continue;
@@ -286,6 +293,16 @@ impl Editor {
                     ui.color_edit_button_srgba(c);
                 }
                 ui.add(Label::new(&m.name).truncate());
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().slider_width = 76.;
+                ui.add(
+                    Slider::new(self.tools.opacity.entry(idx).or_insert(1.), 0.0..=1.0)
+                        .fixed_decimals(2),
+                );
+                if m.extra.contains_key("nativeLocked") {
+                    ui.label(sub("잠김"));
+                }
             });
         }
     }
@@ -773,7 +790,65 @@ impl LayoutTools {
     }
 }
 impl Editor {
-    pub(super) fn mark_checks(&mut self, p: &Painter, map: Map, d: &Die) {
+    pub(super) fn confirm_drc(&mut self, d: &Die) -> Result<(), String> {
+        let candidate = if self.preview {
+            Some(self.proposed(d)?)
+        } else {
+            None
+        };
+        let a = candidate.as_ref().unwrap_or(&self.drawing);
+        let r = self.tools.checks(a, self.live.before.as_deref(), d);
+        if r.bad > 0 || r.partial {
+            let key = (self.index, a.items.clone(), self.tools.settings());
+            if self.tools.confirmed.take().as_ref() != Some(&key) {
+                self.tools.confirmed = Some(key);
+                self.tools.tab = 4;
+                return Err(format!(
+                    "주의 {}개{} · 확인 후 같은 적용 버튼을 다시 누르세요",
+                    r.bad,
+                    if r.partial {
+                        " · 일부 미검사"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn marks(&self, p: &Painter, map: Map, a: &Drawing, r: &Checks, area: Rect) {
+        for &i in &r.marked {
+            p.rect_stroke(
+                map.rect(a.items[i].bounds()).expand(2.),
+                3,
+                Stroke::new(2., Color32::from_rgb(229, 63, 67)),
+                StrokeKind::Outside,
+            );
+        }
+        if r.bad > 0 || r.partial {
+            let b = Rect::from_center_size(area.center_bottom() - vec2(0., 20.), vec2(254., 28.));
+            p.rect_filled(b, 8, WHITE);
+            txt(
+                p,
+                b.center(),
+                Align2::CENTER_CENTER,
+                format!(
+                    "주의 {}개  ·  겹침/간격 {}쌍  {}",
+                    r.bad,
+                    r.tight,
+                    if r.partial {
+                        "일부 미검사"
+                    } else {
+                        "검사 탭"
+                    }
+                ),
+                12.,
+                true,
+                WARN,
+            );
+        }
+    }
+    pub(super) fn mark_checks(&mut self, p: &Painter, map: Map, d: &Die, area: Rect) {
         let preview = if self.preview {
             self.proposed(d).ok()
         } else {
@@ -783,29 +858,32 @@ impl Editor {
         if let Some(job) = &self.full {
             if let Some(Ok(Completed::Audit(r))) = &job.answer {
                 if a.items == job.drawing.items && job.settings == self.tools.settings() {
-                    for &i in &r.marked {
-                        p.rect_stroke(
-                            map.rect(a.items[i].bounds()).expand(2.),
-                            3,
-                            Stroke::new(2., Color32::from_rgb(229, 63, 67)),
-                            StrokeKind::Outside,
-                        );
-                    }
+                    self.marks(p, map, a, r, area);
                     return;
                 }
             }
         }
+        let settings = self.tools.settings();
+        if !settings.landing
+            && !self.preview
+            && self
+                .tools
+                .cache
+                .as_ref()
+                .is_some_and(|(items, s)| settings == *s && a.items == *items)
+        {
+            self.marks(p, map, a, &self.tools.audit, area);
+            return;
+        }
+        self.tools.cache = if !settings.landing && !self.preview {
+            Some((a.items.clone(), settings))
+        } else {
+            None
+        };
         let mut result = self.tools.checks(a, self.live.before.as_deref(), d);
         result.partial |=
             self.preview && preview.is_none() || self.tools.landing && self.live.before.is_none();
-        for &i in &result.marked {
-            p.rect_stroke(
-                map.rect(a.items[i].bounds()).expand(2.),
-                3,
-                Stroke::new(2., Color32::from_rgb(229, 63, 67)),
-                StrokeKind::Outside,
-            );
-        }
+        self.marks(p, map, a, &result, area);
         self.tools.audit = result;
     }
     pub(super) fn check_panel(&mut self, ui: &mut Ui, d: &Die) {

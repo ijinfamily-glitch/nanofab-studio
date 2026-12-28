@@ -7,6 +7,7 @@ enum Site {
     Step(usize),
     Cd(usize),
     Pitch(usize),
+    Offset(usize, usize),
 }
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct Link {
@@ -22,38 +23,53 @@ impl Site {
             Self::Step(i) => Control::get(&p.steps[i], p.die.axes()[2]).unit,
             Self::Cd(_) => "CD",
             Self::Pitch(_) => "Pitch",
+            Self::Offset(_, k) => ["dx", "dy", "bias"][k],
         }
     }
     fn current(self, p: &Project) -> f32 {
         match self {
             Self::Step(i) => Control::get(&p.steps[i], p.die.axes()[2]).value,
             Self::Cd(i) => p.masks[i].circles[0][2] * 2. * p.die.unit,
+            Self::Offset(i, k) => p.steps[i].param(self.kind(p), 0.) / if k == 2 { 2. } else { 1. },
             Self::Pitch(i) => pitch(&p.masks[i]) * p.die.unit,
         }
     }
     fn meta(self, p: &mut Project) -> &mut BTreeMap<String, serde_json::Value> {
         match self {
-            Self::Step(i) => &mut p.steps[i].extra,
+            Self::Step(i) | Self::Offset(i, _) => &mut p.steps[i].extra,
             Self::Cd(i) | Self::Pitch(i) => &mut p.masks[i].extra,
         }
     }
     fn label(self, p: &Project) -> String {
         match self {
+            Self::Offset(i, k) => format!(
+                "{:02}  {}",
+                i + 1,
+                ["Overlay X", "Overlay Y", "감싸기 · 한쪽"][k]
+            ),
             Self::Step(i) => format!("{:02}  {}", i + 1, p.steps[i].name),
             Self::Cd(i) => format!("{} · 모든 원 지름", p.masks[i].name),
             Self::Pitch(i) => format!("{} · 원 배열 X 간격", p.masks[i].name),
         }
     }
     fn set(self, p: &mut Project, v: f32) -> Result<(), String> {
-        if !v.is_finite() || v <= 0. {
+        if !v.is_finite() || v <= 0. && !matches!(self, Self::Offset(..)) {
             return Err(format!("{} 값을 확인하세요", self.label(p)));
         }
         if let Self::Pitch(i) | Self::Cd(i) = self {
-            if p.masks[i].extra.contains_key("nativeConstraints") {
+            if p.masks[i].extra.contains_key("nativeConstraints")
+                || p.masks[i].extra.contains_key("nativeLocked")
+            {
                 return Err("마스크의 그룹·잠금을 해제한 뒤 변수를 변경하세요".into());
             }
         }
         match self {
+            Self::Offset(i, k) => {
+                let key = self.kind(p);
+                p.steps[i]
+                    .params
+                    .insert(key.into(), v * if k == 2 { 2. } else { 1. });
+            }
             Self::Step(i) => {
                 let c = Control::get(&p.steps[i], p.die.axes()[2]);
                 if v > c.max {
@@ -81,7 +97,9 @@ impl Site {
         Ok(())
     }
     fn key(self) -> &'static str {
-        if matches!(self, Self::Pitch(_)) {
+        if let Self::Offset(_, k) = self {
+            ["nativeDxDriver", "nativeDyDriver", "nativeBiasDriver"][k]
+        } else if matches!(self, Self::Pitch(_)) {
             "nativePitchDriver"
         } else {
             KEY
@@ -117,6 +135,9 @@ fn sites(p: &Project) -> Vec<Site> {
         if has_nm(&s.op) || s.op == "multi" {
             all.push(Site::Step(i))
         }
+        if s.mask >= 0 && has_mask(&s.op) {
+            all.extend((0..3).map(|k| Site::Offset(i, k)));
+        }
     }
     all
 }
@@ -134,7 +155,7 @@ impl Editor {
         let mut links = BTreeMap::new();
         for &k in &keys {
             let extra = match k {
-                Site::Step(i) => &p.steps[i].extra,
+                Site::Step(i) | Site::Offset(i, _) => &p.steps[i].extra,
                 Site::Cd(i) | Site::Pitch(i) => &p.masks[i].extra,
             };
             if let Some(l) = extra
@@ -235,11 +256,11 @@ impl Editor {
             ui.label("값");
             ui.add(
                 DragValue::new(&mut self.value)
-                    .range(0.001..=100000.)
+                    .range(-100000.0..=100000.)
                     .speed(0.1),
             );
         });
-        ui.label(sub("변수 값 × 배율 + 보정값을 적용합니다. 단계는 격자에 맞추고 원 지름은 마스크 전체에 적용합니다."));
+        ui.label(sub("값 × 배율 + 보정값 · 감싸기는 공정별 마스크의 한쪽 여유입니다. CD 보정에는 두 배를 반영합니다."));
         ui.label(sub("체크를 모두 풀고 적용하면 연결만 삭제됩니다. 다른 변수로 전환하면 저장 전 편집은 취소됩니다."));
         ScrollArea::vertical()
             .max_height(310.)
@@ -329,6 +350,34 @@ impl Editor {
             .then(|| self.change(p))
     }
 }
+pub(in crate::ui) fn variables(p: &Project) -> Vec<(String, f32)> {
+    let editor = Editor::new(p);
+    editor
+        .names
+        .into_iter()
+        .filter_map(|n| {
+            editor
+                .links
+                .values()
+                .find(|l| l.name == n)
+                .map(|l| (n, l.value))
+        })
+        .collect()
+}
+pub(in crate::ui) fn apply(p: &Project, vars: &[(String, f32)]) -> Result<Project, String> {
+    let mut next = p.clone();
+    for (name, value) in vars {
+        let mut editor = Editor::new(&next);
+        if !editor.names.contains(name) {
+            return Err("변수 연결이 바뀌었습니다".into());
+        }
+        editor.selected = name.clone();
+        editor.load(&next);
+        editor.value = *value;
+        next = editor.change(&next)?;
+    }
+    Ok(next)
+}
 #[test]
 fn variable_roundtrip_and_rollback() {
     let p: Project = serde_json::from_str(include_str!("../examples/Physics-Etch.json")).unwrap();
@@ -356,4 +405,32 @@ fn variable_roundtrip_and_rollback() {
     b.value = 1000.;
     assert!(b.change(&q).is_err());
     assert_eq!(q.steps[3].time_s(), 40.);
+}
+#[test]
+fn overlay_and_enclosure_are_per_step_and_atomic() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Target-DOE.json")).unwrap();
+    let mut ed = Editor::new(&p);
+    ed.selected.clear();
+    ed.name = "Margin".into();
+    ed.value = 3.;
+    for k in [0, 1, 2] {
+        let site = Site::Offset(3, k);
+        ed.links.insert(
+            site,
+            Link {
+                name: String::new(),
+                value: 0.,
+                scale: if k == 0 { -1. } else { 1. },
+                offset: 0.,
+                kind: site.kind(&p).into(),
+            },
+        );
+    }
+    let next = ed.change(&p).unwrap();
+    assert_eq!(next.steps[3].params["dx"], -3.);
+    assert_eq!(next.steps[3].params["dy"], 3.);
+    assert_eq!(next.steps[3].params["bias"], 6.);
+    assert_eq!(next.steps[4], p.steps[4]);
+    assert_eq!(next.masks, p.masks);
+    assert!(apply(&next, &[("Margin".into(), 600.)]).is_err());
 }

@@ -482,6 +482,8 @@ impl Mesh {
 }
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
+    #[serde(default)]
+    pub pivot: Option<[f32; 3]>,
     pub az: f32,
     pub el: f32,
     pub zoom: f32,
@@ -490,6 +492,7 @@ pub struct Camera {
 impl Default for Camera {
     fn default() -> Self {
         Self {
+            pivot: None,
             az: 0.57,
             el: 0.54,
             zoom: 1.,
@@ -522,7 +525,7 @@ impl Projection {
         let down = [sa * se, -ca * se, -ce];
         let eye = [sa * ce, -ca * ce, se];
         let extent = add(mesh.hi, mesh.lo, -1.);
-        let center = add(mesh.lo, extent, 0.5);
+        let center = c.pivot.unwrap_or_else(|| add(mesh.lo, extent, 0.5));
         let stretch = mesh.stretch;
         let size = |v: V| {
             dot(
@@ -585,6 +588,14 @@ pub struct Frame {
     pub h: usize,
 }
 impl Frame {
+    pub fn dim_background(&self, image: &mut ColorImage) {
+        for (p, px) in image.pixels.iter_mut().zip(&self.pixels) {
+            if px.m == 0 {
+                let c = p.g().saturating_sub(205) / 2;
+                *p = Color32::from_rgb(c + 14, c + 19, c + 28);
+            }
+        }
+    }
     pub fn pick(&self, x: f32, y: f32) -> Option<(V, u8)> {
         let (i, j) = ((x * self.w as f32) as usize, (y * self.h as f32) as usize);
         if i >= self.w || j >= self.h {

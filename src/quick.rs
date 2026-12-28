@@ -276,6 +276,10 @@ impl Studio {
         if mods.command || mods.alt {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11)) {
+            self.layout.focus = !self.layout.focus;
+            return;
+        }
         if ctx.input(|i| i.key_pressed(Key::A)) {
             self.open_composer(self.index);
             return;

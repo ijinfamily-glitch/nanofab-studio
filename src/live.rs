@@ -742,7 +742,7 @@ impl Preview {
             (width - 6.) / 3.,
         );
         if !out.note.is_empty() && panel.mode != 1 {
-            ui.add(Label::new(sub(&out.note).color(BLUE)).truncate())
+            ui.add(Label::new(sub(&out.note).color(BLUE)).wrap())
                 .on_hover_text(&out.note);
         }
         let shown = if panel.mode == 1 {
@@ -916,6 +916,9 @@ impl Preview {
 // Retain only non-air material that differs at the same XYZ. Pairing stack IDs
 // avoids allocating a dense volume even for very tall repeated structures.
 pub(super) fn additions(prev: &Volume, now: &Volume) -> Option<Arc<Volume>> {
+    delta(prev, now, false)
+}
+pub(super) fn delta(prev: &Volume, now: &Volume, impact: bool) -> Option<Arc<Volume>> {
     let mut pairs = std::collections::HashMap::new();
     let mut ids = Vec::with_capacity(now.ids.len());
     let mut stacks = vec![Vec::new()];
@@ -926,11 +929,30 @@ pub(super) fn additions(prev: &Volume, now: &Volume) -> Option<Arc<Volume>> {
         } else {
             let before = &prev.stacks[a as usize];
             let after = &now.stacks[b as usize];
-            bytes += after.len();
+            bytes += after.len().max(before.len());
             if bytes > 64 * 1024 * 1024 || pairs.len() >= 200_000 {
                 return None;
             }
-            let id = if before == after {
+            let id = if impact {
+                let mut col: Vec<u8> = (0..before.len().max(after.len()))
+                    .map(|z| {
+                        let a = before.get(z).copied().unwrap_or(0);
+                        let b = after.get(z).copied().unwrap_or(0);
+                        match (a, b) {
+                            (0, 0) => 0,
+                            (0, _) => 20,
+                            (_, 0) => 21,
+                            _ if a != b => 22,
+                            _ => 23,
+                        }
+                    })
+                    .collect();
+                while col.last() == Some(&0) {
+                    col.pop();
+                }
+                stacks.push(col);
+                (stacks.len() - 1) as u32
+            } else if before == after {
                 0
             } else {
                 let mut col: Vec<_> = after
@@ -959,7 +981,24 @@ pub(super) fn additions(prev: &Volume, now: &Volume) -> Option<Arc<Volume>> {
     Some(Arc::new(Volume {
         ids,
         stacks,
-        materials: now.materials.clone(),
+        materials: if impact {
+            Materials(
+                [
+                    [0, 190, 138],
+                    [242, 60, 99],
+                    [255, 166, 30],
+                    [173, 184, 199],
+                ]
+                .into_iter()
+                .map(|rgb| Material {
+                    rgb,
+                    ..Default::default()
+                })
+                .collect(),
+            )
+        } else {
+            now.materials.clone()
+        },
         w: now.w,
         d: now.d,
         unit: now.unit,
@@ -1157,4 +1196,15 @@ fn padded_preview_sends_section_before_mesh() {
     let completed = receive();
     assert!(!completed.section_only);
     assert!(Arc::ptr_eq(&section.draft.volume, &completed.draft.volume));
+}
+#[test]
+fn impact_palette_separates_add_remove_replace_and_unchanged() {
+    let mut v = (*Engine::default().run(&example(0), 0).unwrap()).clone();
+    v.ids.fill(0);
+    v.stacks = vec![vec![1, 2, 0, 3]];
+    let mut q = v.clone();
+    q.stacks[0] = vec![1, 0, 7, 6];
+    let impact = delta(&v, &q, true).unwrap();
+    assert_eq!(impact.col(0, 0), [23, 21, 20, 22]);
+    assert_eq!(q.col(0, 0), [1, 0, 7, 6]);
 }

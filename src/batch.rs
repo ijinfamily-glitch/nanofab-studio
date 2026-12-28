@@ -683,7 +683,7 @@ pub(super) fn scrub(ui: &mut Ui, s: &mut Step, z: f32) {
     let c = design::Control::get(s, z);
     let id = ui.make_persistent_id(("scrub", &s.op, c.unit));
     let base = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(c.value);
-    let spread = (base * 0.5).max(c.step * 10.);
+    let spread = ((base * 0.5 / c.step).round().max(10.)) * c.step;
     let mut v = c.value;
     ui.horizontal(|ui| {
         ui.label(sub("미세 조절"));
@@ -694,6 +694,7 @@ pub(super) fn scrub(ui: &mut Ui, s: &mut Step, z: f32) {
                     &mut v,
                     (base - spread).max(c.step)..=(base + spread).min(c.max),
                 )
+                .clamping(SliderClamping::Edits)
                 .step_by(c.step as f64)
                 .show_value(false),
             )
@@ -910,4 +911,22 @@ fn branch_exchange_and_condition_scope() {
     let old = branch(&q, "A", true).unwrap();
     assert_eq!(old.steps, p.steps);
     assert_eq!(branch(&old, "A", true).unwrap().steps, q.steps);
+}
+#[test]
+fn simply_displaying_a_scrubber_preserves_odd_grid_amounts() {
+    let ctx = Context::default();
+    for (step, nm) in [(1., 55.), (0.5, 12.5), (1., 0.)] {
+        let mut s: Step = example(0).steps[0].clone();
+        s.op = if nm == 0. {
+            "cmp".into()
+        } else {
+            "etch".into()
+        };
+        s.nm = nm;
+        let old = s.clone();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| scrub(ui, &mut s, step));
+        });
+        assert_eq!(s, old);
+    }
 }

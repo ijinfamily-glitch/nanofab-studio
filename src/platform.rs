@@ -332,7 +332,8 @@ impl ApplicationHandler<Instant> for Host {
                     return;
                 };
                 let scale = output.pixels_per_point;
-                let shapes = self.ctx.tessellate(output.shapes, scale);
+                let mut shapes = self.ctx.tessellate(output.shapes, scale);
+                self.studio.shade(&mut shapes);
                 self.paint.draw(
                     &mut buf,
                     w.get() as usize,

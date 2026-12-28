@@ -2,7 +2,7 @@ use super::*;
 use crate::{audit, compressed, runtime};
 use std::sync::atomic::Ordering;
 #[path = "links.rs"]
-mod links;
+pub(super) mod links;
 #[path = "modules.rs"]
 mod modules;
 

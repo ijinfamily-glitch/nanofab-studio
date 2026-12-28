@@ -285,6 +285,7 @@ enum Gesture {
     Marquee(Pos2, bool),
 }
 pub(super) struct Editor {
+    expanded: bool,
     cad: cad::Panel,
     full: Option<layout_tools::Full>,
     tools: layout_tools::LayoutTools,
@@ -342,6 +343,7 @@ impl Editor {
         let pitch = vec2((layout.w / 6).max(1) as f32, (layout.d / 5).max(1) as f32);
         Self {
             full: None,
+            expanded: false,
             cad: Default::default(),
             tools: layout_tools::LayoutTools::new(layout.unit),
             options: Default::default(),
@@ -416,6 +418,9 @@ impl Editor {
                 "하부 재료 영역을 가져오거나 도형을 그린 후 고정 마스크로 전환하세요".into(),
             );
         }
+        let mut d = p.die.layout();
+        d.auto = self.auto;
+        self.confirm_drc(&d)?;
         self.commit(p, step)
     }
     fn commit(&mut self, p: &Project, step: usize) -> Result<Project, String> {
@@ -478,6 +483,7 @@ impl Editor {
             return;
         }
         let mut m = self.masks[self.index].clone();
+        m.extra.remove("nativeLocked");
         let copy = self.drawing.clone();
         let base = format!("{} 사본", m.name);
         m.name = base.clone();
@@ -962,6 +968,119 @@ impl Editor {
             self.drawing = old
         }
     }
+    fn dimension_lines(&self, p: &Painter, map: Map, r: Rect) {
+        let ruler = |a: Pos2, b: Pos2, c: Color32| {
+            let dir = (b - a).normalized();
+            let tick = dir.rot90() * 4.;
+            line(p, a, b, c);
+            for q in [a, b] {
+                line(p, q - tick, q + tick, c);
+            }
+        };
+        ruler(
+            r.left_bottom() + vec2(0., 9.),
+            r.right_bottom() + vec2(0., 9.),
+            BLUE,
+        );
+        ruler(
+            r.right_top() + vec2(9., 0.),
+            r.right_bottom() + vec2(9., 0.),
+            BLUE,
+        );
+        if self.drawing.selected.len() == 2 {
+            let mut selected = self
+                .drawing
+                .selected
+                .iter()
+                .map(|&i| &self.drawing.items[i]);
+            let a = selected.next().unwrap();
+            let b = selected.next().unwrap();
+            let edge = |shape: &Item, other: &Item| {
+                let center = shape.bounds().center();
+                match shape {
+                    Item::Circle(_, radius) => {
+                        center + (other.bounds().clamp(center) - center).normalized() * *radius
+                    }
+                    _ => shape.bounds().clamp(other.bounds().clamp(center)),
+                }
+            };
+            if !matches!(a, Item::Path(_)) && !matches!(b, Item::Path(_)) && ops::gap(a, b) > 0. {
+                let mut u = edge(a, b);
+                let mut v = edge(b, a);
+                if matches!((a, b), (Item::Circle(..), Item::Circle(..))) {
+                    let dir = (b.bounds().center() - a.bounds().center()).normalized();
+                    u = a.bounds().center() + dir * a.bounds().width() * 0.5;
+                    v = b.bounds().center() - dir * b.bounds().width() * 0.5;
+                }
+                if matches!((a, b), (Item::Box(_), Item::Box(_))) {
+                    let overlap = a.bounds().intersect(b.bounds());
+                    for k in 0..2 {
+                        if overlap.max[k] >= overlap.min[k] {
+                            u[k] = overlap.center()[k];
+                            v[k] = u[k];
+                        }
+                    }
+                }
+                ruler(map.screen(u), map.screen(v), WARN);
+            }
+        }
+    }
+    fn float_size(&mut self, ui: &mut Ui, area: Rect, r: Rect, d: &Die) {
+        let i = *self.drawing.selected.first().unwrap();
+        let item = &self.drawing.items[i];
+        let circle = matches!(item, Item::Circle(..));
+        if matches!(item, Item::Path(_)) {
+            return;
+        }
+        let b = item.bounds();
+        let mut sz = b.size();
+        let size = vec2(if circle { 114. } else { 204. }, 36.);
+        let center = area.shrink2(size * 0.5 + vec2(8., 32.)).clamp(pos2(
+            r.center().x,
+            if r.bottom() + 88. < area.bottom() {
+                r.bottom() + 42.
+            } else {
+                r.top() - 68.
+            },
+        ));
+        let bar = Rect::from_center_size(center, size);
+        ui.painter()
+            .rect(bar, 9, WHITE, Stroke::new(1., LINE), StrokeKind::Inside);
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt(("floating-size", i))
+                .max_rect(bar.shrink2(vec2(9., 0.)))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let mut change = nm(
+                    ui,
+                    if circle { "지름" } else { "폭" },
+                    &mut sz.x,
+                    d.unit,
+                    1.,
+                    edit_bounds(d).width(),
+                );
+                if !circle {
+                    change |= nm(ui, "높이", &mut sz.y, d.unit, 1., edit_bounds(d).height());
+                }
+                ui.label(sub("nm"));
+                if change {
+                    self.edit(|a| {
+                        let next = if circle {
+                            Item::Circle(b.center(), sz.x / 2.)
+                        } else {
+                            Item::Box(Rect::from_center_size(b.center(), sz))
+                        };
+                        if !next.valid(d) {
+                            return Err("도면 범위를 확인하세요".into());
+                        }
+                        a.items[i] = next;
+                        Ok(())
+                    })
+                }
+            },
+        );
+    }
     fn canvas(&mut self, ui: &mut Ui, area: Rect, d: &Die) -> Option<Item> {
         let resp = ui.interact(
             area,
@@ -1232,9 +1351,7 @@ impl Editor {
             paint_item(&dp, item, map, self.drawing.selected.contains(&i), false);
         }
         self.guides(&p, map, area, d);
-        if self.tools.tab == 4 {
-            self.mark_checks(&dp, map, d);
-        }
+        self.mark_checks(&p, map, d, area);
         if resp.hovered() && !pan && self.gesture.is_none() {
             if let Some(item) = self.stamp(q, d) {
                 paint_tinted(&dp, &item, map, false, BLUE.gamma_multiply(0.16), BLUE);
@@ -1244,6 +1361,12 @@ impl Editor {
         if let Some(r) = self.drawing.bounds() {
             let nm = r.size() * d.unit;
             let r = map.rect(r);
+            if self.tools.show_size && self.tool == Tool::Select && area.intersects(r) {
+                self.dimension_lines(&p, map, r);
+                if self.drawing.selected.len() == 1 && self.gesture.is_none() {
+                    self.float_size(ui, area, r, d);
+                }
+            }
             if self.tools.show_size
                 && self.tool == Tool::Select
                 && area.intersects(r)
@@ -1421,6 +1544,7 @@ fn nm(ui: &mut Ui, label: &str, v: &mut f32, u: f32, min: f32, max: f32) -> bool
     let changed = ui
         .add(
             DragValue::new(&mut val)
+                .update_while_editing(false)
                 .speed(u)
                 .range(min * u..=max * u)
                 .max_decimals(3),
@@ -1959,7 +2083,11 @@ impl Editor {
         layout.auto = self.auto;
         let d = &layout;
         let mut action = Outcome::Editing;
-        let size = (ctx.screen_rect().size() - vec2(64., 68.)).min(vec2(1520., 910.));
+        let size = if self.expanded {
+            ctx.screen_rect().size() - vec2(22., 24.)
+        } else {
+            (ctx.screen_rect().size() - vec2(64., 68.)).min(vec2(1520., 910.))
+        };
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         if esc {
             if self.gesture.is_some() {
@@ -1973,7 +2101,7 @@ impl Editor {
                 self.drawing.selected.clear();
             }
         }
-        if !self.discard {
+        if !self.discard && !self.masks[self.index].extra.contains_key("nativeLocked") {
             self.shortcuts(ctx, d);
         }
         Modal::new("mask_edit".into())
@@ -1995,9 +2123,12 @@ impl Editor {
         ui.set_width(size.x);
         ui.set_min_height(size.y);
         ui.spacing_mut().item_spacing = vec2(7., 7.);
-        ui.spacing_mut().button_padding = vec2(8., 4.);
+        ui.spacing_mut().button_padding = vec2(if size.x < 1100. { 4. } else { 8. }, 4.);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("마스크 편집").font(bold(17.)));
+            if size.x > 1100. {
+                ui.label(RichText::new("마스크 편집").font(bold(17.)));
+            }
+            ui.toggle_value(&mut self.expanded, "전체 화면");
             ui.separator();
             let mut active = self.index;
             ComboBox::from_id_salt("mask-switch")
@@ -2017,6 +2148,23 @@ impl Editor {
                     .hint_text("마스크 이름")
                     .char_limit(60),
             );
+            let mut locked = self.masks[self.index].extra.contains_key("nativeLocked");
+            if ui
+                .checkbox(&mut locked, "잠금")
+                .on_hover_text("현재 마스크 편집 잠금")
+                .changed()
+            {
+                if locked {
+                    self.cancel_drag();
+                    self.preview = false;
+                    self.vertices.clear();
+                    self.masks[self.index]
+                        .extra
+                        .insert("nativeLocked".into(), true.into());
+                } else {
+                    self.masks[self.index].extra.remove("nativeLocked");
+                }
+            }
             if ui
                 .add_enabled(self.masks.len() < 320, Button::new("+ 새 마스크"))
                 .clicked()
@@ -2105,6 +2253,7 @@ impl Editor {
             });
         });
         ui.separator();
+        let locked = self.masks[self.index].extra.contains_key("nativeLocked");
         ui.horizontal(|ui| {
             for (tool, name, tip) in [
                 (
@@ -2135,7 +2284,7 @@ impl Editor {
             ui.separator();
             if ui
                 .add_enabled(
-                    !self.undo.is_empty() || !self.vertices.is_empty(),
+                    !locked && (!self.undo.is_empty() || !self.vertices.is_empty()),
                     Button::new("실행 취소"),
                 )
                 .clicked()
@@ -2143,7 +2292,7 @@ impl Editor {
                 self.history(false)
             }
             if ui
-                .add_enabled(!self.redo.is_empty(), Button::new("다시"))
+                .add_enabled(!locked && !self.redo.is_empty(), Button::new("다시"))
                 .clicked()
             {
                 self.history(true)
@@ -2169,9 +2318,42 @@ impl Editor {
             });
         });
         let body = Rect::from_min_max(ui.cursor().min, ui.max_rect().min + size - vec2(0., 42.));
-        let preview_w = (body.width() * 0.285).clamp(244., 410.);
+        let id = Id::new("mask-split");
+        let mut ratio = ui.data(|m| m.get_temp::<f32>(id)).unwrap_or(0.285);
+        let max = (body.width() - 566.).max(244.);
+        let preview_w = (body.width() * ratio).clamp(244., max);
         let canvas = Rect::from_min_max(body.min, body.max - vec2(266. + preview_w, 0.));
-        let pending = self.canvas(ui, canvas, d);
+        let grip = Rect::from_center_size(
+            canvas.right_center() + vec2(6., 0.),
+            vec2(11., body.height()),
+        );
+        let drag = ui
+            .interact(grip, id, Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::ResizeHorizontal)
+            .on_hover_text("미리보기 폭 조절 · 더블클릭 초기화");
+        if drag.double_clicked() {
+            ratio = 0.285;
+        } else if drag.dragged() {
+            ratio = (preview_w - drag.drag_delta().x).clamp(244., max) / body.width();
+        }
+        ui.data_mut(|m| m.insert_temp(id, ratio));
+        ui.painter().rect_filled(
+            Rect::from_center_size(grip.center(), vec2(4., 55.)),
+            2,
+            if drag.hovered() || drag.dragged() {
+                BLUE
+            } else {
+                LINE
+            },
+        );
+        let pending = ui
+            .scope_builder(UiBuilder::new().max_rect(canvas), |ui| {
+                if locked {
+                    ui.disable();
+                }
+                self.canvas(ui, canvas, d)
+            })
+            .inner;
         if self.drawing.selected.is_empty() {
             self.preview = false;
         }
@@ -2207,6 +2389,9 @@ impl Editor {
                 .max_rect(sidebar),
             |ui| {
                 ui.set_clip_rect(sidebar);
+                if locked {
+                    ui.disable();
+                }
                 panel_scroll(ui);
                 segment(
                     ui,
@@ -2518,4 +2703,15 @@ mod tests {
         ed.drawing.write(&mut m);
         assert!(ed.drawing.items == Drawing::read(&m).items);
     }
+}
+#[test]
+fn apply_requires_confirmation_for_the_current_overlapping_shapes() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Target-DOE.json")).unwrap();
+    let mut ed = Editor::new(&p, 0);
+    ed.drawing.items[1] = Item::Circle(pos2(47., 25.), 10.);
+    assert!(ed.apply_draft(&p, 3).is_err());
+    ed.drawing.items[1] = Item::Circle(pos2(48., 25.), 10.);
+    assert!(ed.apply_draft(&p, 3).is_err());
+    assert!(ed.apply_draft(&p, 3).is_ok());
+    assert_eq!(p.masks[0].circles[1][0], 65.);
 }

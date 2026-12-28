@@ -4,7 +4,9 @@ fn knob(ui: &mut Ui, s: &mut Step, key: &str, name: &str, base: f32, limits: [f3
     let mut v = s.param(key, base);
     let span = limits[1] - limits[0];
     ui.horizontal(|ui| {
-        ui.label(name);
+        if appearance::parameter(ui, &mut s.params, key, name, base) {
+            v = base;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(
@@ -162,123 +164,125 @@ pub(super) fn show(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Opt
     }
     amount(ui, s, u);
     let material = list.reaction(s.mat);
-    if dry {
-        variants(
-            ui,
-            s,
-            &[
-                (
-                    "수직 우선",
-                    &[("coneDeg", 1.5), ("passivation", 4.), ("chemical", 0.03)],
-                ),
-                (
-                    "균형",
-                    &[("coneDeg", 4.), ("passivation", 1.8), ("chemical", 0.08)],
-                ),
-                (
-                    "측방 확대",
-                    &[("coneDeg", 12.), ("passivation", 0.08), ("chemical", 0.5)],
-                ),
-            ],
-        );
-        knob(ui, s, "ionEv", "이온 에너지 eV", 150., [0., 2000.]);
-        knob(ui, s, "passivation", "측벽 보호 계수", 1.8, [0., 50.]);
-    }
-    match op {
-        "ald" | "coat" => {
+    ui.collapsing("물리 조건 · 반응과 수송", |ui| {
+        if dry {
             variants(
                 ui,
                 s,
                 &[
-                    ("짧은 노출", &[("dose", 1.)]),
-                    ("표준", &[("dose", 12.)]),
-                    ("깊은 홀", &[("dose", 80.)]),
+                    (
+                        "수직 우선",
+                        &[("coneDeg", 1.5), ("passivation", 4.), ("chemical", 0.03)],
+                    ),
+                    (
+                        "균형",
+                        &[("coneDeg", 4.), ("passivation", 1.8), ("chemical", 0.08)],
+                    ),
+                    (
+                        "측방 확대",
+                        &[("coneDeg", 12.), ("passivation", 0.08), ("chemical", 0.5)],
+                    ),
                 ],
             );
-            if op == "ald" {
-                knob(ui, s, "gpcNm", "회당 성장 nm", 0.1, [0.001, 10.]);
-                if s.params.contains_key("gpcNm") {
-                    s.params
-                        .entry("cycles".into())
-                        .or_insert((s.nm * 10.).round());
-                }
-            }
-            knob(ui, s, "dose", "전구체 노출량 ×", 12., [0., 200.]);
+            knob(ui, s, "ionEv", "이온 에너지 eV", 150., [0., 2000.]);
+            knob(ui, s, "passivation", "측벽 보호 계수", 1.8, [0., 50.]);
         }
-        "spacer" => knob(ui, s, "clearPct", "식각량 %", 110., [0., 300.]),
-        "cvd" => variants(
-            ui,
-            s,
-            &[
-                ("깊은 피복", &[("stick", 0.01)]),
-                ("균형", &[("stick", 0.23)]),
-                ("입구 우선", &[("stick", 0.85)]),
-            ],
-        ),
-        "pvd" => {
-            knob(ui, s, "tilt", "입사각 °", 0., [0., 85.]);
-            let mut spin = s.param("rotation", 0.) == 1.;
-            if ui.checkbox(&mut spin, "웨이퍼 회전").changed() {
-                s.params.insert("rotation".into(), f32::from(spin));
-            }
-            if !spin {
-                let mut dir = s.param("direction", 0.) as usize;
-                segment(
+        match op {
+            "ald" | "coat" => {
+                variants(
                     ui,
-                    &["−X", "+X", "−Y", "+Y"],
-                    &mut dir,
-                    (ui.available_width() - 6.) / 4.,
+                    s,
+                    &[
+                        ("짧은 노출", &[("dose", 1.)]),
+                        ("표준", &[("dose", 12.)]),
+                        ("깊은 홀", &[("dose", 80.)]),
+                    ],
                 );
-                if dir as f32 != s.param("direction", 0.) {
-                    s.params.insert("direction".into(), dir as f32);
+                if op == "ald" {
+                    knob(ui, s, "gpcNm", "회당 성장 nm", 0.1, [0.001, 10.]);
+                    if s.params.contains_key("gpcNm") {
+                        s.params
+                            .entry("cycles".into())
+                            .or_insert((s.nm * 10.).round());
+                    }
+                }
+                knob(ui, s, "dose", "전구체 노출량 ×", 12., [0., 200.]);
+            }
+            "spacer" => knob(ui, s, "clearPct", "식각량 %", 110., [0., 300.]),
+            "cvd" => variants(
+                ui,
+                s,
+                &[
+                    ("깊은 피복", &[("stick", 0.01)]),
+                    ("균형", &[("stick", 0.23)]),
+                    ("입구 우선", &[("stick", 0.85)]),
+                ],
+            ),
+            "pvd" => {
+                knob(ui, s, "tilt", "입사각 °", 0., [0., 85.]);
+                let mut spin = s.param("rotation", 0.) == 1.;
+                if ui.checkbox(&mut spin, "웨이퍼 회전").changed() {
+                    s.params.insert("rotation".into(), f32::from(spin));
+                }
+                if !spin {
+                    let mut dir = s.param("direction", 0.) as usize;
+                    segment(
+                        ui,
+                        &["−X", "+X", "−Y", "+Y"],
+                        &mut dir,
+                        (ui.available_width() - 6.) / 4.,
+                    );
+                    if dir as f32 != s.param("direction", 0.) {
+                        s.params.insert("direction".into(), dir as f32);
+                    }
                 }
             }
-        }
-        "metal" | "epi" => {
-            let mut seed = s.param("seedMat", if op == "epi" { 1. } else { 0. }) as u8;
-            ui.horizontal(|ui| {
-                ui.label("성장 시드");
-                ui.push_id("physics-seed", |ui| {
-                    material_picker(ui, list, &mut seed, false, op == "metal", 0)
+            "metal" | "epi" => {
+                let mut seed = s.param("seedMat", if op == "epi" { 1. } else { 0. }) as u8;
+                ui.horizontal(|ui| {
+                    ui.label("성장 시드");
+                    ui.push_id("physics-seed", |ui| {
+                        material_picker(ui, list, &mut seed, false, op == "metal", 0)
+                    });
                 });
-            });
-            if seed != s.param("seedMat", if op == "epi" { 1. } else { 0. }) as u8 {
-                if seed == 0 {
-                    s.params.remove("seedMat");
+                if seed != s.param("seedMat", if op == "epi" { 1. } else { 0. }) as u8 {
+                    if seed == 0 {
+                        s.params.remove("seedMat");
+                    } else {
+                        s.params.insert("seedMat".into(), seed as f32);
+                    }
+                    if seed == 0 || seed as f32 == s.param("barrierMat", 0.) {
+                        s.params.remove("barrierMat");
+                    }
+                }
+                if op == "metal" {
+                    knob(ui, s, "enhance", "바닥 성장 가속", 0.8, [0., 5.]);
                 } else {
-                    s.params.insert("seedMat".into(), seed as f32);
-                }
-                if seed == 0 || seed as f32 == s.param("barrierMat", 0.) {
-                    s.params.remove("barrierMat");
+                    knob(ui, s, "r110", "(110) / (100)", 0.85, [0.01, 3.]);
+                    knob(ui, s, "r111", "(111) / (100)", 0.72, [0.01, 3.]);
                 }
             }
-            if op == "metal" {
-                knob(ui, s, "enhance", "바닥 성장 가속", 0.8, [0., 5.]);
-            } else {
-                knob(ui, s, "r110", "(110) / (100)", 0.85, [0.01, 3.]);
-                knob(ui, s, "r111", "(111) / (100)", 0.72, [0.01, 3.]);
+            "wet" | "release" => knob(ui, s, "factor", "상대 농도 ×", 1., [0., 10.]),
+            "cmp" => {
+                knob(ui, s, "pressureKpa", "압력 kPa", 20., [0., 500.]);
+                knob(ui, s, "speedMs", "상대 속도 m/s", 1., [0., 10.]);
             }
+            _ => {}
         }
-        "wet" | "release" => knob(ui, s, "factor", "상대 농도 ×", 1., [0., 10.]),
-        "cmp" => {
-            knob(ui, s, "pressureKpa", "압력 kPa", 20., [0., 500.]);
-            knob(ui, s, "speedMs", "상대 속도 m/s", 1., [0., 10.]);
+        if matches!(op, "oxide" | "wet" | "release" | "cvd" | "epi") {
+            knob(ui, s, "tempC", "온도 °C", reference_temp(op), [0., 1400.]);
         }
-        _ => {}
-    }
-    if matches!(op, "oxide" | "wet" | "release" | "cvd" | "epi") {
-        knob(ui, s, "tempC", "온도 °C", reference_temp(op), [0., 1400.]);
-    }
-    if !matches!(op, "ald" | "multi" | "oxide" | "spacer" | "cmp") {
-        knob(
-            ui,
-            s,
-            "rateNm",
-            "기준 속도 nm/min",
-            if dry { material.rate } else { 60. },
-            [0.001, 10000.],
-        );
-    }
+        if !matches!(op, "ald" | "multi" | "oxide" | "spacer" | "cmp") {
+            knob(
+                ui,
+                s,
+                "rateNm",
+                "기준 속도 nm/min",
+                if dry { material.rate } else { 60. },
+                [0.001, 10000.],
+            );
+        }
+    });
     let amount = s.with_reaction(list).nominal();
     ui.label(
         sub(format!(
