@@ -43,7 +43,13 @@ impl Dialog {
         }
     }
 
-    pub fn show(&mut self, ctx: &Context, list: &mut Materials, step: &mut Step) -> bool {
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        list: &mut Materials,
+        step: &mut Step,
+        library: &mut library::Library,
+    ) -> bool {
         let mut close = false;
         let modal = Modal::new("materials".into()).show(ctx, |ui| {
             ui.set_width(430.);
@@ -142,6 +148,7 @@ impl Dialog {
                 Kind::Conductor => "다른 도체에 닿으면 배선 연결 검사에서 연결된 것으로 봅니다.",
                 Kind::Insulator => "구조 분석에서 이 재료의 수직 최소 두께를 검사할 수 있습니다.",
             }));
+            library.film_ui(ui, &mut self.draft);
             ui.collapsing("물리 모드 · 재료 반응 계수", |ui| {
                 let mut k = self
                     .draft

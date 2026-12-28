@@ -817,6 +817,11 @@ fn hierarchical_path_array_gds() {
     record(4, &[]);
     let (_, m, _) = crate::gds::decode(&data, &sample().die).unwrap();
     assert_eq!(m[0].rects.len(), 2);
+    let cells: Vec<crate::gds::Instance> =
+        serde_json::from_value(m[0].extra["nativeCells"].clone()).unwrap();
+    assert_eq!(cells.len(), 2);
+    assert_ne!(cells[0].path, cells[1].path);
+    assert_eq!(cells[0].cell, cells[1].cell);
     assert_eq!(m[0].rects, vec![[1, 0, 5, 2], [7, 0, 11, 2]]);
 }
 

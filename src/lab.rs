@@ -5,7 +5,7 @@ use targets::{Goal, Metric};
 #[derive(Default)]
 pub(super) struct Lab {
     pub open: bool,
-    tab: usize,
+    pub(super) tab: usize,
     goal: Goal,
     all: bool,
     initialized: bool,
@@ -253,7 +253,11 @@ impl Lab {
                     DragValue::new(&mut g.limit)
                         .range(0.0..=1e6)
                         .speed(0.1)
-                        .suffix(" nm"),
+                        .suffix(if g.metric == Metric::Landing {
+                            " %"
+                        } else {
+                            " nm"
+                        }),
                 );
             }
         });
@@ -314,7 +318,12 @@ impl Lab {
             let lim = if m == Metric::Void {
                 "없음".into()
             } else {
-                format!("{} {:.2} nm", if g.min { "≥" } else { "≤" }, g.limit)
+                format!(
+                    "{} {:.2} {}",
+                    if g.min { "≥" } else { "≤" },
+                    g.limit,
+                    if m == Metric::Landing { "%" } else { "nm" }
+                )
             };
             ui.horizontal_wrapped(|ui| {
                 let (text, color) = if row.pass() {
@@ -343,7 +352,10 @@ impl Lab {
                                     "있음".into()
                                 }
                             } else {
-                                format!("{val:.2} nm")
+                                format!(
+                                    "{val:.2} {}",
+                                    if m == Metric::Landing { "%" } else { "nm" }
+                                )
                             },
                         );
                         if m != Metric::Void || val != 0. {
@@ -365,6 +377,18 @@ impl Lab {
                     remove = Some((row.stage, row.index));
                 }
             });
+            if !row.pass() && row.hit.is_ok() {
+                let hint=match m{
+                    Metric::Void=>"입구가 먼저 닫혔는지 이력을 확인하고 입구 성장 계수와 바닥 성장 배율을 비교하세요.",
+                    Metric::Landing=>"미도달 개구에서 정지층, 마스크 정렬, 잔여막을 확인하세요.",
+                    Metric::Film if !g.min=>"잔여막이 두껍습니다. 식각량을 늘린 뒤 하부막 손실을 함께 확인하세요.",
+                    Metric::Loss if !g.min=>"정지층과 선택비를 확인하고 과식각량을 줄여 비교하세요.",
+                    Metric::Bottom|Metric::Gap=>"마스크 CD와 측벽 경사를 바꾸고 바닥 폭을 비교하세요.",
+                    Metric::Deep|Metric::Depth=>"식각량과 깊이별 공급 손실을 함께 확인하세요.",
+                    _=>"증착량과 측벽 피복 배율을 바꿔 해당 위치의 막 두께를 비교하세요."
+                };
+                ui.label(sub(format!("점검 후보 · {hint}")));
+            }
         }
         if let Some((i, k)) = remove {
             let s = &mut p.steps[i];
@@ -389,7 +413,7 @@ impl Studio {
         Window::new("설계 검증")
             .open(&mut open)
             .default_width(695.)
-            .default_height(560.)
+            .default_height(730.)
             .max_height(ctx.screen_rect().height() - 130.)
             .vscroll(true)
             .show(ctx, |ui| {
@@ -399,6 +423,16 @@ impl Studio {
                     &mut self.lab.tab,
                     155.,
                 );
+                let mut more = self.lab.tab.wrapping_sub(4);
+                segment(
+                    ui,
+                    &["형상 분석", "정밀 계산", "공정 이력", "3D 도구"],
+                    &mut more,
+                    155.,
+                );
+                if more < 4 {
+                    self.lab.tab = more + 4;
+                }
                 let Some(ws) = self.view.as_ref().filter(|_| !self.pending) else {
                     ui.label("계산 결과 대기 중");
                     return;
@@ -438,7 +472,8 @@ impl Studio {
                             self.lab.tab = 0;
                         }
                     }
-                    _ => jump = profiles(ui, ws, &self.p, &mut self.lab.sort),
+                    3 => jump = profiles(ui, ws, &self.p, &mut self.lab.sort),
+                    _ => jump = self.tools_panel(ui, self.lab.tab),
                 }
             });
         if let Some(i) = jump {

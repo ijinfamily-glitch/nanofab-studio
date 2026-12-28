@@ -19,7 +19,7 @@ pub(super) fn group(step: &Step) -> &str {
 }
 
 // The insertion point is a gap in the original order, before any rows are removed.
-fn reorder(
+pub(super) fn reorder(
     steps: &mut Vec<Step>,
     selected: &mut BTreeSet<usize>,
     source: usize,

@@ -117,6 +117,7 @@ fn die_rect(d: &Die) -> Rect {
 }
 #[derive(Default, Clone, PartialEq)]
 struct Drawing {
+    cells: Vec<crate::gds::Instance>,
     rules: cad::Rules,
     repeats: Vec<ops::Repeat>,
     items: Vec<Item>,
@@ -137,6 +138,16 @@ impl Drawing {
                 .map(|&[x, y, r]| Item::Circle(pos2(x, y), r)),
         );
         a.items.extend(m.paths.iter().cloned().map(Item::Path));
+        if let Some(raw) = m.extra.get("nativeCells") {
+            if let Ok(cells) = serde_json::from_value::<Vec<crate::gds::Instance>>(raw.clone()) {
+                let mut used = BTreeSet::new();
+                if cells.iter().all(|c| {
+                    !c.ids.is_empty() && c.ids.iter().all(|&i| i < m.rects.len() && used.insert(i))
+                }) {
+                    a.cells = cells;
+                }
+            }
+        }
         a.read_array(m);
         a
     }
@@ -534,7 +545,8 @@ impl Editor {
             self.error = e;
             return;
         }
-        if before.items != self.drawing.items
+        if before.cells != self.drawing.cells
+            || before.items != self.drawing.items
             || before.repeats != self.drawing.repeats
             || before.rules != self.drawing.rules
         {
@@ -1663,6 +1675,7 @@ impl Editor {
                     }
                 }
                 Drawing {
+                    cells: vec![],
                     rules: Default::default(),
                     repeats: vec![],
                     items: shapes,
@@ -1928,7 +1941,7 @@ impl Editor {
         let selected = self.drawing.selected.len();
         let u = d.unit;
         let bounds = edit_bounds(d);
-        if !self.preview && self.array_list(ui) {
+        if !self.preview && self.array_list(ui, d) {
             return;
         }
         ui.label(title(format!("배열 복제  ·  선택 {selected}개")));

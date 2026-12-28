@@ -92,7 +92,7 @@ impl Volume {
         }
         change.ok_or("이 위치에 재료 변화가 없습니다".into())
     }
-    fn new(d: &Die) -> Self {
+    pub(crate) fn new(d: &Die) -> Self {
         Self {
             materials: Default::default(),
             w: d.w,
@@ -108,7 +108,7 @@ impl Volume {
             stacks: vec![vec![]],
         }
     }
-    fn apply(&mut self, p: &Project, s: &Step) -> Result<(), String> {
+    pub(crate) fn apply(&mut self, p: &Project, s: &Step) -> Result<(), String> {
         self.seal_nm = None;
         self.physics_note.clear();
         if s.off {
@@ -1167,9 +1167,20 @@ impl Engine {
                     .iter()
                     .zip(&q.steps)
                     .take_while(|(a, b)| {
-                        a == b
-                            && (a.mask < 0
-                                || p.masks.get(a.mask as usize) == q.masks.get(a.mask as usize))
+                        (a == b || {
+                            // Display-only metadata does not affect the volume.
+                            let mut lhs = (*a).clone();
+                            lhs.name.clone_from(&b.name);
+                            for key in ["nativeGroup", "nativeTargets", "nativeTracks"] {
+                                if let Some(val) = b.extra.get(key) {
+                                    lhs.extra.insert(key.into(), val.clone());
+                                } else {
+                                    lhs.extra.remove(key);
+                                }
+                            }
+                            &lhs == *b
+                        }) && (a.mask < 0
+                            || p.masks.get(a.mask as usize) == q.masks.get(a.mask as usize))
                     })
                     .count()
             });

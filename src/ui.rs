@@ -1,10 +1,14 @@
 use crate::inspect::Plane;
+#[path = "analysis_tools.rs"]
+mod analysis_tools;
 #[path = "appearance.rs"]
 mod appearance;
 #[path = "experiment.rs"]
 mod experiment;
 #[path = "lab.rs"]
 mod lab;
+#[path = "library.rs"]
+mod library;
 #[path = "targets.rs"]
 mod targets;
 #[path = "viewport.rs"]
@@ -277,6 +281,8 @@ struct Workspace {
 pub struct Studio {
     layout: appearance::LayoutPrefs,
     persisted: appearance::LayoutPrefs,
+    tools: analysis_tools::Tools,
+    library: library::Library,
     lab: lab::Lab,
     direct: direct::Direct,
     docs: documents::Documents,
@@ -457,6 +463,8 @@ impl Studio {
         let mut a = Self {
             layout,
             persisted: layout,
+            tools: Default::default(),
+            library: library::Library::load(),
             lab: Default::default(),
             direct: Default::default(),
             index: p.steps.len() - 1,
@@ -538,6 +546,7 @@ impl Studio {
         a
     }
     fn run(&mut self) {
+        self.tools.invalidate();
         let old = std::mem::replace(&mut self.grid_state, self.p.die.clone());
         if old.origin != self.p.die.origin
             || old.axes() != self.p.die.axes()
@@ -1025,7 +1034,10 @@ impl Studio {
             }
         }
         if let Some(since) = self.play {
-            if !modal && !self.pending && since.elapsed().as_millis() >= 520 {
+            if !modal
+                && !self.pending
+                && since.elapsed().as_millis() >= [520, 1000, 190][self.tools.speed]
+            {
                 if self.index + 1 == self.p.steps.len() {
                     self.play = None
                 } else {
@@ -1060,7 +1072,12 @@ impl Studio {
         self.comparisons(ctx);
         self.focus_window(ctx);
         if let Some(d) = &mut self.material_dialog {
-            if d.show(ctx, &mut self.p.materials, &mut self.p.steps[self.index]) {
+            if d.show(
+                ctx,
+                &mut self.p.materials,
+                &mut self.p.steps[self.index],
+                &mut self.library,
+            ) {
                 self.material_dialog = None;
             }
         } else if self.search.open {
@@ -1346,7 +1363,7 @@ impl Studio {
                             .fill(PALE)
                             .corner_radius(8),
                         )
-                        .on_hover_text("설계 목표 · 단면 추적 · DOE · 성능 분석")
+                        .on_hover_text("설계 목표 · 공정 이력 · 정밀 계산 · 형상 분석 · 3D 도구 · DOE · 성능 분석")
                         .clicked()
                     {
                         self.lab.open = !self.lab.open;
@@ -1550,9 +1567,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.20"
+                            "2.0"
                         } else {
-                            "NanoFab Studio    1.20"
+                            "NanoFab Studio    2.0"
                         }));
                     });
                 });
@@ -1879,6 +1896,14 @@ impl Studio {
                                             .hover_pos()
                                             .is_some_and(|pos| pos.y < r.center().y)
                                     });
+                                self.tools.drag_preview(
+                                    ui,
+                                    &self.p,
+                                    &self.batch.selected,
+                                    self.gen,
+                                    source.0,
+                                    if before { i } else { i + 1 },
+                                );
                                 let y = if before { r.top() } else { r.bottom() };
                                 let p = ui.painter();
                                 p.line_segment(
@@ -2873,6 +2898,7 @@ impl Studio {
             r.min + vec2(a[0] / frame.w as f32, a[1] / frame.h as f32) * r.size()
         };
         if ws.part == 0 {
+            self.tools.overlay(self.gen, &p, project);
             let dims = self.slice.dims(&ws.v);
             let zscale = (project([0, 0, 1]).y - project([0, 0, 0]).y).abs();
             self.edit_boundary(ui, &resp, &ws.v, zscale, |pos| {

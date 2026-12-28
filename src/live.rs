@@ -686,15 +686,22 @@ impl Preview {
         center: Option<Pos2>,
         inserting: bool,
     ) {
+        // A library insertion may add multiple rows to the table. Compare
+        // each project's own final stage, not the new index in the old recipe.
         let previous = inserting
             || (self.follow.is_none()
-                && source.steps[step].mask < 0
-                && !source.steps[step].follows());
-        let end = if previous {
-            step.saturating_sub(1)
-        } else {
-            step
-        };
+                && source
+                    .steps
+                    .get(step)
+                    .is_some_and(|s| s.mask < 0 && !s.follows()));
+        let end = step
+            .saturating_sub(usize::from(previous))
+            .min(source.steps.len().saturating_sub(1));
+        let inactive = draft
+            .as_ref()
+            .ok()
+            .and_then(|p| p.steps.get(step))
+            .is_some_and(|s| s.off);
         self.update(ui.ctx(), step, draft, source, end, center);
         let width = ui.available_width();
         ui.spacing_mut().item_spacing = vec2(5., 5.);
@@ -706,7 +713,7 @@ impl Preview {
             };
             ui.label(title(header)).on_hover_text("부분 미리보기는 선택 주변에 8~24칸의 여유를 더해 원본 격자로 계산합니다. 경계와 패턴 밀도의 영향은 전체 적용 후 확인하세요.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let state = if !inserting && source.steps[step].off {
+                let state = if !inserting && inactive {
                     "비활성"
                 } else if self.fast{
                     "빠른 보기"
@@ -1154,6 +1161,39 @@ mod tests {
         assert_eq!(height(&out.previous), 65.);
         assert_eq!(height(&out.draft.volume), 95.);
         assert_eq!(height(&out.original.unwrap().volume), 82.5);
+    }
+    #[test]
+    fn longer_table_previews_both_original_and_appended_steps() {
+        let mut source: Project =
+            serde_json::from_str(include_str!("../examples/Target-DOE.json")).unwrap();
+        source.steps.truncate(3);
+        let mut draft = source.clone();
+        draft.steps.extend([
+            Step::new("deposit", 7, 3., -1),
+            Step::new("deposit", 7, 4., -1),
+        ]);
+        let mut live = Preview {
+            follow: Some(1),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        crate::ui::style(&ctx);
+        let start = Instant::now();
+        loop {
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    live.mask_panel(ui, &source, 4, Ok(draft.clone()), None, false);
+                });
+            });
+            assert!(live.error.is_empty(), "{}", live.error);
+            if let Some(out) = &live.output {
+                assert_eq!(out.original.as_ref().unwrap().volume.height(), 82);
+                assert_eq!(out.draft.volume.height(), 89);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test]
     fn preview_uses_real_process_and_limits_background_work() {

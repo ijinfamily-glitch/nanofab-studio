@@ -15,9 +15,10 @@ pub(super) enum Metric {
     Thin,
     Deep,
     Gap,
+    Landing,
 }
 impl Metric {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Bottom,
         Self::Depth,
         Self::Film,
@@ -27,6 +28,7 @@ impl Metric {
         Self::Thin,
         Self::Deep,
         Self::Gap,
+        Self::Landing,
     ];
     pub(super) fn label(self) -> &'static str {
         use Metric::*;
@@ -39,6 +41,7 @@ impl Metric {
             Void => "밀폐 공극",
             Thin => "최소 막 두께",
             Deep => "최대 홀 깊이",
+            Landing => "최저 도달률",
             Gap => "최소 개구 간격",
         }
     }
@@ -52,6 +55,9 @@ impl Metric {
             Void => "전체 구조에서 선택한 재료와 면을 맞댄 밀폐 공극이 있으면 실패합니다.",
             Thin => "전체 구조에서 선택한 재료의 가장 얇은 연속 수직막을 찾습니다.",
             Deep => "모든 행에서 양옆 표면보다 낮은 곳 중 최대 깊이를 찾습니다.",
+            Landing => {
+                "활성 개구별 목표면 도달 면적 비율 중 최솟값입니다. 식각 단계에서 설정하세요."
+            }
             Gap => "모든 행에서 양옆이 높은 연속 평탄 바닥 중 최소 폭을 찾습니다.",
         }
     }
@@ -62,7 +68,10 @@ impl Metric {
         )
     }
     pub(super) fn global(self) -> bool {
-        matches!(self, Self::Void | Self::Thin | Self::Deep | Self::Gap)
+        matches!(
+            self,
+            Self::Void | Self::Thin | Self::Deep | Self::Gap | Self::Landing
+        )
     }
     pub(super) fn axial(self) -> bool {
         matches!(
@@ -127,7 +136,7 @@ pub(super) fn write(s: &mut Step, a: Vec<Goal>) {
 fn film(v: &Volume, x: usize, y: usize, m: u8) -> f32 {
     v.col(x, y).iter().filter(|&&a| a == m).count() as f32 * v.unit
 }
-fn thin(v: &Volume, m: u8) -> Result<Hit, String> {
+pub(super) fn thin(v: &Volume, m: u8) -> Result<Hit, String> {
     let mut best = None;
     let mut seen = vec![false; v.stacks.len()];
     for (i, &id) in v.ids.iter().enumerate() {
@@ -184,7 +193,7 @@ fn pore(v: &Volume, m: u8) -> Result<Hit, String> {
     }
     Ok((0., [0; 3]))
 }
-fn extrema(v: &Volume, yz: bool, deep: bool) -> Result<Hit, String> {
+pub(super) fn extrema(v: &Volume, yz: bool, deep: bool) -> Result<Hit, String> {
     let (n, rows) = if yz { (v.d, v.w) } else { (v.w, v.d) };
     let mut best: Option<Hit> = None;
     let mut h = vec![0; n];
@@ -310,7 +319,11 @@ pub(super) fn evaluate(engine: &mut Engine, p: &Project, end: usize) -> Vec<Row>
         if goals.is_empty() {
             continue;
         }
-        let prev = if stage > 0 && goals.iter().any(|g| g.metric == Metric::Loss) {
+        let prev = if stage > 0
+            && goals
+                .iter()
+                .any(|g| matches!(g.metric, Metric::Loss | Metric::Landing))
+        {
             engine.run(p, stage - 1).ok()
         } else {
             None
@@ -322,6 +335,19 @@ pub(super) fn evaluate(engine: &mut Engine, p: &Project, end: usize) -> Vec<Row>
             }
             let hit = if s.off {
                 Err("공정 꺼짐".into())
+            } else if goal.metric == Metric::Landing {
+                prev.as_deref()
+                    .zip(v.as_deref().ok())
+                    .ok_or_else(|| "전후 구조 없음".to_owned())
+                    .and_then(|(old, new)| {
+                        let mask = crate::engine::pattern_at(p, s, old);
+                        apertures::Apertures::measure(p, stage, old, new, &mask)
+                            .rows
+                            .iter()
+                            .map(|r| (100. * r.hit as f32 / r.area as f32, r.site))
+                            .min_by(|a, b| a.0.total_cmp(&b.0))
+                            .ok_or("활성 개구 없음".into())
+                    })
             } else {
                 v.as_ref()
                     .map_err(Clone::clone)

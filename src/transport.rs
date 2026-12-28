@@ -16,6 +16,23 @@ pub struct Carry {
     // Global column id, height index, signed progress towards next voxel.
     cells: Vec<(u32, u32, f32)>,
 }
+impl Volume {
+    pub fn front_nm(&self, x: usize, y: usize) -> f32 {
+        let n = self.col(x, y).len();
+        let mut z = n as f32;
+        if let Some(c) = &self.carry {
+            let j = (x + y * self.w) as u32;
+            if let Some((_, _, f)) = c
+                .cells
+                .iter()
+                .find(|&&(i, k, _)| (c.uniform || i == j) && k as usize + usize::from(!c.grow) == n)
+            {
+                z += if c.grow { *f } else { -*f };
+            }
+        }
+        z.max(0.) * self.unit
+    }
+}
 impl Carry {
     pub fn bytes(&self) -> usize {
         self.cells.capacity() * 12
@@ -31,6 +48,9 @@ enum Mode {
     Pvd,
 }
 struct Recipe {
+    profile: [f32; 4],
+    wall: f32,
+    lip_gap: f32,
     loss: f32,
     loading: f32,
     radius: f32,
@@ -135,6 +155,14 @@ impl Recipe {
             }
         }
         Self {
+            profile: [
+                s.param("sideBow", 0.),
+                s.param("sideNeck", 0.),
+                s.param("sideTaper", 0.),
+                s.param("shapeDepth", s.nominal()).max(0.1),
+            ],
+            wall: s.param("wallRatio", 1.),
+            lip_gap: s.param("gapLip", 0.),
             loss: s.param("depthLoss", 0.),
             loading: s.param("loadingPct", 0.) * 0.01,
             radius: s.param("loadingNm", 40.),
@@ -391,7 +419,7 @@ impl Grid {
     }
     fn diffuse(&mut self, r: &Recipe) -> Result<()> {
         let roof = self.top * self.area;
-        if r.stick == 0. && r.loss == 0. {
+        if r.stick == 0. && r.loss == 0. && r.lip_gap == 0. {
             for &k in &self.open {
                 self.gas[k] = 1.;
             }
@@ -688,6 +716,14 @@ impl Grid {
             let depth = (self.top - k / self.area) as f32 * self.pitch[2];
             c *= (-r.loss * depth / self.width[k].max(self.pitch[2])).exp();
         }
+        if r.grow && horizontal && (r.wall != 1. || r.lip_gap > 0.) {
+            let depth = self.top.saturating_sub(k / self.area) as f32 * self.pitch[2];
+            let width = self.width[k].max(self.pitch[2]);
+            let lip = r.lip_gap * (-depth / width).exp() * (1. - width / 50.).max(0.);
+            for g in &mut gradient[..2] {
+                *g *= r.wall * (1. + lip);
+            }
+        }
         // Upwind norm of the incident faces for the local interface update.
         let normal = gradient.iter().map(|x| x * x).sum::<f32>().sqrt();
         let axial = if upward {
@@ -711,7 +747,23 @@ impl Grid {
                 } else {
                     0.
                 };
-                let chemical = (r.chemical + boundary) * neutrals;
+                let [bow, neck, taper, span] = r.profile;
+                let lateral = if horizontal && bow + neck + taper > 0. {
+                    let d = (self.top.saturating_sub(1 + k / self.area) as f32 * self.pitch[2]
+                        / span)
+                        .clamp(0., 1.);
+                    let side = (r.chemical + bow * 4. * d * (1. - d))
+                        * (1. - neck * (-10. * d).exp())
+                        * (1. - taper * d);
+                    if upward {
+                        (r.chemical + side) * 0.5
+                    } else {
+                        side
+                    }
+                } else {
+                    r.chemical
+                };
+                let chemical = (lateral + boundary) * neutrals;
                 let mut speed = r.rates[m]
                     * ref_free
                     * (1. - protection)

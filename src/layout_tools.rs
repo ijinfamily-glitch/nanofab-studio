@@ -23,7 +23,8 @@ pub(super) struct LayoutTools {
     plane: bool,
     z: usize,
     mat: u8,
-    layers: BTreeMap<usize, Color32>,
+    shift: Vec2,
+    pub(super) layers: BTreeMap<usize, Color32>,
     cd: f32,
     gap: f32,
     join: bool,
@@ -55,6 +56,7 @@ impl LayoutTools {
             z: 0,
             mat: 2,
             layers: Default::default(),
+            shift: Vec2::ZERO,
             cd: 1.,
             gap: 1.,
             join: true,
@@ -214,6 +216,7 @@ impl Editor {
         self.tools.z = (s.param("followZ", 0.) / pitch + 0.00001).floor() as usize;
     }
     pub(super) fn layers(&mut self, ui: &mut Ui, d: &Die) {
+        self.cell_panel(ui, d);
         ui.label(title("하부 구조 · 공정 직전"));
         let Some(v) = self.live.before.clone() else {
             ui.label(sub("구조 계산 중…"));
@@ -266,8 +269,43 @@ impl Editor {
             self.edit(|a| a.insert(extract(&v, d, z, mat)?, d));
             self.tool = Tool::Select;
         }
+        if ui
+            .add_enabled(
+                !self.live.local_only() && self.live.ready() && !self.drawing.selected.is_empty(),
+                Button::new("하부 재료에 중심 맞춤"),
+            )
+            .on_hover_text("추출된 가장 가까운 사각 영역의 중심으로 선택을 이동합니다.")
+            .clicked()
+        {
+            self.edit(|a| {
+                let center = a.bounds().ok_or("도형을 선택하세요")?.center();
+                let target = extract(&v, d, z, mat)?
+                    .iter()
+                    .map(|r| r.bounds().center())
+                    .min_by(|x, y| x.distance_sq(center).total_cmp(&y.distance_sq(center)))
+                    .ok_or("해당 재료 없음")?;
+                let delta = (target - center).round();
+                for &i in &a.selected {
+                    a.items[i].translate(delta);
+                    if !a.items[i].valid(d) {
+                        return Err("정렬 결과가 도면을 벗어납니다".into());
+                    }
+                }
+                Ok(())
+            });
+        }
         ui.separator();
-        ui.label(title("참조 마스크 · 읽기 전용"));
+        ui.label(title("참조 마스크 · 다중 편집"));
+        ui.label(sub("표시한 모든 참조 층의 경계와 중심에 스냅합니다."));
+        if self.tools.layers.keys().any(|&i| i != self.index) {
+            ui.horizontal(|ui| {
+                nm(ui, "ΔX", &mut self.tools.shift.x, d.unit, -10000., 10000.);
+                nm(ui, "ΔY", &mut self.tools.shift.y, d.unit, -10000., 10000.);
+            });
+            if ui.button("현재 + 표시 마스크 전체 이동").on_hover_text("잠금 또는 범위 오류 시 모든 변경을 취소합니다. 실행 후에는 마스크마다 되돌릴 수 있습니다.").clicked(){
+                if let Err(e)=self.translate_layers(d,self.tools.shift){self.error=e;}else{self.error.clear();self.tools.shift=Vec2::ZERO;}
+            }
+        }
         ui.label(sub("표시 · 색상 · 불투명도 · 편집 잠금"));
         for (idx, m) in self.masks.iter().enumerate() {
             if idx == self.index {
@@ -1306,4 +1344,108 @@ fn complete_check_counts_pairs_beyond_interactive_limit() {
     let result = t.scan(&a, None, &d, true);
     assert!(!result.partial);
     assert_eq!(result.tight, 44850);
+}
+impl Editor {
+    fn translate_layers(&mut self, d: &Die, shift: Vec2) -> Result<(), String> {
+        let mut changes = vec![];
+        for i in std::iter::once(self.index).chain(
+            self.tools
+                .layers
+                .keys()
+                .copied()
+                .filter(|&i| i != self.index),
+        ) {
+            let mask = self.masks.get(i).ok_or("참조 마스크 없음")?;
+            if mask.extra.contains_key("nativeLocked") {
+                return Err(format!("{} 잠김", mask.name));
+            }
+            let old = self
+                .draft(i)
+                .cloned()
+                .unwrap_or_else(|| Drawing::read(mask));
+            let mut a = old.clone();
+            for item in &mut a.items {
+                item.translate(shift);
+                if !item.valid(d) {
+                    return Err(format!("{} 도면 범위 초과", mask.name));
+                }
+            }
+            a.reconcile(&old)?;
+            changes.push((i, old, a));
+        }
+        for (i, old, new) in changes {
+            let (draw, undo, redo) = if i == self.index {
+                (&mut self.drawing, &mut self.undo, &mut self.redo)
+            } else {
+                let saved = self.options.saved.entry(i).or_default();
+                (&mut saved.0, &mut saved.1, &mut saved.2)
+            };
+            *draw = new;
+            if undo.len() >= 48 {
+                undo.remove(0);
+            }
+            undo.push(old);
+            redo.clear();
+        }
+        Ok(())
+    }
+    fn cell_panel(&mut self, ui: &mut Ui, d: &Die) {
+        if self.drawing.cells.is_empty() {
+            return;
+        }
+        ui.collapsing(format!("GDS 셀 · 인스턴스 {}",self.drawing.cells.len()),|ui|{
+            let mut action=None;
+            ScrollArea::vertical().id_salt("instances").max_height(156.).show_rows(ui,26.,self.drawing.cells.len(),|ui,range|{
+                for k in range{
+                    let cell=&self.drawing.cells[k];let selected=cell.ids.iter().all(|i|self.drawing.selected.contains(i));
+                    if ui.selectable_label(selected,&cell.path).clicked(){self.drawing.selected=cell.ids.iter().copied().collect();self.tool=Tool::Select;self.drawing.expand_groups();}
+                }
+            });
+            let active=self.drawing.cells.iter().position(|c|c.ids.iter().all(|i|self.drawing.selected.contains(i)));
+            if let Some(k)=active{
+                if ui.button("같은 셀에 형상 반영").on_hover_text("이 층에서 방향, 배율, 사각형 수가 같은 인스턴스에 복사합니다. 왼쪽 아래 위치는 유지합니다.").clicked(){action=Some((k,true));}
+                if ui.button("인스턴스 연결 해제").clicked(){action=Some((k,false));}
+            }
+            if let Some((k,sync))=action{self.edit(|a|{
+                if !sync{a.cells.remove(k);return Ok(())}
+                let src=&a.cells[k];
+                let origin=|ids:&[usize],items:&[Item]|ids.iter().map(|&i|items[i].bounds().min).reduce(|a,b|a.min(b)).unwrap();
+                let mut count=0;
+                for (j,target) in a.cells.iter().enumerate(){
+                    if j==k||src.cell!=target.cell||src.ids.len()!=target.ids.len()||src.transform!=target.transform{continue}
+                    let delta=origin(&target.ids,&a.items)-origin(&src.ids,&a.items);
+                    for (&i,&to) in src.ids.iter().zip(&target.ids){
+                        a.items[to]=a.items[i].clone();a.items[to].translate(delta);
+                        if !a.items[to].valid(d){return Err("복사할 셀이 범위를 벗어납니다".into())}
+                    }
+                    count+=1;
+                }
+                if count==0{return Err("방향과 도형 수가 일치하는 다른 셀이 없습니다".into())}
+                Ok(())
+            });}
+        });
+    }
+}
+#[test]
+fn linked_layer_translation_is_atomic() {
+    let p = example(0);
+    let mut e = Editor::new(&p, 0);
+    e.tools.layers.insert(1, BLUE);
+    let a = e.drawing.clone();
+    let b = Drawing::read(&e.masks[1]);
+    let mut d = p.die.layout();
+    d.auto = true;
+    e.masks[1].extra.insert("nativeLocked".into(), true.into());
+    assert!(e.translate_layers(&d, Vec2::X).is_err());
+    assert!(e.drawing == a);
+    e.masks[1].extra.remove("nativeLocked");
+    e.translate_layers(&d, Vec2::X).unwrap();
+    assert_eq!(
+        e.drawing.items[0].bounds(),
+        a.items[0].bounds().translate(Vec2::X)
+    );
+    assert_eq!(
+        e.draft(1).unwrap().items[0].bounds(),
+        b.items[0].bounds().translate(Vec2::X)
+    );
 }

@@ -206,7 +206,7 @@ impl Studio {
                 v.materials.name(m as usize)
             )
         };
-        let width = (r.width() - 24.).min(246.);
+        let width = (r.width() - 24.).min(282.);
         let pos = r
             .shrink2(vec2(width * 0.5 + 7., 48.))
             .clamp(center + vec2(0., if center.y > r.center().y { -81. } else { 81. }));
@@ -244,6 +244,10 @@ impl Studio {
                             Some(pivot)
                         };
                         self.cam.pan = [0.; 2];
+                    }
+                    if ui.small_button("이력").clicked() {
+                        self.lab.open = true;
+                        self.lab.tab = 6;
                     }
                     if ui.small_button("닫기").clicked() {
                         self.probe = None;

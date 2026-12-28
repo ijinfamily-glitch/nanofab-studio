@@ -388,3 +388,24 @@ fn pressure_stop_and_wet_boundary_response() {
     let b = run(&p);
     assert_ne!(a.stats()[6], b.stats()[6]);
 }
+#[test]
+fn fractional_front_and_shape_response() {
+    let mut p = sample();
+    let mut s = physical("ald", 4, 1., -1);
+    s.params.insert("cycles".into(), 3.);
+    p.steps.push(s);
+    let v = run(&p);
+    let h = v.front_nm(10, 10);
+    assert!(h > 10. && h < 10.5, "{h}");
+    p.steps[0].nm = 30.;
+    p.steps[1] = Step::new("etch", 1, 20., 0);
+    p.steps.push(physical("cvd", 4, 3., -1));
+    let baseline = run(&p).stats()[4];
+    p.steps[2].params.insert("wallRatio".into(), 0.1);
+    assert!(run(&p).stats()[4] < baseline);
+    p.steps.truncate(2);
+    p.steps[1] = physical("etch", 1, 15., 0);
+    let baseline = run(&p).stats()[1];
+    p.steps[1].params.insert("sideBow".into(), 1.);
+    assert!(run(&p).stats()[1] < baseline);
+}

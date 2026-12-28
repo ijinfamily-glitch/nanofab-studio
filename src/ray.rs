@@ -7,6 +7,7 @@ pub(super) fn trace(
     w: usize,
     h: usize,
     high: bool,
+    clips: [[f32; 4]; 2],
 ) -> (ColorImage, Frame) {
     let mut img = ColorImage::new([w, h], Color32::from_rgb(246, 248, 252));
     let mut pixels = vec![Pixel::default(); w * h];
@@ -77,6 +78,31 @@ pub(super) fn trace(
                         }
                     } else {
                         far = far.min(-offset / slope);
+                    }
+                }
+                for [a, b, c, d] in clips {
+                    if [a, b, c] == [0.; 3] {
+                        continue;
+                    }
+                    let n = [a, b, c];
+                    let off = dot(o, n) + d;
+                    let slope = dot(dir, n);
+                    if slope.abs() < 1e-7 {
+                        if off < 0. {
+                            far = f32::NEG_INFINITY;
+                        }
+                    } else if slope > 0. {
+                        let start = -off / slope;
+                        if start > t {
+                            t = start;
+                            axis = if c.abs() > a.abs().max(b.abs()) {
+                                2
+                            } else {
+                                usize::from(b.abs() > a.abs())
+                            };
+                        }
+                    } else {
+                        far = far.min(-off / slope);
                     }
                 }
                 if t >= far {

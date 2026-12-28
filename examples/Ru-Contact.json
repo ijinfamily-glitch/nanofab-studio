@@ -1,0 +1,234 @@
+{
+  "version": 3,
+  "name": "Ru 콘택트 · 공정 이력",
+  "die": {
+    "W": 160,
+    "D": 110,
+    "unit": 1.0,
+    "maxZ": 700.0,
+    "autoExpand": true
+  },
+  "customMaterials": [
+    {
+      "name": "Ru",
+      "rgb": [
+        238,
+        116,
+        97
+      ],
+      "kind": "conductor",
+      "kinetics": {
+        "rate": 75.0,
+        "threshold": 25.0,
+        "stick": 0.05,
+        "preston": 0.05
+      }
+    }
+  ],
+  "masks": [
+    {
+      "name": "Contact",
+      "rects": [],
+      "circles": [
+        [
+          35.0,
+          25.0,
+          10.0
+        ],
+        [
+          65.0,
+          25.0,
+          10.0
+        ],
+        [
+          95.0,
+          25.0,
+          10.0
+        ],
+        [
+          125.0,
+          25.0,
+          10.0
+        ],
+        [
+          35.0,
+          55.0,
+          10.0
+        ],
+        [
+          65.0,
+          55.0,
+          10.0
+        ],
+        [
+          95.0,
+          55.0,
+          10.0
+        ],
+        [
+          125.0,
+          55.0,
+          10.0
+        ],
+        [
+          35.0,
+          85.0,
+          10.0
+        ],
+        [
+          65.0,
+          85.0,
+          10.0
+        ],
+        [
+          95.0,
+          85.0,
+          10.0
+        ],
+        [
+          125.0,
+          85.0,
+          10.0
+        ]
+      ],
+      "nativeArray": {
+        "cols": 4,
+        "copies": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "name": "Contact · 4 × 3",
+        "offset": 0.0,
+        "original": [
+          0
+        ],
+        "pitch": [
+          30.0,
+          30.0
+        ],
+        "rows": 3
+      },
+      "nativeDriver": {
+        "kind": "CD",
+        "name": "WL_CD",
+        "offset": 0.0,
+        "scale": 1.0,
+        "value": 20.0
+      }
+    }
+  ],
+  "steps": [
+    {
+      "name": "Si 기판",
+      "op": "base",
+      "mat": 1,
+      "nm": 20.0,
+      "mask": -1,
+      "invert": false,
+      "off": false,
+      "negative": false
+    },
+    {
+      "name": "질화막 · 정지층",
+      "op": "deposit",
+      "mat": 6,
+      "nm": 4.0,
+      "mask": -1,
+      "invert": false,
+      "off": false,
+      "negative": false,
+      "nativeGroup": "하부막"
+    },
+    {
+      "name": "산화막",
+      "op": "deposit",
+      "mat": 2,
+      "nm": 58.0,
+      "mask": -1,
+      "invert": false,
+      "off": false,
+      "negative": false,
+      "nativeDriver": {
+        "kind": "nm",
+        "name": "OX_THK",
+        "offset": 0.0,
+        "scale": 1.0,
+        "value": 58.0
+      },
+      "nativeGroup": "하부막"
+    },
+    {
+      "name": "Contact 홀 식각",
+      "op": "etch",
+      "mat": 2,
+      "nm": 55.0,
+      "mask": 0,
+      "invert": false,
+      "off": false,
+      "negative": false,
+      "params": {
+        "stopMat": 6.0
+      },
+      "nativeGroup": "Contact",
+      "nativeTargets": [
+        {
+          "limit": 15.0,
+          "mat": 2,
+          "metric": "Bottom",
+          "min": true,
+          "xyz": [
+            65.0,
+            55.0,
+            24.0
+          ],
+          "yz": false
+        },
+        {
+          "limit": 2.0,
+          "mat": 2,
+          "metric": "Film",
+          "min": false,
+          "xyz": [
+            65.0,
+            55.0,
+            24.0
+          ],
+          "yz": false
+        },
+        {
+          "limit": 3.0,
+          "mat": 6,
+          "metric": "Loss",
+          "min": false,
+          "xyz": [
+            65.0,
+            55.0,
+            24.0
+          ],
+          "yz": false
+        }
+      ]
+    },
+    {
+      "name": "Ru Fill",
+      "op": "fill",
+      "mat": 20,
+      "nm": 82.0,
+      "mask": 0,
+      "invert": false,
+      "off": false,
+      "negative": false,
+      "nativeGroup": "Contact"
+    }
+  ],
+  "nativeId": 7752009791202622504
+}

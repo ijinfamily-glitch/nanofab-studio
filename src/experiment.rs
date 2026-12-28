@@ -9,9 +9,40 @@ pub(super) struct Experiment {
     run: Option<Run>,
     note: String,
 }
+#[derive(Clone, Copy)]
+struct Rank {
+    passes: usize,
+    count: usize,
+    worst: f32,
+}
+impl Rank {
+    fn from(rows: &[targets::Row]) -> Option<Self> {
+        if rows.is_empty() {
+            return None;
+        }
+        let mut worst = f32::INFINITY;
+        for row in rows {
+            let (v, _) = row.hit.as_ref().ok()?;
+            let g = &row.goal;
+            if g.metric == targets::Metric::Void {
+                if !row.pass() {
+                    worst = worst.min(-1.);
+                }
+                continue;
+            }
+            let margin = if g.min { v - g.limit } else { g.limit - v };
+            worst = worst.min(margin / g.limit.abs().max(1.));
+        }
+        Some(Self {
+            passes: rows.iter().filter(|r| r.pass()).count(),
+            count: rows.len(),
+            worst,
+        })
+    }
+}
 struct Case {
     input: Variables,
-    result: Result<(String, ColorImage), String>,
+    result: Result<(String, ColorImage, Option<Rank>), String>,
 }
 struct Run {
     ticket: crate::runtime::Ticket,
@@ -49,7 +80,7 @@ fn compute(
     end: usize,
     cut: Slice,
     vars: &Variables,
-) -> Result<(String, ColorImage), String> {
+) -> Result<(String, ColorImage, Option<Rank>), String> {
     let q = links::apply(p, vars)?;
     let goals = targets::evaluate(engine, &q, end);
     let v = engine.run(&q, end)?;
@@ -80,6 +111,7 @@ fn compute(
     Ok((
         format!("높이 {:.1} nm  ·  {status}", v.height() as f32 * v.unit),
         views::section_image(&v, s, [240, 108], h),
+        Rank::from(&goals),
     ))
 }
 impl Experiment {
@@ -185,7 +217,7 @@ impl Experiment {
         }
         let r = self.run.as_mut()?;
         while let Ok(case) = r.rx.try_recv() {
-            let tex = case.result.as_ref().ok().map(|(_, image)| {
+            let tex = case.result.as_ref().ok().map(|(_, image, _)| {
                 ui.ctx()
                     .load_texture("DOE", image.clone(), TextureOptions::NEAREST)
             });
@@ -195,6 +227,72 @@ impl Experiment {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
         let mut apply = None;
+        if r.done.len() == r.total {
+            let scored: Vec<_> = r
+                .done
+                .iter()
+                .filter_map(|(c, _)| Some((c, c.result.as_ref().ok()?.2?)))
+                .collect();
+            if let Some(&(best, rank)) = scored.iter().max_by(|(_, a), (_, b)| {
+                a.passes
+                    .cmp(&b.passes)
+                    .then_with(|| a.worst.total_cmp(&b.worst))
+            }) {
+                let passed: Vec<_> = scored.iter().filter(|(_, x)| x.passes == x.count).collect();
+                ui.label(title(format!(
+                    "전체 목표 통과 {} / {}개  ·  평가 제외 {}개",
+                    passed.len(),
+                    r.total,
+                    r.total - scored.len()
+                )));
+                ui.horizontal_wrapped(|ui| {
+                    let desc = best
+                        .input
+                        .iter()
+                        .map(|(n, v)| format!("{n} {v:.2}"))
+                        .collect::<Vec<_>>()
+                        .join("   ");
+                    if rank.passes == rank.count {
+                        if button(ui, "추천 조합 적용", true).clicked() {
+                            match links::apply(p, &best.input) {
+                                Ok(q) => apply = Some(q),
+                                Err(e) => self.note = e,
+                            }
+                        }
+                    } else {
+                        ui.colored_label(
+                            WARN,
+                            format!(
+                                "모두 통과한 조합 없음 · 최다 통과 {}/{}",
+                                rank.passes, rank.count
+                            ),
+                        );
+                    }
+                    ui.label(desc);
+                });
+                ui.label(sub(
+                    "모든 목표를 측정한 조합 중 통과 수, 최저 상대 여유 순으로 추천합니다.",
+                ));
+                if !passed.is_empty() {
+                    let ranges = (0..best.input.len())
+                        .map(|i| {
+                            let (lo, hi) = passed
+                                .iter()
+                                .map(|(c, _)| c.input[i].1)
+                                .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| {
+                                    (a.min(v), b.max(v))
+                                });
+                            format!("{}  {lo:.2} ~ {hi:.2}", best.input[i].0)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("    ");
+                    ui.label(format!("통과 표본 범위   {ranges}"));
+                    ui.label(sub("변수별 최솟값과 최댓값입니다. 범위 안의 다른 조합은 별도 확인이 필요합니다."));
+                }
+            } else {
+                ui.label(sub("추천하려면 측정 가능한 설계 목표를 먼저 등록하세요."));
+            }
+        }
         for (case, tex) in &r.done {
             ui.separator();
             ui.horizontal(|ui| {
@@ -216,7 +314,7 @@ impl Experiment {
                             .join("     "),
                     ));
                     match &case.result {
-                        Ok((label, _)) => ui.label(label),
+                        Ok((label, _, _)) => ui.label(label),
                         Err(e) => ui.colored_label(WARN, e),
                     };
                 });

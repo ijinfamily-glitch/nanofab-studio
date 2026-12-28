@@ -305,19 +305,46 @@ pub(super) fn show(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Opt
     }
     if matches!(
         op,
-        "etch" | "multi" | "hole" | "ald" | "cvd" | "coat" | "wet" | "release" | "spacer" | "cmp"
+        "etch"
+            | "multi"
+            | "hole"
+            | "ald"
+            | "cvd"
+            | "coat"
+            | "metal"
+            | "wet"
+            | "release"
+            | "spacer"
+            | "cmp"
     ) {
         ui.collapsing("형상 보정 · 주변 패턴", |ui| {
             ui.label(sub("기존 모델에 더하는 근사 계수입니다. 0이면 꺼집니다."));
             match op {
                 "etch" | "hole" | "multi" => {
+                    knob(
+                        ui,
+                        s,
+                        "shapeDepth",
+                        "기준 깊이 nm",
+                        s.nominal().max(0.1),
+                        [0.1, 100000.],
+                    );
+                    knob(ui, s, "sideBow", "Bowing · 중앙 확장", 0., [0., 1.]);
+                    knob(ui, s, "sideNeck", "Necking · 입구 보호", 0., [0., 1.]);
+                    knob(ui, s, "sideTaper", "Taper · 하부 보호", 0., [0., 1.]);
                     knob(ui, s, "loadingPct", "개구 밀도 감속 %", 0., [0., 95.]);
                     knob(ui, s, "loadingNm", "주변 반경 nm", 40., [1., 1000.]);
                     ui.label(sub("마스크 개구율이 높은 곳에서 식각 속도를 낮춥니다."));
                 }
-                "ald" | "coat" | "cvd" => {
-                    knob(ui, s, "depthLoss", "깊이 방향 공급 손실", 0., [0., 3.]);
-                    ui.label(sub("좁고 깊은 개구의 전구체 공급을 줄입니다."));
+                "ald" | "coat" | "cvd" | "metal" => {
+                    knob(ui, s, "wallRatio", "측벽 피복 배율", 1., [0., 2.]);
+                    if matches!(op, "cvd" | "metal") {
+                        knob(ui, s, "gapLip", "좁은 입구 폐쇄", 0., [0., 2.]);
+                    }
+                    if op != "metal" {
+                        knob(ui, s, "depthLoss", "깊이 방향 공급 손실", 0., [0., 3.]);
+                        ui.label(sub("좁고 깊은 개구의 전구체 공급을 줄입니다."));
+                    }
                 }
                 "spacer" => {
                     knob(ui, s, "footShield", "하단 계면 보호", 0., [0., 1.]);
@@ -325,6 +352,7 @@ pub(super) fn show(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Opt
                 }
                 "wet" | "release" => knob(ui, s, "interfaceBoost", "이종 계면 가속", 0., [0., 3.]),
                 _ => {
+                    knob(ui, s, "padMix", "이종막 경계 압력", 0., [-1., 1.]);
                     knob(ui, s, "padDish", "대상막 디싱", 0., [0., 2.]);
                     knob(ui, s, "padErosion", "주변막 침식", 0., [0., 2.]);
                 }

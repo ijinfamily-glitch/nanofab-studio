@@ -25,6 +25,22 @@ pub(super) struct Options {
     pub reverse: bool,
 }
 impl Drawing {
+    fn reflow(&mut self, k: usize, pitch: [f32; 2], d: &Die) -> Result<(), String> {
+        let r = &mut self.repeats[k];
+        if (r.cols > 1 && pitch[0] <= 0.) || (r.rows > 1 && pitch[1] <= 0.) {
+            return Err("피치는 0보다 커야 합니다".into());
+        }
+        let delta = Vec2::from(pitch) - Vec2::from(r.pitch);
+        for (i, &id) in r.copies.iter().enumerate() {
+            let j = i / r.original.len() + 1;
+            self.items[id].translate(delta * vec2((j % r.cols) as f32, (j / r.cols) as f32));
+            if !self.items[id].valid(d) {
+                return Err("피치 변경 시 도면 범위를 벗어납니다".into());
+            }
+        }
+        r.pitch = pitch;
+        Ok(())
+    }
     pub(super) fn record(
         &mut self,
         orig: &BTreeSet<usize>,
@@ -101,6 +117,15 @@ impl Drawing {
                 }
             })
             .collect();
+        self.cells.retain_mut(|c| {
+            for id in &mut c.ids {
+                let Some(Some(i)) = new.get(*id) else {
+                    return false;
+                };
+                *id = *i;
+            }
+            true
+        });
         self.rules.remap(&new);
         self.repeats.retain_mut(|r| {
             for i in r.original.iter_mut().chain(&mut r.copies) {
@@ -131,6 +156,21 @@ impl Drawing {
             })
             .collect();
         self.rules.store(m, &remap);
+        m.extra.remove("nativeCells");
+        let mut cells = self.cells.clone();
+        cells.retain_mut(|cell| {
+            for i in &mut cell.ids {
+                if !matches!(self.items.get(*i), Some(Item::Box(_))) {
+                    return false;
+                }
+                *i = remap[*i];
+            }
+            true
+        });
+        if !cells.is_empty() {
+            m.extra
+                .insert("nativeCells".into(), serde_json::json!(cells));
+        }
         let mut arrays: Vec<_> = self
             .repeats
             .iter()
@@ -432,9 +472,20 @@ impl Editor {
                 consider(key);
             }
         }
-        if let Some(i) = self.ghost {
-            let ghost = Drawing::read(&self.masks[i]);
-            for item in &self.draft(i).unwrap_or(&ghost).items {
+        for i in self
+            .ghost
+            .into_iter()
+            .chain(self.tools.layers.keys().copied())
+            .filter(|&i| i != self.index && i < self.masks.len())
+        {
+            let ghost;
+            let draw = if let Some(a) = self.draft(i) {
+                a
+            } else {
+                ghost = Drawing::read(&self.masks[i]);
+                &ghost
+            };
+            for item in &draw.items {
                 let r = item.bounds();
                 for key in [r.min, r.center(), r.max] {
                     consider(key);
@@ -694,18 +745,29 @@ impl Editor {
             }
         }
         if !self.preview {
-            self.array_list(ui);
+            self.array_list(ui, d);
         }
     }
-    pub(super) fn array_list(&mut self, ui: &mut Ui) -> bool {
+    pub(super) fn array_list(&mut self, ui: &mut Ui, d: &Die) -> bool {
         let mut edit = None;
         let mut select = None;
+        let mut reflow = None;
         let mut reset = None;
         for (k, r) in self.drawing.repeats.iter().enumerate() {
             if !self.drawing.matches(r) {
                 continue;
             }
             ui.push_id(("array", k), |ui| {
+                ui.horizontal(|ui| {
+                    let mut pitch = r.pitch;
+                    if nm(ui, "Px", &mut pitch[0], d.unit, 0., 10000.)
+                        | nm(ui, "Py", &mut pitch[1], d.unit, 0., 10000.)
+                    {
+                        reflow = Some((k, pitch));
+                    }
+                })
+                .response
+                .on_hover_text("피치 nm · 개별 수정된 복사본의 상대 오프셋을 유지합니다");
                 if !r.exceptions.is_empty() {
                     ui.label(sub(format!(
                         "개별 수정 {}개 · 복원 후 배열 재편집",
@@ -733,6 +795,10 @@ impl Editor {
                     }
                 });
             });
+        }
+        if let Some((k, pitch)) = reflow {
+            self.edit(|a| a.reflow(k, pitch, d));
+            return true;
         }
         if let Some(k) = reset {
             self.edit(|a| {
@@ -957,4 +1023,20 @@ mod tests {
         e.history(false);
         assert_eq!(e.drawing.items.len(), 2);
     }
+}
+#[test]
+fn pitch_reflows_copies_preserving_manual_offsets() {
+    let d = Die::default();
+    let mut a = Drawing::default();
+    a.insert(vec![Item::Circle(pos2(8., 8.), 2.)], &d).unwrap();
+    a.array(3, 1, vec2(10., 10.), &d).unwrap();
+    let old = a.clone();
+    a.items[1].translate(Vec2::Y);
+    a.reconcile(&old).unwrap();
+    let old = a.clone();
+    a.reflow(0, [15., 10.], &d).unwrap();
+    a.reconcile(&old).unwrap();
+    assert_eq!(a.items[1].bounds().center(), pos2(23., 9.));
+    assert_eq!(a.items[2].bounds().center(), pos2(38., 8.));
+    assert!(a.repeats[0].exceptions.contains(&0));
 }

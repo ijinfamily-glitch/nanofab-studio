@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Batch {
+    fill: usize,
     branch: String,
     bulk: Option<f32>,
     pub selected: BTreeSet<usize>,
@@ -11,9 +12,9 @@ pub(super) struct Batch {
     recipe: String,
     count: usize,
     sheet: String,
-    table: Option<Project>,
+    pub(super) table: Option<Project>,
     live: Option<live::Preview>,
-    show_result: bool,
+    pub(super) show_result: bool,
     error: String,
 }
 fn group(s: &Step) -> &str {
@@ -314,6 +315,7 @@ impl Studio {
                     available.clamp(800., 910.)
                 };
                 ui.set_width(w);
+                let inserted = draft.steps.len() != self.p.steps.len();
                 let changed: Vec<_> = draft
                     .steps
                     .iter()
@@ -323,7 +325,12 @@ impl Studio {
                     .collect();
                 ui.horizontal(|ui| {
                     ui.label(title("공정 표 편집"));
-                    if let Some(&first) = changed.first() {
+                    if inserted {
+                        ui.label(sub(format!(
+                            "보관함에서 {}단계 추가 · 표 적용으로 확정",
+                            draft.steps.len() - self.p.steps.len()
+                        )));
+                    } else if let Some(&first) = changed.first() {
                         ui.label(
                             sub(format!(
                                 "수정 {}개  ·  {}단계부터 다시 계산",
@@ -339,7 +346,46 @@ impl Studio {
                         ui.checkbox(&mut self.batch.show_result, "최종 구조 보기");
                     }
                 });
-                let h = (ctx.screen_rect().height() - 217.).clamp(340., 650.);
+                if draft.steps.len() > 2 {
+                    self.batch.fill = self.batch.fill.clamp(1, draft.steps.len() - 1);
+                    ui.horizontal(|ui| {
+                        ui.label(sub("아래로 채우기"));
+                        ui.add(
+                            DragValue::new(&mut self.batch.fill)
+                                .range(1..=draft.steps.len() - 1)
+                                .custom_formatter(|n, _| format!("{}단계", n as usize + 1)),
+                        );
+                        let i = self.batch.fill;
+                        let src = draft.steps[i].clone();
+                        ui.label(sub(format!("같은 {} 공정에", label(&src.op))));
+                        for (k, label) in ["마스크 복사", "사용 여부 복사", "재료 복사"]
+                            .iter()
+                            .enumerate()
+                        {
+                            if ui.small_button(*label).clicked() {
+                                let mut next = draft.clone();
+                                for s in next.steps[i + 1..].iter_mut().filter(|s| s.op == src.op) {
+                                    match k {
+                                        0 => {
+                                            s.mask = src.mask;
+                                            s.invert = src.invert;
+                                        }
+                                        1 => s.off = src.off,
+                                        _ => s.mat = src.mat,
+                                    }
+                                }
+                                match next.validate() {
+                                    Ok(()) => {
+                                        draft = next;
+                                        self.batch.error.clear();
+                                    }
+                                    Err(e) => self.batch.error = e,
+                                }
+                            }
+                        }
+                    });
+                }
+                let h = (ctx.screen_rect().height() - 250.).clamp(290., 650.);
                 let rows = draft.steps.len() - 1;
                 ui.horizontal_top(|ui| {
                     let table_w = if wide { (w - 328.).min(910.) } else { w };
@@ -351,7 +397,7 @@ impl Studio {
                                 &mut draft,
                                 (h - 46.).min((rows.max(2) * 37 + 8) as f32),
                             );
-                            if !changed.is_empty() {
+                            if !inserted && !changed.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(sub("단계별 복원"));
                                     for &i in changed.iter().take(10) {
@@ -452,6 +498,7 @@ impl Studio {
                 .collect::<Vec<_>>()
                 .join("  →  ")));
         }
+        self.library_panel(ui, &steps);
         self.recipe_tools(ui, &selected);
         let mut insertion = None;
         ui.collapsing("공정 라이브러리 · 프로젝트에 저장",|ui|{

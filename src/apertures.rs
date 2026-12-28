@@ -15,7 +15,7 @@ pub(super) struct Row {
     pub depth: [usize; 2],
     center: [f32; 2],
     pub center_reached: bool,
-    probe: [usize; 2],
+    pub probe: [usize; 2],
 }
 impl Row {
     fn status(&self) -> usize {

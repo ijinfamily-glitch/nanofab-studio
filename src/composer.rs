@@ -355,7 +355,7 @@ impl Studio {
             return;
         };
         if let Some(d) = &mut c.material_dialog {
-            if d.show(ctx, &mut c.materials, &mut c.draft) {
+            if d.show(ctx, &mut c.materials, &mut c.draft, &mut self.library) {
                 c.material_dialog = None;
                 ctx.request_repaint();
             }

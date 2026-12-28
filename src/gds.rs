@@ -2,7 +2,15 @@
 use crate::model::{Die, Mask};
 use std::collections::{BTreeMap, BTreeSet};
 type Point = [f64; 2];
-type Layers = BTreeMap<(u16, u16), Vec<Vec<Point>>>;
+type Layers = BTreeMap<(u16, u16), BTreeMap<usize, Vec<Vec<Point>>>>;
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Instance {
+    pub path: String,
+    pub cell: String,
+    pub transform: [f64; 4],
+    pub ids: Vec<usize>,
+}
+
 const BAD: &str = "GDSII 레코드와 좌표를 확인하세요";
 #[derive(Default)]
 struct Element {
@@ -65,6 +73,8 @@ struct Layout {
     layers: Layers,
     points: usize,
     visits: usize,
+    current: usize,
+    instances: Vec<Instance>,
 }
 impl Layout {
     fn polygon(&mut self, e: &Element, v: Vec<Point>) -> Result<(), String> {
@@ -75,7 +85,12 @@ impl Layout {
         if v.iter().flatten().any(|a| !a.is_finite() || a.abs() > 1e8) {
             return Err(BAD.into());
         }
-        self.layers.entry((e.layer, e.dt)).or_default().push(v);
+        self.layers
+            .entry((e.layer, e.dt))
+            .or_default()
+            .entry(self.current)
+            .or_default()
+            .push(v);
         Ok(())
     }
     fn path(&mut self, e: &Element, v: &[Point], scale: f64) -> Result<(), String> {
@@ -141,6 +156,16 @@ impl Layout {
             return Err("GDS 계층이 순환하거나 전개 한도를 초과합니다".into());
         }
         stack.push(id.into());
+        let index = self.instances.len();
+        if stack.iter().map(String::len).sum::<usize>() > 1024 {
+            return Err(BAD.into());
+        }
+        self.instances.push(Instance {
+            path: format!("{} #{}", stack.join(" / "), index + 1),
+            cell: id.into(),
+            transform: [a.x[0], a.x[1], a.y[0], a.y[1]],
+            ids: vec![],
+        });
         used.insert(id.into());
         for e in cells.get(id).ok_or("GDS 참조 셀이 없습니다")? {
             if matches!(e.tag, 10 | 11) {
@@ -161,6 +186,7 @@ impl Layout {
                     }
                 }
             } else {
+                self.current = index;
                 let xy: Vec<_> = e.xy.iter().map(|&p| a.at(p)).collect();
                 if e.tag == 9 {
                     self.path(e, &xy, a.x[0].hypot(a.x[1]))?;
@@ -315,7 +341,12 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
         .map(|v| v as f64 / crate::grid::ticks(die.unit) as f64);
     let mut lo = start;
     let mut hi = lo;
-    for p in layers.values().flatten().flatten() {
+    for p in layers
+        .values()
+        .flat_map(|instances| instances.values())
+        .flatten()
+        .flatten()
+    {
         for k in 0..2 {
             lo[k] = lo[k].min(p[k]);
             hi[k] = hi[k].max(p[k]);
@@ -355,21 +386,25 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
         };
         mask.extra.insert("layer".into(), l.into());
         mask.extra.insert("datatype".into(), t.into());
-        let mut rows = vec![Vec::<(usize, usize)>::new(); d.d];
-        for poly in polygons {
-            let bounds = poly.iter().fold((f64::INFINITY, 0f64), |(a, b), p| {
-                (a.min(p[1] - lo[1]), b.max(p[1] - lo[1]))
-            });
-            let first = bounds.0.floor() as usize;
-            let last = d.d.min(bounds.1.ceil() as usize);
-            budget += last.saturating_sub(first) * poly.len();
-            if budget > 40_000_000 {
-                return Err("폴리곤 계산 한도 초과".into());
-            }
-            for (j, row) in rows.iter_mut().enumerate().take(last).skip(first) {
-                let y = j as f64 + 0.5 + lo[1];
-                let mut xs: Vec<usize> =
-                    poly.windows(2)
+        let mut cells = vec![];
+        for (id, polygons) in polygons {
+            let start = mask.rects.len();
+            let mut rows = BTreeMap::<usize, Vec<(usize, usize)>>::new();
+            for poly in polygons {
+                let bounds = poly.iter().fold((f64::INFINITY, 0f64), |(a, b), p| {
+                    (a.min(p[1] - lo[1]), b.max(p[1] - lo[1]))
+                });
+                let first = bounds.0.floor() as usize;
+                let last = d.d.min(bounds.1.ceil() as usize);
+                budget += last.saturating_sub(first) * poly.len();
+                if budget > 40_000_000 {
+                    return Err("폴리곤 계산 한도 초과".into());
+                }
+                for j in first..last {
+                    let row = rows.entry(j).or_default();
+                    let y = j as f64 + 0.5 + lo[1];
+                    let mut xs: Vec<usize> = poly
+                        .windows(2)
                         .filter_map(|edge| {
                             let [x1, y1] = edge[0];
                             let [x2, y2] = edge[1];
@@ -383,40 +418,55 @@ pub fn decode(bytes: &[u8], die: &Die) -> Result<(Die, Vec<Mask>, [f64; 2]), Str
                             }
                         })
                         .collect();
-                xs.sort_unstable();
-                for x in xs.chunks_exact(2) {
-                    if x[0] < x[1] {
-                        row.push((x[0], x[1]))
+                    xs.sort_unstable();
+                    for x in xs.chunks_exact(2) {
+                        if x[0] < x[1] {
+                            row.push((x[0], x[1]))
+                        }
                     }
                 }
             }
-        }
-        let mut prev: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        for (j, mut row) in rows.into_iter().enumerate() {
-            row.sort_unstable();
-            let mut spans = Vec::<(usize, usize)>::new();
-            for (a, b) in row {
-                if let Some(last) = spans.last_mut().filter(|s| s.1 >= a) {
-                    last.1 = last.1.max(b)
-                } else {
-                    spans.push((a, b))
+            let mut prev: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            let mut previous = None;
+            for (j, mut row) in rows {
+                if previous != Some(j) {
+                    prev.clear();
                 }
+                previous = Some(j + 1);
+                row.sort_unstable();
+                let mut spans = Vec::<(usize, usize)>::new();
+                for (a, b) in row {
+                    if let Some(last) = spans.last_mut().filter(|s| s.1 >= a) {
+                        last.1 = last.1.max(b)
+                    } else {
+                        spans.push((a, b))
+                    }
+                }
+                let mut next = BTreeMap::new();
+                for (a, b) in spans {
+                    let idx = if let Some(&idx) = prev.get(&(a, b)) {
+                        mask.rects[idx][3] = j + 1;
+                        idx
+                    } else {
+                        mask.rects.push([a, j, b, j + 1]);
+                        mask.rects.len() - 1
+                    };
+                    next.insert((a, b), idx);
+                }
+                if mask.rects.len() > 4096 {
+                    return Err(format!("{} 도형 4096개 초과", mask.name));
+                }
+                prev = next;
             }
-            let mut next = BTreeMap::new();
-            for (a, b) in spans {
-                let idx = if let Some(&idx) = prev.get(&(a, b)) {
-                    mask.rects[idx][3] = j + 1;
-                    idx
-                } else {
-                    mask.rects.push([a, j, b, j + 1]);
-                    mask.rects.len() - 1
-                };
-                next.insert((a, b), idx);
+            if start < mask.rects.len() {
+                let mut instance = layout.instances[id].clone();
+                instance.ids = (start..mask.rects.len()).collect();
+                cells.push(instance);
             }
-            if mask.rects.len() > 4096 {
-                return Err(format!("{} 도형 4096개 초과", mask.name));
-            }
-            prev = next;
+        }
+        if !cells.is_empty() {
+            mask.extra
+                .insert("nativeCells".into(), serde_json::json!(cells));
         }
         if mask.rects.is_empty() {
             return Err(format!(

@@ -483,6 +483,8 @@ impl Mesh {
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
     #[serde(default)]
+    pub planes: [[f32; 4]; 2],
+    #[serde(default)]
     pub pivot: Option<[f32; 3]>,
     pub az: f32,
     pub el: f32,
@@ -492,6 +494,7 @@ pub struct Camera {
 impl Default for Camera {
     fn default() -> Self {
         Self {
+            planes: [[0.; 4]; 2],
             pivot: None,
             az: 0.57,
             el: 0.54,
@@ -671,8 +674,30 @@ pub fn render_surface(
     smooth: bool,
 ) -> (ColorImage, Frame) {
     let p = Projection::new(mesh, cam, w, h);
-    if mesh.ray {
-        return ray::trace(vol, mesh, p, w, h, high);
+    if mesh.ray || cam.planes.iter().any(|a| a[3] > 0.) {
+        let clips = cam.planes.map(|[az, el, offset, on]| {
+            if on <= 0. {
+                return [0.; 4];
+            }
+            let (s, c) = az.to_radians().sin_cos();
+            let (u, t) = el.to_radians().sin_cos();
+            let n = [t * c * vol.pitch[0], t * s * vol.pitch[1], u * vol.pitch[2]];
+            [
+                n[0],
+                n[1],
+                n[2],
+                -offset
+                    - dot(
+                        n,
+                        [
+                            vol.w as f32 * 0.5,
+                            vol.d as f32 * 0.5,
+                            vol.height() as f32 * 0.5,
+                        ],
+                    ),
+            ]
+        });
+        return ray::trace(vol, mesh, p, w, h, high, clips);
     }
     let mut pixels = vec![
         Pixel {
@@ -829,7 +854,15 @@ pub fn render_surface(
                 } else {
                     shade[px.normal as usize]
                 };
-                let mut factor = light + 0.04 * (0.5 - x as f32 / w as f32);
+                let gloss = if curved
+                    && vol.materials.kind(px.m as usize) == crate::model::Kind::Conductor
+                {
+                    let spec = (light - 0.80).max(0.) * 2.8;
+                    0.17 * spec.powi(4).min(1.)
+                } else {
+                    0.
+                };
+                let mut factor = gloss + light + 0.04 * (0.5 - x as f32 / w as f32);
                 if high {
                     let mut rim = false;
                     for (j, &(dx, dy)) in offsets.iter().enumerate() {
@@ -851,7 +884,7 @@ pub fn render_surface(
                             && b.z - px.z < 90.
                             && b.normal != px.normal
                         {
-                            factor -= 0.041
+                            factor -= if curved && b.m != px.m { 0.055 } else { 0.041 }
                         }
                     }
                     if rim {
