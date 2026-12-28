@@ -48,6 +48,11 @@ impl Site {
         if !v.is_finite() || v <= 0. {
             return Err(format!("{} 값을 확인하세요", self.label(p)));
         }
+        if let Self::Pitch(i) | Self::Cd(i) = self {
+            if p.masks[i].extra.contains_key("nativeConstraints") {
+                return Err("마스크의 그룹·잠금을 해제한 뒤 변수를 변경하세요".into());
+            }
+        }
         match self {
             Self::Step(i) => {
                 let c = Control::get(&p.steps[i], p.die.axes()[2]);

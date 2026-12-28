@@ -299,6 +299,34 @@ pub(super) fn show(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Opt
     if op == "multi" {
         ui.label(sub("세부 조건에서 막별 반응 속도를 지정하세요."));
     }
+    if matches!(
+        op,
+        "etch" | "multi" | "hole" | "ald" | "cvd" | "coat" | "wet" | "release" | "spacer" | "cmp"
+    ) {
+        ui.collapsing("형상 보정 · 주변 패턴", |ui| {
+            ui.label(sub("기존 모델에 더하는 근사 계수입니다. 0이면 꺼집니다."));
+            match op {
+                "etch" | "hole" | "multi" => {
+                    knob(ui, s, "loadingPct", "개구 밀도 감속 %", 0., [0., 95.]);
+                    knob(ui, s, "loadingNm", "주변 반경 nm", 40., [1., 1000.]);
+                    ui.label(sub("마스크 개구율이 높은 곳에서 식각 속도를 낮춥니다."));
+                }
+                "ald" | "coat" | "cvd" => {
+                    knob(ui, s, "depthLoss", "깊이 방향 공급 손실", 0., [0., 3.]);
+                    ui.label(sub("좁고 깊은 개구의 전구체 공급을 줄입니다."));
+                }
+                "spacer" => {
+                    knob(ui, s, "footShield", "하단 계면 보호", 0., [0., 1.]);
+                    knob(ui, s, "rimClear", "모서리 제거", 0., [0., 1.]);
+                }
+                "wet" | "release" => knob(ui, s, "interfaceBoost", "이종 계면 가속", 0., [0., 3.]),
+                _ => {
+                    knob(ui, s, "padDish", "대상막 디싱", 0., [0., 2.]);
+                    knob(ui, s, "padErosion", "주변막 침식", 0., [0., 2.]);
+                }
+            }
+        });
+    }
     ui.collapsing("반응 계수 · 고급", |ui| {
         if dry {
             knob(ui, s, "ionFlux", "이온 플럭스 ×", 1., [0., 10.]);

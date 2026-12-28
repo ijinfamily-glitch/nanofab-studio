@@ -14,6 +14,12 @@ pub fn valid(op: &str, key: &str, v: f32) -> bool {
     }
     let dry = matches!(op, "etch" | "hole" | "multi" | "spacer");
     let range = match key {
+        "loadingPct" if matches!(op, "etch" | "multi" | "hole") => (0., 95.),
+        "loadingNm" if matches!(op, "etch" | "multi" | "hole") => (1., 1000.),
+        "depthLoss" if matches!(op, "ald" | "cvd" | "coat") => (0., 3.),
+        "interfaceBoost" if matches!(op, "wet" | "release") => (0., 3.),
+        "footShield" | "rimClear" if op == "spacer" => (0., 1.),
+        "padDish" | "padErosion" if op == "cmp" => (0., 2.),
         "physics" => return matches!(v, 1. | 2.),
         "timeSec" if !matches!(op, "multi" | "ald" | "spacer") => (0.001, 36000.),
         "rateNm" if !matches!(op, "multi" | "ald" | "spacer" | "oxide" | "cmp") => (0.001, 10000.),

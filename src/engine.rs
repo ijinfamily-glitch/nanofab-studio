@@ -577,25 +577,27 @@ pub(crate) fn pattern_at(p: &Project, s: &Step, prev: &Volume) -> Vec<bool> {
     if !s.follows() {
         return pattern(p, s);
     }
-    let mat = s.param("followMat", 0.) as u8;
-    let plane = s.params.get("followZ").map(|z| {
-        ((*z as f64 * 10. + 0.0001) / crate::grid::ticks(prev.pitch[2]) as f64).floor() as usize
-    });
     let enabled: Vec<_> = prev
         .stacks
         .iter()
-        .map(|col| {
-            let id = match plane {
-                Some(z) => col.get(z),
-                None => col.last(),
-            };
-            (id == Some(&mat)) != s.invert
-        })
+        .map(|col| linked(s, col, prev.pitch[2]))
         .collect();
     prev.ids
         .par_iter()
         .map(|&id| enabled[id as usize])
         .collect()
+}
+fn linked(s: &Step, col: &[u8], pitch: f32) -> bool {
+    let mat = s.param("followMat", 0.) as u8;
+    let plane = s
+        .params
+        .get("followZ")
+        .map(|z| ((*z as f64 * 10. + 0.0001) / crate::grid::ticks(pitch) as f64).floor() as usize);
+    let id = match plane {
+        Some(z) => col.get(z),
+        None => col.last(),
+    };
+    (id == Some(&mat)) != s.invert
 }
 
 pub(crate) fn pattern(p: &Project, s: &Step) -> Vec<bool> {
@@ -1111,12 +1113,38 @@ impl Engine {
     pub fn cached_bytes(&self) -> usize {
         self.cache.iter().map(|(_, v)| v.bytes()).sum()
     }
+    // Prefer costly stages and their immediate inputs over cheap blanket films.
+    fn evict(&mut self) {
+        let last = self.cache.len().saturating_sub(2);
+        let victim = self
+            .cache
+            .iter()
+            .enumerate()
+            .take(last)
+            .min_by(|(_, (a, x)), (_, (b, y))| {
+                let score = |k: usize, v: &Checkpoint| {
+                    let ms = |i: usize| {
+                        self.costs
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .map_or(0., |c| c.ms)
+                    };
+                    (0.1 + ms(k) + 0.35 * ms(k + 1)) / (v.bytes().max(65536) as f32).sqrt()
+                };
+                score(*a, x).total_cmp(&score(*b, y))
+            })
+            .map_or(0, |(i, _)| i);
+        self.cache.remove(victim);
+    }
     fn cache(&mut self, i: usize, entry: Checkpoint) {
         let cost = entry.bytes();
+        if cost > self.budget {
+            return;
+        }
         while !self.cache.is_empty()
             && (self.cache.len() >= 64 || self.cached_bytes() + cost > self.budget)
         {
-            self.cache.remove(0);
+            self.evict();
         }
         if cost <= self.budget {
             self.cache.push((i, entry));
@@ -1150,7 +1178,7 @@ impl Engine {
         let headroom = 12_000_000_000usize.saturating_sub(crate::runtime::resident().max(estimate));
         self.budget = (headroom / 4).min(1536 << 20);
         while !self.cache.is_empty() && self.cached_bytes() > self.budget {
-            self.cache.remove(0);
+            self.evict();
         }
         self.costs.truncate(same);
         self.costs.resize(p.steps.len(), None);
@@ -1164,7 +1192,7 @@ impl Engine {
                     .iter()
                     .zip(&old.steps[same..])
                     .take(129)
-                    .take_while(|(a, b)| local(a) && local(b))
+                    .take_while(|(a, b)| columnwise(a) && columnwise(b))
                     .count()
                     + same;
                 let (index, prior) = self
@@ -1239,6 +1267,9 @@ impl Engine {
 }
 
 fn local(s: &Step) -> bool {
+    !s.follows() && columnwise(s)
+}
+fn columnwise(s: &Step) -> bool {
     matches!(
         s.op.as_str(),
         "base"
@@ -1259,8 +1290,7 @@ fn local(s: &Step) -> bool {
             | "silicide"
             | "clean"
             | "recess"
-    ) && !s.follows()
-        && s.physics() == 0
+    ) && s.physics() == 0
         && !s.params.contains_key("profileCd")
         && !s.params.contains_key("blurNm")
         && !s.params.contains_key("prAngle")
@@ -1386,11 +1416,16 @@ fn patch_columns(
     let mut dirty = vec![false; input.ids.len()];
     for i in start..=end {
         let (a, b) = (&old.steps[i], &p.steps[i]);
-        if !local(a) || !local(b) {
+        if !columnwise(a) || !columnwise(b) {
             return None;
         }
         if a == b && (a.mask < 0 || p.masks[a.mask as usize] == old.masks[a.mask as usize]) {
             continue;
+        }
+        // Changing the link itself can affect every site. An unchanged link
+        // only needs replay on columns already dirtied upstream.
+        if a.follows() || b.follows() {
+            return None;
         }
         let (ma, mb) = (pattern(old, a), pattern(p, b));
         crate::runtime::check().ok()?;
@@ -1440,7 +1475,14 @@ fn patch_columns(
         let mut bytes = 0;
         let mut table = HashMap::new();
         for (&i, id) in indices.iter().zip(&mut cells) {
-            let key = (*id, mask.is_empty() || mask[i]);
+            let key = (
+                *id,
+                if s.follows() {
+                    linked(s, &cols[*id], input.pitch[2])
+                } else {
+                    mask.is_empty() || mask[i]
+                },
+            );
             if let Some(&next) = table.get(&key) {
                 *id = next;
                 continue;
@@ -1552,6 +1594,7 @@ fn surface_link_tracks_earlier_mask_and_plane_after_reload() {
     assert_eq!(e.run(&p, 2).unwrap().col(5, 5).last(), Some(&7));
     p.masks[0].rects = vec![[20, 20, 30, 30]];
     let moved = e.run(&p, 2).unwrap();
+    assert!(e.costs[2].as_ref().unwrap().partial);
     assert_eq!(moved.col(5, 5).last(), Some(&1));
     assert_eq!(moved.col(22, 22).last(), Some(&7));
     assert_eq!(moved.stats(), Engine::default().run(&p, 2).unwrap().stats());

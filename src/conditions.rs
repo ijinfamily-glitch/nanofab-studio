@@ -948,7 +948,20 @@ pub(super) fn mask_picker(
     ui.horizontal(|ui| {
         ui.label(sub("마스크"));
         if s.follows() {
-            ui.checkbox(&mut s.invert, "반전");
+            if s.invert {
+                if ui.selectable_label(true, "반전").clicked() {
+                    s.invert = false;
+                }
+            } else {
+                ui.menu_button("반전", |ui| {
+                    ui.set_max_width(235.);
+                    ui.label("선택한 재료가 사라지면 공정이 전체 영역에 적용됩니다.");
+                    if ui.button("반전 적용").clicked() {
+                        s.invert = true;
+                        ui.close_menu();
+                    }
+                });
+            }
             if ui.link("연동 해제").clicked() {
                 choose_mask(s, -1);
             }
@@ -985,7 +998,14 @@ pub(super) fn mask_picker(
                 s.params.remove("followZ");
             }
         });
-        ui.label(sub("직전 구조의 해당 재료 영역을 자동으로 따라갑니다."));
+        if s.invert {
+            ui.colored_label(
+                Color32::DARK_RED,
+                "기준 재료가 없으면 반전으로 전체 영역에 적용됩니다.",
+            );
+        } else {
+            ui.label(sub("직전 구조의 해당 재료 영역을 자동으로 따라갑니다."));
+        }
         return;
     }
     let id = ui.make_persistent_id("mask-choice");

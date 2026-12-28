@@ -213,7 +213,7 @@ impl Editor {
             return;
         };
         if self.live.local_only() {
-            ui.label(sub("부분 미리보기 · 보이는 영역만 추출됩니다").color(BLUE));
+            ui.label(sub("부분 보기 · 전체 영역에서 추출하세요").color(BLUE));
         }
         let t = &mut self.tools;
         ui.horizontal(|ui| {
@@ -249,7 +249,10 @@ impl Editor {
         let z = t.slice();
         let mat = t.mat;
         if ui
-            .button("현재 마스크에 도형 추가")
+            .add_enabled(
+                !self.live.local_only() && self.live.ready(),
+                Button::new("현재 마스크에 도형 추가"),
+            )
             .on_hover_text("선택한 재료의 영역을 사각형으로 합쳐 가져옵니다")
             .clicked()
         {
@@ -650,6 +653,9 @@ impl LayoutTools {
         visited.then_some(true)
     }
     fn checks(&self, a: &Drawing, v: Option<&Volume>, d: &Die) -> Checks {
+        self.scan(a, v, d, false)
+    }
+    fn scan(&self, a: &Drawing, v: Option<&Volume>, d: &Die, full: bool) -> Checks {
         let mut report = Checks::default();
         let mut indices: Vec<_> = a
             .items
@@ -658,13 +664,13 @@ impl LayoutTools {
             .map(|(i, item)| (i, item.bounds()))
             .collect();
         indices.sort_unstable_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
-        let mut join_budget = 500_000;
+        let mut join_budget = if full { usize::MAX } else { 500_000 };
         let ids = components(a, &indices, self.join, &mut join_budget);
         report.partial = join_budget == 0;
         let mut bounds = vec![Rect::NOTHING; ids.len()];
         let mut bad = vec![false; ids.len()];
         let mut missed = BTreeSet::new();
-        let mut samples = 2_000_000;
+        let mut samples = if full { usize::MAX } else { 2_000_000 };
         for &(i, b) in &indices {
             let key = ids[i];
             bounds[key] = bounds[key].union(b);
@@ -692,7 +698,12 @@ impl LayoutTools {
             }
         }
         let mut pairs = BTreeSet::new();
-        let mut budget = 600_000usize;
+        let mut bitmap = if full {
+            vec![false; ids.len() * ids.len()]
+        } else {
+            vec![]
+        };
+        let mut budget = if full { usize::MAX } else { 600_000usize };
         let cost = |item: &Item| match item {
             Item::Path(p) => p.points.len(),
             Item::Box(_) => 4,
@@ -700,6 +711,10 @@ impl LayoutTools {
         };
         let mut nearest = f32::INFINITY;
         'pairs: for (k, &(i, b)) in indices.iter().enumerate() {
+            if full && crate::runtime::check().is_err() {
+                report.partial = true;
+                break;
+            }
             for &(j, c) in &indices[k + 1..] {
                 let reach = nearest.max(self.gap);
                 if c.left() > b.right() + reach {
@@ -727,7 +742,16 @@ impl LayoutTools {
                 let dist = separation(&a.items[i], &a.items[j]);
                 nearest = nearest.min(dist);
                 if dist < 0.0001 || dist + 0.0001 < self.gap {
-                    pairs.insert((ids[i].min(ids[j]), ids[i].max(ids[j])));
+                    let key = (ids[i].min(ids[j]), ids[i].max(ids[j]));
+                    if full {
+                        let cell = &mut bitmap[key.0 * ids.len() + key.1];
+                        if !*cell {
+                            *cell = true;
+                            report.tight += 1;
+                        }
+                    } else {
+                        pairs.insert(key);
+                    }
                     bad[ids[i]] = true;
                     bad[ids[j]] = true;
                     if pairs.len() >= 32768 {
@@ -737,7 +761,7 @@ impl LayoutTools {
                 }
             }
         }
-        report.tight = pairs.len();
+        report.tight += pairs.len();
         if nearest.is_finite() && !report.partial {
             report.nearest = Some(nearest * d.unit);
         }
@@ -756,6 +780,21 @@ impl Editor {
             None
         };
         let a = preview.as_ref().unwrap_or(&self.drawing);
+        if let Some(job) = &self.full {
+            if let Some(Ok(Completed::Audit(r))) = &job.answer {
+                if a.items == job.drawing.items && job.settings == self.tools.settings() {
+                    for &i in &r.marked {
+                        p.rect_stroke(
+                            map.rect(a.items[i].bounds()).expand(2.),
+                            3,
+                            Stroke::new(2., Color32::from_rgb(229, 63, 67)),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
         let mut result = self.tools.checks(a, self.live.before.as_deref(), d);
         result.partial |=
             self.preview && preview.is_none() || self.tools.landing && self.live.before.is_none();
@@ -797,7 +836,14 @@ impl Editor {
             }
         }
         ui.separator();
-        let r = &t.audit;
+        let r = self
+            .full
+            .as_ref()
+            .and_then(|j| match &j.answer {
+                Some(Ok(Completed::Audit(r))) if j.settings == t.settings() => Some(r),
+                _ => None,
+            })
+            .unwrap_or(&t.audit);
         ui.label(title(format!("패턴 {}개  ·  주의 {}개", r.features, r.bad)));
         if let Some(g) = r.nearest {
             ui.label(sub(format!("가장 좁은 간격  {g:.2} nm")).color(BLUE));
@@ -973,4 +1019,213 @@ mod rules_tests {
         t.mat = 1;
         assert_eq!(t.checks(&a, Some(&v), &d).missed, 1);
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Settings {
+    cd: f32,
+    gap: f32,
+    join: bool,
+    landing: bool,
+    mat: u8,
+    enclosure: f32,
+    z: Option<usize>,
+}
+impl LayoutTools {
+    fn settings(&self) -> Settings {
+        Settings {
+            cd: self.cd,
+            gap: self.gap,
+            join: self.join,
+            landing: self.landing,
+            mat: self.mat,
+            enclosure: self.enclosure,
+            z: self.slice(),
+        }
+    }
+}
+enum Completed {
+    Audit(Checks),
+    Shapes(Vec<Item>),
+}
+type ResultFull = Result<Completed, String>;
+pub(super) struct Full {
+    input: Project,
+    drawing: Drawing,
+    settings: Settings,
+    extracting: bool,
+    ticket: crate::runtime::Ticket,
+    rx: mpsc::Receiver<ResultFull>,
+    answer: Option<ResultFull>,
+}
+impl Drop for Full {
+    fn drop(&mut self) {
+        self.ticket
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+impl Editor {
+    pub(super) fn whole(
+        &mut self,
+        ui: &mut Ui,
+        p: &Project,
+        step: usize,
+        d: &Die,
+        extracting: bool,
+    ) {
+        let settings = self.tools.settings();
+        if let Some(job) = self.full.take() {
+            if job.settings == settings
+                && job.extracting == extracting
+                && self.commit(p, step).is_ok_and(|q| job.input == q)
+            {
+                self.full = Some(job)
+            }
+        }
+        if extracting && !self.live.local_only() {
+            return;
+        }
+        if let Some(job) = &mut self.full {
+            if job.answer.is_none() {
+                match job.rx.try_recv() {
+                    Ok(v) => job.answer = Some(v),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        job.answer = Some(Err("전체 계산 중단".into()))
+                    }
+                    _ => ui.ctx().request_repaint_after(Duration::from_millis(100)),
+                }
+            }
+            let mut clear = false;
+            let mut insert = None;
+            ui.horizontal_wrapped(|ui| {
+                match &job.answer {
+                    None => {
+                        ui.spinner();
+                        ui.label(sub("전체 도면 계산 중"));
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(Color32::DARK_RED, e);
+                    }
+                    Some(Ok(Completed::Audit(r))) => {
+                        ui.label(
+                            sub(if r.partial {
+                                "미확인 영역 있음"
+                            } else {
+                                "전체 검사 완료"
+                            })
+                            .color(BLUE),
+                        );
+                    }
+                    Some(Ok(Completed::Shapes(v))) => {
+                        if ui.button(format!("전체 {}개 추가", v.len())).clicked() {
+                            insert = Some(v.clone());
+                            clear = true;
+                        }
+                    }
+                }
+                clear |= ui
+                    .small_button(if job.answer.is_some() {
+                        "닫기"
+                    } else {
+                        "취소"
+                    })
+                    .clicked();
+            });
+            if clear {
+                self.full = None;
+            }
+            if let Some(items) = insert {
+                self.edit(|a| a.insert(items, d));
+                self.tool = Tool::Select;
+            }
+        } else if ui
+            .button(if extracting {
+                "전체 영역 재료 추출"
+            } else {
+                "백그라운드 전체 검사"
+            })
+            .clicked()
+        {
+            let input = match self.commit(p, step) {
+                Ok(q) => q,
+                Err(e) => {
+                    self.error = e;
+                    return;
+                }
+            };
+            let drawing = if self.preview {
+                match self.proposed(d) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.error = e;
+                        return;
+                    }
+                }
+            } else {
+                self.drawing.clone()
+            };
+            let a = drawing.clone();
+            let die = d.clone();
+            let ticket = crate::runtime::Ticket::default();
+            let sig = ticket.clone();
+            let (tx, rx) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            let q = input.clone();
+            std::thread::spawn(move || {
+                crate::runtime::begin(sig, 0);
+                let work = || -> ResultFull {
+                    let v = if settings.landing || extracting {
+                        Some(Engine::default().run(&q, step.saturating_sub(1))?)
+                    } else {
+                        None
+                    };
+                    if extracting {
+                        return extract(
+                            v.as_deref().ok_or("직전 공정 없음")?,
+                            &die,
+                            settings.z,
+                            settings.mat,
+                        )
+                        .map(Completed::Shapes);
+                    }
+                    let mut t = LayoutTools::new(die.unit);
+                    t.cd = settings.cd;
+                    t.gap = settings.gap;
+                    t.join = settings.join;
+                    t.mat = settings.mat;
+                    t.landing = settings.landing;
+                    t.enclosure = settings.enclosure;
+                    t.plane = settings.z.is_some();
+                    t.z = settings.z.unwrap_or(0);
+                    Ok(Completed::Audit(t.scan(&a, v.as_deref(), &die, true)))
+                };
+                let _ = tx.send(work());
+                ctx.request_repaint();
+            });
+            self.full = Some(Full {
+                input,
+                drawing,
+                settings,
+                extracting,
+                ticket,
+                rx,
+                answer: None,
+            });
+        }
+        ui.separator();
+    }
+}
+
+#[test]
+fn complete_check_counts_pairs_beyond_interactive_limit() {
+    let a = Drawing {
+        items: vec![Item::Circle(pos2(10., 10.), 4.); 300],
+        ..Default::default()
+    };
+    let t = LayoutTools::new(1.);
+    let d = example(0).die;
+    assert!(t.checks(&a, None, &d).partial);
+    let result = t.scan(&a, None, &d, true);
+    assert!(!result.partial);
+    assert_eq!(result.tight, 44850);
 }

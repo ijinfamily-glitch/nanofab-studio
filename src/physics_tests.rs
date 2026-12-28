@@ -341,3 +341,50 @@ fn polish_pressure_tracks_exposed_density() {
     assert!(b.col(10, 10).len() < a.col(10, 10).len());
     assert_eq!(b.col(1, 1).len(), 20);
 }
+
+#[test]
+fn loading_and_deep_supply_change_material_balance() {
+    let mut p = sample();
+    p.steps[0].nm = 30.;
+    p.steps.push(physical("etch", 1, 15., 0));
+    let default = run(&p);
+    p.steps[1]
+        .params
+        .extend([("loadingPct".into(), 90.), ("loadingNm".into(), 3.)]);
+    assert!(run(&p).col(10, 10).len() > default.col(10, 10).len());
+    p.steps[1] = Step::new("etch", 1, 24., 0);
+    for op in ["ald", "cvd"] {
+        p.steps.truncate(2);
+        p.steps.push(physical(op, 4, 3., -1));
+        let regular = run(&p);
+        p.steps[2].params.insert("depthLoss".into(), 2.);
+        let starved = run(&p);
+        assert!(starved.stats()[4] < regular.stats()[4], "{op}");
+    }
+}
+#[test]
+fn pressure_stop_and_wet_boundary_response() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 2, 8., 0));
+    let mut w = physical("wet", 2, 2., -1);
+    p.steps.push(w.clone());
+    let normal = run(&p);
+    w.params.insert("interfaceBoost".into(), 2.);
+    p.steps[2] = w;
+    let fast = run(&p);
+    assert!(fast.stats()[2] < normal.stats()[2]);
+    p.steps[2] = physical("cmp", 2, 12., -1);
+    p.steps[2].params.extend([
+        ("padDish".into(), 1.),
+        ("padErosion".into(), 1.),
+        ("stopMat".into(), 1.),
+    ]);
+    assert_eq!(run(&p).stats()[1], 4000);
+    p.steps[2] = physical("spacer", 6, 3., -1);
+    let a = run(&p);
+    p.steps[2]
+        .params
+        .extend([("footShield".into(), 1.), ("rimClear".into(), 0.5)]);
+    let b = run(&p);
+    assert_ne!(a.stats()[6], b.stats()[6]);
+}

@@ -31,6 +31,12 @@ enum Mode {
     Pvd,
 }
 struct Recipe {
+    loss: f32,
+    loading: f32,
+    radius: f32,
+    interface: f32,
+    shield: f32,
+    rim_clear: f32,
     mode: Mode,
     high: bool,
     rates: [f32; MATERIAL_CAP],
@@ -129,6 +135,12 @@ impl Recipe {
             }
         }
         Self {
+            loss: s.param("depthLoss", 0.),
+            loading: s.param("loadingPct", 0.) * 0.01,
+            radius: s.param("loadingNm", 40.),
+            interface: s.param("interfaceBoost", 0.),
+            shield: s.param("footShield", 0.),
+            rim_clear: s.param("rimClear", 0.),
             mode,
             high,
             grow,
@@ -151,6 +163,7 @@ impl Recipe {
 }
 
 struct Grid {
+    loading: Vec<f32>,
     uniform: bool,
     stride: usize,
     area: usize,
@@ -230,6 +243,7 @@ impl Grid {
         let size = area.saturating_mul(nz);
         distance::bound(size, 52).map_err(|_| LIMIT.to_owned())?;
         let mut g = Self {
+            loading: Vec::new(),
             uniform,
             stride,
             area,
@@ -267,6 +281,40 @@ impl Grid {
                         MASK
                     });
                     g.cells[j + z * area] = m;
+                }
+            }
+        }
+        if r.loading > 0. && !mask.is_empty() {
+            // Box-filter the open fraction in physical units, including masked
+            // cells outside the transport band. Only O(W) temporary storage.
+            let rx = (r.radius / v.pitch[0]).ceil() as usize;
+            let ry = (r.radius / v.pitch[1]).ceil() as usize;
+            let mut cols = vec![0usize; v.w];
+            let mut ranges = vec![0usize; v.w + 1];
+            let (mut bottom, mut end) = (a[1].saturating_sub(ry), a[1].saturating_sub(ry));
+            g.loading = vec![1.; area];
+            for y in a[1]..b[1] {
+                runtime::check()?;
+                while end < (y + ry + 1).min(v.d) {
+                    for (i, n) in cols.iter_mut().enumerate() {
+                        *n += mask[end * v.w + i] as usize;
+                    }
+                    end += 1;
+                }
+                while bottom < y.saturating_sub(ry) {
+                    for (i, n) in cols.iter_mut().enumerate() {
+                        *n -= mask[bottom * v.w + i] as usize;
+                    }
+                    bottom += 1;
+                }
+                for (x, &n) in cols.iter().enumerate() {
+                    ranges[x + 1] = ranges[x] + n;
+                }
+                for x in a[0]..b[0] {
+                    let (l, u) = (x.saturating_sub(rx), (x + rx + 1).min(v.w));
+                    let fraction =
+                        (ranges[u] - ranges[l]) as f32 / ((u - l) * (end - bottom)) as f32;
+                    g.loading[(y - a[1] + 1) * stride + x - a[0] + 1] = 1. - r.loading * fraction;
                 }
             }
         }
@@ -343,7 +391,7 @@ impl Grid {
     }
     fn diffuse(&mut self, r: &Recipe) -> Result<()> {
         let roof = self.top * self.area;
-        if r.stick == 0. {
+        if r.stick == 0. && r.loss == 0. {
             for &k in &self.open {
                 self.gas[k] = 1.;
             }
@@ -636,6 +684,10 @@ impl Grid {
             horizontal |= side < 4;
             gradient[side / 2] = 1. / self.pitch[side / 2];
         }
+        if r.loss > 0. && k / self.area < self.top {
+            let depth = (self.top - k / self.area) as f32 * self.pitch[2];
+            c *= (-r.loss * depth / self.width[k].max(self.pitch[2])).exp();
+        }
         // Upwind norm of the incident faces for the local interface update.
         let normal = gradient.iter().map(|x| x * x).sum::<f32>().sqrt();
         let axial = if upward {
@@ -660,10 +712,36 @@ impl Grid {
                     0.
                 };
                 let chemical = (r.chemical + boundary) * neutrals;
-                r.rates[m] * ref_free * (1. - protection) * (physical * axial + chemical * normal)
-                    / (1. + r.chemical)
+                let mut speed = r.rates[m]
+                    * ref_free
+                    * (1. - protection)
+                    * (physical * axial + chemical * normal)
+                    / (1. + r.chemical);
+                if !self.loading.is_empty() {
+                    speed *= self.loading[k % self.area];
+                }
+                if r.rim_clear > 0. && horizontal && upward {
+                    speed *= 1. + r.rim_clear;
+                }
+                if r.shield > 0. {
+                    let under = self.cells[k - self.area];
+                    if under > 0 && (under as usize) < MATERIAL_CAP && under != self.cells[k] {
+                        speed *= 1. - r.shield;
+                    }
+                }
+                speed
             }
-            Mode::Wet => r.rates[self.cells[k] as usize] * c * normal,
+            Mode::Wet => {
+                let boundary = r.interface > 0.
+                    && self.neighbors(k).iter().any(|&q| {
+                        let m = self.cells[q];
+                        m > 0 && (m as usize) < MATERIAL_CAP && m != self.cells[k]
+                    });
+                r.rates[self.cells[k] as usize]
+                    * c
+                    * normal
+                    * if boundary { 1. + r.interface } else { 1. }
+            }
             Mode::Ald => -(-r.dose * c).exp_m1() * normal,
             Mode::Cvd => {
                 let depth = (self.top - k / self.area) as f32 * self.pitch[2];
@@ -962,17 +1040,25 @@ impl Volume {
     fn repeat_etch(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<bool> {
         let (w, d) = (self.w, self.d);
         if mask.is_empty()
+            || s.param("loadingPct", 0.) > 0.
             || self.carry.as_ref().is_some_and(|c| !c.cells.is_empty())
-            || self.stacks.len() != 1
-            || self.stacks[0].contains(&0)
+            || self
+                .stacks
+                .iter()
+                .any(|s| s.len() != self.stacks[0].len() || s.contains(&0))
             || w * d < 256
         {
             return Ok(false);
         }
         let h = period(d, |a, b| {
             mask[a * w..(a + 1) * w] == mask[b * w..(b + 1) * w]
+                && self.ids[a * w..(a + 1) * w] == self.ids[b * w..(b + 1) * w]
         });
-        let l = period(w, |a, b| (0..h).all(|y| mask[y * w + a] == mask[y * w + b]));
+        let l = period(w, |a, b| {
+            (0..h).all(|y| {
+                mask[y * w + a] == mask[y * w + b] && self.ids[y * w + a] == self.ids[y * w + b]
+            })
+        });
         if l == w && h == d {
             return Ok(false);
         }
@@ -991,7 +1077,12 @@ impl Volume {
         let mut tile = Volume {
             w: l,
             d: h,
-            ids: vec![0; l * h],
+            ids: self
+                .ids
+                .chunks_exact(w)
+                .take(h)
+                .flat_map(|r| r[..l].iter().copied())
+                .collect(),
             stacks: self.stacks.clone(),
             materials: self.materials.clone(),
             unit: self.unit,
@@ -1005,7 +1096,7 @@ impl Volume {
         tile.solve_surface(s, &pattern, max)?;
         for y in 0..h {
             for x in 0..l {
-                if rim(x, y) && tile.col(x, y) != self.stacks[0] {
+                if rim(x, y) && tile.col(x, y) != self.col(x, y) {
                     return Ok(false);
                 }
             }
@@ -1056,7 +1147,7 @@ impl Volume {
         if !s.nominal().is_finite() || s.nominal() > 100000. {
             return Err(LIMIT.into());
         }
-        if matches!(s.op.as_str(), "etch" | "multi") && self.repeat_etch(s, mask, max)? {
+        if matches!(s.op.as_str(), "etch" | "multi" | "hole") && self.repeat_etch(s, mask, max)? {
             return Ok(());
         }
         self.solve_surface(s, mask, max)
@@ -1088,7 +1179,7 @@ impl Volume {
                 * if r.mode == Mode::Dry {
                     (s.param("ionFlux", 1.) * s.param("neutralFlux", 1.).max(1.) * 4.).max(2.)
                 } else {
-                    1.
+                    1. + r.interface
                 }
         };
         if !depth.is_finite() || depth > 1e7 {
@@ -1171,4 +1262,28 @@ fn repeating_etch_matches_whole_field() {
     assert_eq!(progress(&tile), progress(&full));
     mask[0] = true;
     assert!(!(*v).clone().repeat_etch(s, &mask, 800).unwrap());
+}
+
+#[test]
+fn repeating_mixed_stack_matches_full() {
+    let p: Project = serde_json::from_str(include_str!("../examples/Physics-Etch.json")).unwrap();
+    let mut tile = (*Engine::default().run(&p, 2).unwrap()).clone();
+    let mut other = tile.stacks[0].clone();
+    other[0] = 3;
+    tile.stacks.push(other);
+    let mut mask = vec![false; tile.ids.len()];
+    for (i, id) in tile.ids.iter_mut().enumerate() {
+        *id = u32::from(i % 22 < 8);
+        mask[i] = (6..16).contains(&(i % 22)) && (9..19).contains(&(i / tile.w % 28));
+    }
+    let mut full = tile.clone();
+    let s = &p.steps[3];
+    assert!(tile.repeat_etch(s, &mask, 800).unwrap());
+    full.solve_surface(s, &mask, 800).unwrap();
+    for j in 0..mask.len() {
+        assert_eq!(
+            tile.col(j % tile.w, j / tile.w),
+            full.col(j % tile.w, j / tile.w)
+        );
+    }
 }

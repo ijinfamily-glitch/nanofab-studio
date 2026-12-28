@@ -2,6 +2,8 @@ use super::*;
 use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Batch {
+    branch: String,
+    bulk: Option<f32>,
     pub selected: BTreeSet<usize>,
     pub open: bool,
     copy: Vec<Step>,
@@ -407,7 +409,12 @@ impl Studio {
                     self.batch.table = Some(draft);
                 }
             } else {
-                self.batch_contents(ui);
+                ui.set_width(612.);
+                ui.set_height((ctx.screen_rect().height() - 90.).min(718.));
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(ctx.screen_rect().height() - 90.)
+                    .show(ui, |ui| self.batch_contents(ui));
             }
         });
         if modal.should_close() {
@@ -445,6 +452,7 @@ impl Studio {
                 .collect::<Vec<_>>()
                 .join("  →  ")));
         }
+        self.recipe_tools(ui, &selected);
         let mut insertion = None;
         ui.collapsing("공정 라이브러리 · 프로젝트에 저장",|ui|{
             let mut library=self.p.extra.get("nativeRecipes").and_then(|r|serde_json::from_value::<Vec<(String,Vec<Step>)>>(r.clone()).ok()).unwrap_or_default();
@@ -511,6 +519,27 @@ impl Studio {
             }
         });
         ui.horizontal(|ui| {
+            ComboBox::from_id_salt("groups-preset")
+                .width(79.)
+                .selected_text("모듈")
+                .show_ui(ui, |ui| {
+                    for name in [
+                        "STI",
+                        "WL",
+                        "BLC",
+                        "BL",
+                        "Storage Node",
+                        "Capacitor",
+                        "Channel",
+                        "Slit",
+                        "Staircase",
+                        "BEOL",
+                    ] {
+                        if ui.selectable_label(false, name).clicked() {
+                            self.batch.group = name.into();
+                        }
+                    }
+                });
             ui.add(
                 TextEdit::singleline(&mut self.batch.group)
                     .desired_width(115.)
@@ -621,4 +650,264 @@ mod tests {
         });
         assert_eq!(parse("Metal\tdeposit\tru\t20", &p).unwrap()[0].mat, 20);
     }
+}
+
+pub(super) fn dependency(a: &Step, b: &Step, i: usize, j: usize) -> Option<&'static str> {
+    if i == j || b.off {
+        return None;
+    }
+    if a.mask >= 0 && a.mask == b.mask {
+        return Some("공유 마스크 · 도형 변경 시 함께 바뀝니다");
+    }
+    if j < i || a.off {
+        return None;
+    }
+    if b.param("followMat", 0.) == a.mat as f32 {
+        return Some("하부 재료 연동 · 영역 변경 가능");
+    }
+    if ["stopMat", "seedMat"]
+        .iter()
+        .any(|k| b.param(k, 0.) == a.mat as f32)
+    {
+        return Some("정지층 또는 시드 재료 참조");
+    }
+    if a.mat == b.mat || b.rates.contains_key(&a.mat.to_string()) || b.ratios.contains_key(&a.mat) {
+        return Some("같은 재료를 사용하는 후속 단계");
+    }
+    None
+}
+pub(super) fn scrub(ui: &mut Ui, s: &mut Step, z: f32) {
+    if s.physics() > 0 || (!has_nm(&s.op) && s.op != "multi") {
+        return;
+    }
+    let c = design::Control::get(s, z);
+    let id = ui.make_persistent_id(("scrub", &s.op, c.unit));
+    let base = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(c.value);
+    let spread = (base * 0.5).max(c.step * 10.);
+    let mut v = c.value;
+    ui.horizontal(|ui| {
+        ui.label(sub("미세 조절"));
+        ui.spacing_mut().slider_width = (ui.available_width() - 10.).max(50.);
+        let r = ui
+            .add(
+                Slider::new(
+                    &mut v,
+                    (base - spread).max(c.step)..=(base + spread).min(c.max),
+                )
+                .step_by(c.step as f64)
+                .show_value(false),
+            )
+            .on_hover_text(format!("주 조건 · {} {}", c.value, c.unit));
+        if r.drag_started() {
+            ui.data_mut(|d| d.insert_temp(id, c.value));
+        }
+        if r.drag_stopped() {
+            ui.data_mut(|d| d.remove::<f32>(id));
+        }
+        if r.changed() {
+            c.set(s, v);
+        }
+    });
+}
+fn apply_conditions(
+    p: &Project,
+    from: usize,
+    ids: &BTreeSet<usize>,
+    value: Option<f32>,
+) -> Result<Project, String> {
+    let mut q = p.clone();
+    let src = &p.steps[from];
+    let z = p.die.axes()[2];
+    let keep = |k: &str| {
+        matches!(
+            k,
+            "dx" | "dy" | "corner" | "bias" | "followMat" | "followZ" | "undercut"
+        )
+    };
+    for &i in ids {
+        let s = &mut q.steps[i];
+        if i == 0 || s.op != src.op {
+            return Err("같은 종류의 공정만 선택하세요".into());
+        }
+        if let Some(v) = value {
+            let c = design::Control::get(s, z);
+            if c.unit != design::Control::get(src, z).unit || !(c.step..=c.max).contains(&v) {
+                return Err("단위와 입력 범위를 확인하세요".into());
+            }
+            c.set(s, v);
+        } else {
+            s.nm = src.nm;
+            s.params.retain(|k, _| keep(k));
+            s.params.extend(
+                src.params
+                    .iter()
+                    .filter(|(k, _)| !keep(k))
+                    .map(|(k, v)| (k.clone(), *v)),
+            );
+            s.ratios.clone_from(&src.ratios);
+            s.rates.clone_from(&src.rates);
+            s.films.clone_from(&src.films);
+            s.cap.clone_from(&src.cap);
+        }
+    }
+    q.validate()?;
+    Ok(q)
+}
+const BRANCHES: &str = "nativeBranches";
+fn branch(p: &Project, name: &str, switch: bool) -> Result<Project, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("분기 이름을 입력하세요".into());
+    }
+    let mut current = p.clone();
+    let mut data = current
+        .extra
+        .remove(BRANCHES)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let map = data.as_object_mut().ok_or("분기 형식 오류")?;
+    let mut next = if switch {
+        let raw = map
+            .get(name)
+            .and_then(|v| v.as_str())
+            .ok_or("분기를 찾을 수 없습니다")?;
+        let mut q: Project = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        q.validate()?;
+        if let Some(id) = p.extra.get("nativeId") {
+            q.extra.insert("nativeId".into(), id.clone());
+        }
+        q
+    } else {
+        if map.contains_key(name) {
+            return Err("이미 저장된 분기 이름입니다".into());
+        }
+        current.clone()
+    };
+    map.insert(
+        name.into(),
+        serde_json::to_string(&current)
+            .map_err(|e| e.to_string())?
+            .into(),
+    );
+    next.extra.insert(BRANCHES.into(), data);
+    next.validate()?;
+    if serde_json::to_vec_pretty(&next)
+        .map_err(|e| e.to_string())?
+        .len()
+        > 16 * 1024 * 1024
+    {
+        return Err("분기를 포함한 파일이 16 MiB를 넘습니다".into());
+    }
+    Ok(next)
+}
+impl Studio {
+    fn reset_branch_view(&mut self) {
+        self.batch = Default::default();
+        self.sequence.folded.clear();
+        self.focus = Default::default();
+        self.probe = None;
+        self.inspection_mask = 0;
+        self.roi = [0, 0, self.p.die.w, self.p.die.d];
+        self.detail = self.p.die.axes();
+        self.grid_state = self.p.die.clone();
+        self.slice = Slice {
+            axis: 1,
+            pos: self.p.die.d / 2,
+            cut: true,
+            hidden: 0,
+        };
+        self.reference = None;
+        self.ab = None;
+        self.review = Default::default();
+        self.jump(self.p.steps.len() - 1);
+    }
+    fn recipe_tools(&mut self, ui: &mut Ui, selected: &BTreeSet<usize>) {
+        let k = self.index;
+        let z = self.p.die.axes()[2];
+        if k > 0 {
+            ui.collapsing(format!("{}단계 기준 · 조건 복사와 일괄 변경",k+1),|ui|{
+                let s=&self.p.steps[k];
+                let c=design::Control::get(s,z);
+                if ui.button(format!("{} · {} 공정 모두 선택", self.p.materials.name(s.mat as usize),label(&s.op))).clicked(){
+                    self.batch.selected=self.p.steps.iter().enumerate().skip(1).filter_map(|(i,t)|(s.op==t.op&&s.mat==t.mat).then_some(i)).collect();
+                    self.batch.bulk=None;
+                }
+                let mut action=None;
+                ui.horizontal(|ui|{
+                    if ui.button("선택 단계에 조건 복사").on_hover_text("단계 이름, 주 재료, 마스크와 위치 보정은 유지합니다. 적층 목록과 반응 조건은 복사합니다.").clicked(){action=Some(None);}
+                    if has_nm(&s.op)||s.op=="multi"{
+                        let v=self.batch.bulk.get_or_insert(c.value);
+                        ui.add(DragValue::new(v).speed(c.step).range(c.step..=c.max).suffix(c.unit));
+                        if ui.button("주 조건 일괄 변경").clicked(){action=Some(Some(*v));}
+                    }
+                });
+                if let Some(val)=action{match apply_conditions(&self.p,k,selected,val){
+                    Ok(q)=>{self.batch.table=Some(q);self.batch.error.clear();self.batch.live=None;self.batch.bulk=None;}
+                    Err(e)=>self.batch.error=e,
+                }}
+            });
+        }
+        ui.collapsing("공정 분기 · 현재 설계와 교환",|ui|{
+            ui.label(sub("현재 설계를 저장한 뒤 다른 조건을 시도하세요. 교환 시 현재 설계가 해당 슬롯에 남습니다."));
+            let mut action=None;
+            ui.horizontal(|ui|{
+                ui.add(TextEdit::singleline(&mut self.batch.branch).hint_text("분기 이름").char_limit(32));
+                if ui.button("분기 저장").clicked(){action=Some((self.batch.branch.clone(),false));}
+            });
+            let mut remove=None;
+            if let Some(list)=self.p.extra.get(BRANCHES).and_then(|v|v.as_object()){
+                for name in list.keys(){ui.horizontal(|ui|{
+                    if ui.button("교환").clicked(){action=Some((name.clone(),true));}
+                    if ui.small_button("삭제").clicked(){remove=Some(name.clone());}
+                    ui.label(name);
+                });}
+            }
+            if let Some(key)=remove{if let Some(m)=self.p.extra.get_mut(BRANCHES).and_then(|v|v.as_object_mut()){m.remove(&key);self.sequence.moved=true;}}
+            if let Some((name,switch))=action{
+                match branch(&self.p,&name,switch){
+                    Ok(q)=>{self.p=q;self.sequence.moved=true;self.batch.error.clear();self.batch.branch.clear();
+                        if switch{ self.reset_branch_view(); }
+                    }
+                    Err(e)=>self.batch.error=e
+                }
+            }
+        });
+        ui.collapsing("연결된 공정 · 초록색 표시", |ui| {
+            let mut found = false;
+            for (j, s) in self.p.steps.iter().enumerate() {
+                if let Some(reason) = dependency(&self.p.steps[k], s, k, j) {
+                    found = true;
+                    if ui
+                        .link(format!("{}  {}  ·  {}", j + 1, s.name, reason))
+                        .clicked()
+                    {
+                        self.index = j;
+                        self.scroll_to = true;
+                        self.batch.open = false;
+                    }
+                }
+            }
+            if !found {
+                ui.label(sub("직접 참조 없음"));
+            }
+            ui.label(sub(
+                "재료·마스크 참조 기준입니다. 실제 형상 변화는 표의 최종 단면에서 확인하세요.",
+            ));
+        });
+    }
+}
+#[test]
+fn branch_exchange_and_condition_scope() {
+    let mut p = example(0);
+    p.steps.truncate(1);
+    p.steps.extend([
+        Step::new("deposit", 2, 5., 0),
+        Step::new("deposit", 2, 10., 1),
+    ]);
+    let saved = branch(&p, "A", false).unwrap();
+    let q = apply_conditions(&saved, 1, &[2].into(), None).unwrap();
+    assert_eq!(q.steps[2].mask, 1);
+    assert_eq!(q.steps[2].nm, 5.);
+    let old = branch(&q, "A", true).unwrap();
+    assert_eq!(old.steps, p.steps);
+    assert_eq!(branch(&old, "A", true).unwrap().steps, q.steps);
 }

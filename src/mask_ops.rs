@@ -3,14 +3,16 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Repeat {
     #[serde(default)]
-    name: String,
-    original: Vec<usize>,
-    copies: Vec<usize>,
-    cols: usize,
-    rows: usize,
-    pitch: [f32; 2],
+    pub(super) exceptions: BTreeSet<usize>,
     #[serde(default)]
-    offset: f32,
+    name: String,
+    pub(super) original: Vec<usize>,
+    pub(super) copies: Vec<usize>,
+    pub(super) cols: usize,
+    rows: usize,
+    pub(super) pitch: [f32; 2],
+    #[serde(default)]
+    pub(super) offset: f32,
 }
 #[derive(Default)]
 pub(super) struct Options {
@@ -35,6 +37,7 @@ impl Drawing {
             .retain(|r| !r.original.iter().chain(&r.copies).any(|i| orig.contains(i)));
         self.repeats.push(Repeat {
             name: String::new(),
+            exceptions: Default::default(),
             original: orig.iter().copied().collect(),
             copies: self.selected.iter().copied().collect(),
             cols,
@@ -76,7 +79,9 @@ impl Drawing {
                 (k % r.cols) as f32 * x + ((k / r.cols) % 2) as f32 * r.offset,
                 (k / r.cols) as f32 * y,
             ));
-            self.items.get(idx) == Some(&a)
+            self.items
+                .get(idx)
+                .is_some_and(|v| r.exceptions.contains(&i) || v == &a)
         })
     }
     pub(super) fn name_last(&mut self, name: &str) {
@@ -96,6 +101,7 @@ impl Drawing {
                 }
             })
             .collect();
+        self.rules.remap(&new);
         self.repeats.retain_mut(|r| {
             for i in r.original.iter_mut().chain(&mut r.copies) {
                 let Some(Some(next)) = new.get(*i) else {
@@ -109,9 +115,7 @@ impl Drawing {
     pub(super) fn store_array(&self, m: &mut Mask) {
         m.extra.remove("nativeArray");
         m.extra.remove("nativeArrays");
-        if self.repeats.is_empty() {
-            return;
-        }
+
         let mut keys = [0, m.rects.len(), m.rects.len() + m.circles.len()];
         let remap: Vec<_> = self
             .items
@@ -126,6 +130,7 @@ impl Drawing {
                 keys[i] - 1
             })
             .collect();
+        self.rules.store(m, &remap);
         let mut arrays: Vec<_> = self
             .repeats
             .iter()
@@ -147,6 +152,7 @@ impl Drawing {
         }
     }
     pub(super) fn read_array(&mut self, m: &Mask) {
+        self.rules.read(m, self.items.len());
         let mut used = BTreeSet::new();
         let others = m
             .extra
@@ -193,13 +199,25 @@ impl Drawing {
         self.rasterize(d, mode, reverse, 0.)
     }
     fn rasterize(&mut self, d: &Die, mode: u8, reverse: bool, bias: f32) -> Result<(), String> {
+        self.raster_sets(d, mode, reverse, bias, &[])
+    }
+    pub(super) fn raster_sets(
+        &mut self,
+        d: &Die,
+        mode: u8,
+        reverse: bool,
+        bias: f32,
+        other: &[Item],
+    ) -> Result<(), String> {
         let mut group = self.chosen();
-        if group.is_empty() || group.len() < 2 && bias == 0. {
+        if group.is_empty() || other.is_empty() && group.len() < 2 && bias == 0. {
             return Err("두 도형 이상을 선택하세요".into());
         }
         if reverse {
             group.reverse();
         }
+        let split = group.len();
+        group.extend_from_slice(other);
         // Rasterise around the selection so negative drawing coordinates survive boolean operations.
         let mut raster = d.clone();
         let mut shift = Vec2::ZERO;
@@ -251,7 +269,17 @@ impl Drawing {
                 for &(l, r) in &spans {
                     let (l, r) = (mark(l).max(last), mark(r));
                     if l < r {
-                        let sign = if mode == 1 && index > 0 { -1 } else { 1 };
+                        let sign = if !other.is_empty() {
+                            if index >= split {
+                                8192
+                            } else {
+                                1
+                            }
+                        } else if mode == 1 && index > 0 {
+                            -1
+                        } else {
+                            1
+                        };
                         row.push((l, sign));
                         row.push((r, -sign));
                         last = r;
@@ -266,6 +294,19 @@ impl Drawing {
         let mut out: Vec<Item> = vec![];
         let mut prev = BTreeMap::<(usize, usize), usize>::new();
         let threshold = if mode == 2 { group.len() as i32 } else { 1 };
+        let inside = |count: i32| {
+            if other.is_empty() {
+                return count >= threshold;
+            }
+            let a = count % 8192 > 0;
+            let b = count >= 8192;
+            match mode {
+                0 => a || b,
+                1 => a && !b,
+                2 => a && b,
+                _ => b && !a,
+            }
+        };
         for (y, mut row) in rows.into_iter().enumerate() {
             row.sort_unstable_by_key(|a| a.0);
             let mut next = BTreeMap::new();
@@ -277,10 +318,10 @@ impl Drawing {
                     count += row[j].1;
                     j += 1;
                 }
-                if old < threshold && count >= threshold {
+                if !inside(old) && inside(count) {
                     left = x
                 }
-                if old >= threshold && count < threshold {
+                if inside(old) && !inside(count) {
                     let k = if let Some(&idx) = prev.get(&(left, x)) {
                         if let Item::Box(r) = &mut out[idx] {
                             r.max.y = (y + 1) as f32;
@@ -437,6 +478,33 @@ impl Editor {
                 let max = origin + vec2(r as f32, t as f32) * stride;
                 for key in [min, (min + max) * 0.5, max] {
                     consider(key.to_pos2());
+                }
+            }
+        }
+        if let Some(Gesture::Move(anchor, source)) = &self.gesture {
+            if let Some(r) = source.bounds() {
+                let moving = r.translate(raw - *anchor);
+                for k in 0..2 {
+                    let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+                    for (i, item) in source.items.iter().enumerate() {
+                        if source.selected.contains(&i) {
+                            continue;
+                        }
+                        let b = item.bounds();
+                        if b.max[1 - k] <= moving.min[1 - k] || b.min[1 - k] >= moving.max[1 - k] {
+                            continue;
+                        }
+                        if b.max[k] <= moving.center()[k] {
+                            lo = lo.max(b.max[k]);
+                        }
+                        if b.min[k] >= moving.center()[k] {
+                            hi = hi.min(b.min[k]);
+                        }
+                    }
+                    let delta = (lo + hi) * 0.5 - moving.center()[k];
+                    if hi - lo >= moving.size()[k] && delta.abs() < dist[k] {
+                        q[k] = (raw[k] + delta).round();
+                    }
                 }
             }
         }
@@ -632,17 +700,30 @@ impl Editor {
     pub(super) fn array_list(&mut self, ui: &mut Ui) -> bool {
         let mut edit = None;
         let mut select = None;
+        let mut reset = None;
         for (k, r) in self.drawing.repeats.iter().enumerate() {
             if !self.drawing.matches(r) {
                 continue;
             }
             ui.push_id(("array", k), |ui| {
+                if !r.exceptions.is_empty() {
+                    ui.label(sub(format!(
+                        "개별 수정 {}개 · 복원 후 배열 재편집",
+                        r.exceptions.len()
+                    )));
+                    if ui.button("예외를 원본과 동기화").clicked() {
+                        reset = Some(k);
+                    }
+                }
                 if !r.name.is_empty() {
                     ui.add(Label::new(sub(&r.name)).truncate());
                 }
                 ui.horizontal(|ui| {
                     if ui
-                        .button(format!("{} × {} 배열 다시 편집", r.cols, r.rows))
+                        .add_enabled(
+                            r.exceptions.is_empty(),
+                            Button::new(format!("{} × {} 배열 다시 편집", r.cols, r.rows)),
+                        )
                         .clicked()
                     {
                         edit = Some(k);
@@ -652,6 +733,17 @@ impl Editor {
                     }
                 });
             });
+        }
+        if let Some(k) = reset {
+            self.edit(|a| {
+                let r = &a.repeats[k];
+                for (i, &id) in r.copies.iter().enumerate() {
+                    a.items[id] = r.member(i, &a.items);
+                }
+                a.repeats[k].exceptions.clear();
+                Ok(())
+            });
+            return true;
         }
         if let Some(k) = select {
             let r = &self.drawing.repeats[k];
@@ -667,6 +759,9 @@ impl Editor {
             self.tools.offset = r.offset;
             self.array_name = r.name.clone();
             self.edit(|a| a.unroll_at(k));
+            if !self.error.is_empty() {
+                return false;
+            }
             self.tools.last = self.drawing.bounds();
             self.tools.tab = 1;
             self.preview = true;
@@ -678,7 +773,7 @@ impl Editor {
 }
 
 impl Drawing {
-    fn offset(&mut self, d: &Die, amount: f32) -> Result<(), String> {
+    pub(super) fn offset(&mut self, d: &Die, amount: f32) -> Result<(), String> {
         if self
             .selected
             .iter()

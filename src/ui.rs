@@ -11,6 +11,8 @@ mod composer;
 mod conditions;
 #[path = "design.rs"]
 mod design;
+#[path = "direct.rs"]
+mod direct;
 #[path = "documents.rs"]
 mod documents;
 #[path = "editor.rs"]
@@ -258,6 +260,7 @@ struct Workspace {
     comparisons: [Option<(Plane, TextureHandle)>; 4],
 }
 pub struct Studio {
+    direct: direct::Direct,
     docs: documents::Documents,
     search: quick::Search,
     probe: Option<[usize; 3]>,
@@ -423,6 +426,7 @@ impl Studio {
         let mid = p.die.d / 2;
         crate::recovery::identify(&mut p);
         let mut a = Self {
+            direct: Default::default(),
             index: p.steps.len() - 1,
             review: Default::default(),
             batch: Default::default(),
@@ -598,6 +602,7 @@ impl Studio {
                 self.focus = Default::default();
                 crate::recovery::identify(&mut p);
                 self.batch = Default::default();
+                self.direct = Default::default();
                 self.sequence = Default::default();
                 self.index = p.steps.len() - 1;
                 self.slice = Slice {
@@ -912,7 +917,8 @@ impl Studio {
                 }
             }
         }
-        let modal = self.margins.is_some()
+        let modal = self.direct.busy()
+            || self.margins.is_some()
             || self.cal.is_some()
             || self.design.is_some()
             || self.sweep.is_some()
@@ -987,6 +993,7 @@ impl Studio {
         self.margin_dialog(ctx);
         self.cal_dialog(ctx);
         self.batch_dialog(ctx);
+        self.direct_dialog(ctx);
         self.comparisons(ctx);
         self.focus_window(ctx);
         if let Some(d) = &mut self.material_dialog {
@@ -1414,9 +1421,9 @@ impl Studio {
                         ui.label(sub(if self.dirty() {
                             "수정됨"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "1.18"
+                            "1.19"
                         } else {
-                            "NanoFab Studio    1.18"
+                            "NanoFab Studio    1.19"
                         }));
                     });
                 });
@@ -1609,6 +1616,19 @@ impl Studio {
                             }
                             if on || resp.hovered() {
                                 p.rect_filled(r, 10, if on { BLUE } else { SOFT });
+                            }
+                            if let Some(why) =
+                                batch::dependency(&self.p.steps[self.index], s, self.index, i)
+                            {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        r.left_top() + vec2(1., 7.),
+                                        vec2(3., r.height() - 14.),
+                                    ),
+                                    2,
+                                    Color32::from_rgb(0, 165, 130),
+                                );
+                                resp.clone().on_hover_text(why);
                             }
                             let a = r.left_center();
                             let fg = if on {
@@ -1889,6 +1909,9 @@ impl Studio {
                             .filter(|_| at_step)
                             .and_then(|v| v.previous_top);
                         conditions::basic(ui, &self.p.materials, s, u, top);
+                        if idx > 0 && !s.off {
+                            batch::scrub(ui, s, u);
+                        }
                         if !s.off
                             && (has_nm(&s.op) || s.op == "multi")
                             && ui.small_button("세 조건 비교  ·  A / B / C").clicked()
@@ -2536,7 +2559,8 @@ impl Studio {
     fn scene(&mut self, ui: &mut Ui, r: Rect, ws: &mut Workspace) {
         let resp = ui.interact(r, ui.id().with("drag"), Sense::click_and_drag());
         let delta = resp.drag_delta();
-        if resp.dragged_by(PointerButton::Primary)
+        if self.direct.dragging(ui) {
+        } else if resp.dragged_by(PointerButton::Primary)
             && ui.input(|i| i.modifiers.shift)
             && self.ab.is_none()
         {
@@ -2710,6 +2734,16 @@ impl Studio {
             let a = frame.proj.project(xyz.map(|n| n as f32 + 0.5));
             r.min + vec2(a[0] / frame.w as f32, a[1] / frame.h as f32) * r.size()
         };
+        if ws.part == 0 {
+            let dims = self.slice.dims(&ws.v);
+            let zscale = (project([0, 0, 1]).y - project([0, 0, 0]).y).abs();
+            self.edit_boundary(ui, &resp, &ws.v, zscale, |pos| {
+                let q = (pos - r.min) / r.size();
+                frame.pick(q.x, q.y).map(|(xyz, _)| {
+                    std::array::from_fn(|k| (xyz[k].floor() as usize).min(dims[k] - 1))
+                })
+            });
+        }
         for f in self.review.findings.iter().filter(|f| f.bad) {
             p.circle(
                 project(f.xyz),
@@ -2856,7 +2890,9 @@ impl Studio {
             self.points.clear();
             self.report.clear()
         }
-        self.section_pan += resp.drag_delta();
+        if !self.direct.dragging(ui) {
+            self.section_pan += resp.drag_delta();
+        }
         if let Some(pos) = resp.hover_pos() {
             let old = self.section_zoom;
             self.section_zoom =
@@ -2974,12 +3010,22 @@ impl Studio {
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             WHITE,
         );
+        if self.ab.is_some() || self.slice.axis < 2 {
+            self.edit_boundary(ui, &resp, v, scale, |pt| {
+                img.contains(pt).then(|| {
+                    s.xyz(
+                        (((pt.x - img.left()) / (scale * pitch)) as usize).min(nx - 1),
+                        (((img.bottom() - pt.y) / scale) as usize).min(ny - 1),
+                    )
+                })
+            });
+        }
         let mut text = if self.tab == 2 {
             "한 점을 클릭해 수직 적층 확인"
         } else if r.width() < 390. {
             "두 점 측정 · 우클릭 초기화/공정"
         } else {
-            "우클릭 공정 추가  ·  두 점 측정  ·  Shift+클릭 공정 찾기"
+            "Ctrl+드래그 높이 조절  ·  Shift+클릭 공정 찾기"
         }
         .to_owned();
         if let Some(pos) = resp.hover_pos().filter(|p| img.contains(*p)) {
@@ -3240,7 +3286,7 @@ impl Studio {
                 ui.set_width(485.);
                 ui.label(title("NanoFab Studio 사용법"));
                 ScrollArea::vertical().max_height(ctx.screen_rect().height()-165.).show(ui,|ui|{
-                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D 또는 단면에서 재료를 우클릭하면 공정을 추가합니다. Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 구조 분석에서 실측 치수를 대조할 수 있습니다. 전기 특성과 장비 물리는 계산하지 않습니다."] {ui.label(t);ui.add_space(4.);}
+                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D·단면 Ctrl+세로 드래그로 목표 높이를 지정하고 조건을 탐색합니다. 우클릭하면 공정을 추가합니다. Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 구조 분석에서 실측 치수를 대조할 수 있습니다. 전기 특성과 장비 물리는 계산하지 않습니다."] {ui.label(t);ui.add_space(4.);}
                 });
                 if button(ui,"확인",true).clicked(){self.help=false;}
             });

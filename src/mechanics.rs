@@ -29,7 +29,9 @@ impl Volume {
         let mut integral = vec![0f64; (w + 1) * (d + 1)];
         let mut pressure = vec![0f32; n];
         let density = s.param("densityPct", 0.) * 0.01;
-        let mut exposed = if density == 0. {
+        let dish = s.param("padDish", 0.);
+        let erosion = s.param("padErosion", 0.);
+        let mut exposed = if density == 0. && dish == 0. && erosion == 0. {
             Vec::new()
         } else {
             vec![0f64; integral.len()]
@@ -88,6 +90,17 @@ impl Volume {
                     let area = count(r, t) + count(l, b) - count(l, t) - count(r, b);
                     let fraction = (area / ((r - l) * (t - b)) as f64) as f32;
                     *p *= (1. + density * fraction).max(0.01);
+                    let z = (height[i] / self.unit - 0.00001).ceil() as usize;
+                    let film =
+                        z > 0 && self.stacks[self.ids[i] as usize].get(z - 1) == Some(&s.mat);
+                    // Weight pad contact before normalization. The stop-layer
+                    // coefficient is applied afterwards and stays exactly zero.
+                    *p *= 1.
+                        + if film {
+                            dish * fraction * fraction
+                        } else {
+                            erosion * fraction
+                        };
                 }
                 total += *p as f64;
             }

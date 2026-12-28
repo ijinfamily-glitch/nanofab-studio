@@ -117,13 +117,15 @@ fn preview_window(
             .find_map(|s| p.masks.get(s.mask as usize))?;
         let (x, y) = if let Some(&[x, y, _]) = m.circles.first() {
             (x, y)
-        } else {
-            let &[l, b, r, t] = m.rects.first()?;
+        } else if let Some(&[l, b, r, t]) = m.rects.first() {
             ((l + r) as f32 / 2., (b + t) as f32 / 2.)
+        } else {
+            let [l, b, r, t] = m.paths.first()?.bounds();
+            ((l + r) * 0.5, (b + t) * 0.5)
         };
         Some(pos2(d.offset(0) + x * d.unit, d.offset(1) + y * d.unit))
     });
-    let edit = window(d, center, span);
+    let mut edit = window(d, center, span);
     // Always align the old window to the new window's centre after XY growth.
     let point = pos2(
         d.offset(0) + (edit[0] + edit[2] / 2) as f32 * d.axes()[0],
@@ -135,6 +137,16 @@ fn preview_window(
         base[k] = (edit[k] as i64 + delta)
             .clamp(0, ([source.die.w, source.die.d][k] - base[k + 2]) as i64)
             as usize;
+    }
+    // Add context on both sides of the selected tile. In the high-memory
+    // case limit the extra extent to keep tall stacks affordable.
+    let pad = if span == 128 { 8 } else { 24 };
+    for (rect, die) in [(&mut edit, d), (&mut base, &source.die)] {
+        for (k, limit) in [die.w, die.d].into_iter().enumerate() {
+            let high = (rect[k] + rect[k + 2] + pad).min(limit);
+            rect[k] = rect[k].saturating_sub(pad);
+            rect[k + 2] = high - rect[k];
+        }
     }
     Some(Window { edit, base })
 }
@@ -152,6 +164,7 @@ fn image(
     engine: &mut Engine,
     camera: Option<Camera>,
     fast: bool,
+    early: impl FnOnce(&Arc<Volume>, &Arc<Volume>),
 ) -> Result<Simulation, String> {
     let prev = engine.run(p, step.checked_sub(1).ok_or("기판 단계")?)?;
     let v = engine.run(p, step)?;
@@ -160,6 +173,7 @@ fn image(
     if label.is_empty() {
         label = format!("높이 {} nm", v.coordinate(2, v.height()));
     }
+    early(&effect.previous, &v);
     let image = render_preview(&v, camera, fast)?;
     Ok(Simulation {
         image,
@@ -215,6 +229,7 @@ impl Snapshot {
 }
 #[derive(Clone)]
 struct PreviewResult {
+    section_only: bool,
     note: String,
     exposed: Vec<u8>,
     camera: Camera,
@@ -274,6 +289,20 @@ impl Worker {
                     } else {
                         p.as_ref()
                     };
+                    // A disposable drag uses the lower sampling mode. The
+                    // release job always receives the unchanged recipe.
+                    let mut reduced;
+                    let p = if fast && p.steps[..=i].iter().any(|s| s.physics() == 2) {
+                        reduced = p.clone();
+                        for s in &mut reduced.steps[..=i] {
+                            if s.physics() == 2 {
+                                s.params.insert("physics".into(), 1.);
+                            }
+                        }
+                        &reduced
+                    } else {
+                        p
+                    };
                     let base_rect = roi.map(|w| w.base);
                     if original.is_none() || base_rect != original_window {
                         let base_roi;
@@ -295,11 +324,33 @@ impl Worker {
                             original_camera = camera;
                         }
                     }
+                    let early = |previous: &Arc<Volume>, v: &Arc<Volume>| {
+                        if !fast && (roi.is_some() || v.ids.len() > 120_000 || v.height() > 1024) {
+                            let partial = PreviewResult {
+                                section_only: true,
+                                previous: previous.clone(),
+                                camera,
+                                exposed: vec![],
+                                note: String::new(),
+                                label: "준비 중".into(),
+                                draft: Snapshot::new(
+                                    &ctx,
+                                    v.clone(),
+                                    ColorImage::new([1, 1], color(0)),
+                                ),
+                                original: original.clone(),
+                            };
+                            if out.try_send((n, Ok(partial))).is_ok() {
+                                ctx.request_repaint();
+                            }
+                        }
+                    };
                     let sim = if let Some(edit) = follow {
                         // The underlay is the state before the edited operation. The last
                         // operation's incremental effect says nothing about this edit.
                         let previous = engine.run(p, edit.saturating_sub(1))?;
                         let volume = engine.run(p, i)?;
+                        early(&previous, &volume);
                         let image = render_preview(&volume, Some(camera), fast)?;
                         Simulation {
                             previous,
@@ -308,7 +359,7 @@ impl Worker {
                             label: "최종 구조".into(),
                         }
                     } else {
-                        image(p, i, &mut engine, Some(camera), fast)?
+                        image(p, i, &mut engine, Some(camera), fast, early)?
                     };
                     let mut exposed = vec![];
                     let mut note = String::new();
@@ -366,14 +417,18 @@ impl Worker {
                                     note = report.text.replace('\n', " · ");
                                 }
                             }
-                            if s.follows()
-                                && !crate::engine::pattern_at(p, s, &sim.previous).contains(&true)
-                            {
-                                note = "연동 영역 없음 · 재료와 높이를 확인하세요".into();
+                            if s.follows() {
+                                let active = crate::engine::pattern_at(p, s, &sim.previous);
+                                if s.invert && !active.contains(&false) {
+                                    note = "주의 · 기준 재료 없음 · 반전으로 전 영역 선택".into();
+                                } else if !active.contains(&true) {
+                                    note = "연동 영역 없음 · 재료와 높이를 확인하세요".into();
+                                }
                             }
                         }
                     }
                     Ok(PreviewResult {
+                        section_only: false,
                         note,
                         exposed,
                         camera,
@@ -512,6 +567,7 @@ impl Preview {
                 self.rotating = false;
                 match result {
                     Ok(output) => {
+                        self.updating = output.section_only;
                         self.before = Some(output.previous.clone());
                         self.output = Some(output);
                     }
@@ -612,6 +668,9 @@ impl Preview {
     pub fn exposed(&self) -> &[u8] {
         self.output.as_ref().map_or(&[], |v| v.exposed.as_slice())
     }
+    pub fn ready(&self) -> bool {
+        !self.updating && self.error.is_empty() && self.output.is_some()
+    }
     pub fn local_only(&self) -> bool {
         self.window.is_some()
     }
@@ -645,10 +704,12 @@ impl Preview {
             } else {
                 format!("구조 미리보기  ·  {}단계",step+1)
             };
-            ui.label(title(header)).on_hover_text("부분 미리보기는 선택 주변을 원본 격자로 계산합니다. 경계와 패턴 밀도의 영향은 전체 적용 후 확인하세요.");
+            ui.label(title(header)).on_hover_text("부분 미리보기는 선택 주변에 8~24칸의 여유를 더해 원본 격자로 계산합니다. 경계와 패턴 밀도의 영향은 전체 적용 후 확인하세요.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let state = if !inserting && source.steps[step].off {
                     "비활성"
+                } else if self.fast{
+                    "빠른 보기"
                 } else if self.updating {
                     "계산 중…"
                 } else if !self.error.is_empty() {
@@ -1063,7 +1124,7 @@ mod tests {
             image: img,
             previous: before,
             ..
-        } = image(&p, p.steps.len() - 1, &mut engine, None, false).unwrap();
+        } = image(&p, p.steps.len() - 1, &mut engine, None, false, |_, _| {}).unwrap();
         assert_eq!(
             before.height(),
             engine.run(&p, p.steps.len() - 2).unwrap().height()
@@ -1071,4 +1132,29 @@ mod tests {
         assert!(img.pixels.iter().any(|&c| c != img.pixels[0]));
         assert!(!affordable(&example(5)));
     }
+}
+
+#[test]
+fn padded_preview_sends_section_before_mesh() {
+    let p = example(5);
+    let roi = preview_window(&p, &p, Some(pos2(384., 384.)), true, 2).unwrap();
+    assert!(roi.edit[2] == 144 || roi.edit[2] == 304);
+    let w = Worker::new(Context::default(), &p, 2, None);
+    w.tx.send((
+        0,
+        Job::Simulate(Arc::new(p), 2, false, Some(roi)),
+        Camera::default(),
+    ))
+    .unwrap();
+    let receive = || {
+        w.rx.recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    let section = receive();
+    assert!(section.section_only);
+    let completed = receive();
+    assert!(!completed.section_only);
+    assert!(Arc::ptr_eq(&section.draft.volume, &completed.draft.volume));
 }

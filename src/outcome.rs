@@ -193,6 +193,20 @@ impl Outcome {
                     }
                 }
                 let mut lines = vec![];
+                if stop != 0 && s.op == "cmp" && v.w >= 2 && v.d >= 2 {
+                    let mut bins = [(0usize, 0usize); 4];
+                    for (j, &id) in v.ids.iter().enumerate() {
+                        let k =
+                            usize::from(j % v.w >= v.w / 2) + 2 * usize::from(j / v.w >= v.d / 2);
+                        bins[k].1 += 1;
+                        bins[k].0 += usize::from(v.stacks[id as usize].last() == Some(&stop));
+                    }
+                    let q = bins.map(|(n, d)| 100. * n as f32 / d as f32);
+                    lines.push(format!(
+                        "좌상 {:.0}% · 우상 {:.0}% · 좌하 {:.0}% · 우하 {:.0}%",
+                        q[2], q[3], q[0], q[1]
+                    ));
+                }
                 if stop != 0 && total > 0 {
                     lines.push(format!(
                         "정지층 노출 {:.1}% · {:.2} nm²",

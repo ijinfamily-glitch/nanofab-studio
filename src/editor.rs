@@ -1,4 +1,6 @@
 use super::*;
+#[path = "cad.rs"]
+mod cad;
 #[path = "layout_tools.rs"]
 mod layout_tools;
 #[path = "mask_ops.rs"]
@@ -115,6 +117,7 @@ fn die_rect(d: &Die) -> Rect {
 }
 #[derive(Default, Clone, PartialEq)]
 struct Drawing {
+    rules: cad::Rules,
     repeats: Vec<ops::Repeat>,
     items: Vec<Item>,
     selected: BTreeSet<usize>,
@@ -179,6 +182,9 @@ impl Drawing {
         }
     }
     fn delete(&mut self) {
+        if !self.permit_delete() {
+            return;
+        }
         self.remap_arrays();
         for &i in self.selected.iter().rev() {
             self.items.remove(i);
@@ -279,6 +285,8 @@ enum Gesture {
     Marquee(Pos2, bool),
 }
 pub(super) struct Editor {
+    cad: cad::Panel,
+    full: Option<layout_tools::Full>,
     tools: layout_tools::LayoutTools,
     options: ops::Options,
     auto: bool,
@@ -333,6 +341,8 @@ impl Editor {
         let layout = p.die.layout();
         let pitch = vec2((layout.w / 6).max(1) as f32, (layout.d / 5).max(1) as f32);
         Self {
+            full: None,
+            cad: Default::default(),
             tools: layout_tools::LayoutTools::new(layout.unit),
             options: Default::default(),
             auto: p.die.auto,
@@ -513,7 +523,15 @@ impl Editor {
         self.error.clear();
     }
     fn remember(&mut self, before: Drawing) {
-        if before.items != self.drawing.items || before.repeats != self.drawing.repeats {
+        if let Err(e) = self.drawing.reconcile(&before) {
+            self.drawing = before;
+            self.error = e;
+            return;
+        }
+        if before.items != self.drawing.items
+            || before.repeats != self.drawing.repeats
+            || before.rules != self.drawing.rules
+        {
             if self.undo.len() >= 48 {
                 self.undo.remove(0);
             }
@@ -810,6 +828,7 @@ impl Editor {
                         }
                         self.drawing.selected.insert(i);
                     }
+                    self.drawing.expand_groups();
                     self.gesture = Some(Gesture::Move(snap, self.drawing.clone()));
                 } else {
                     self.gesture = Some(Gesture::Marquee(snap, shift));
@@ -832,9 +851,7 @@ impl Editor {
                     self.drawing.selected.clear()
                 }
                 if let Some(i) = hit {
-                    if !self.drawing.selected.insert(i) {
-                        self.drawing.selected.remove(&i);
-                    }
+                    self.drawing.toggle_group(i);
                 }
             }
             Tool::Polygon | Tool::Wire => {
@@ -876,6 +893,9 @@ impl Editor {
                     self.drawing.move_by(q - *a, d);
                     if stop {
                         self.remember(before.clone());
+                    } else if let Err(e) = self.drawing.reconcile(before) {
+                        self.drawing = before.clone();
+                        self.error = e;
                     }
                 }
                 Gesture::Vertex(i, k, before) => {
@@ -888,6 +908,9 @@ impl Editor {
                     }
                     if stop {
                         self.remember(before.clone());
+                    } else if let Err(e) = self.drawing.reconcile(before) {
+                        self.drawing = before.clone();
+                        self.error = e;
                     }
                 }
                 Gesture::Resize(a, i, before) => {
@@ -898,6 +921,9 @@ impl Editor {
                     }
                     if stop {
                         self.remember(before.clone());
+                    } else if let Err(e) = self.drawing.reconcile(before) {
+                        self.drawing = before.clone();
+                        self.error = e;
                     }
                 }
                 Gesture::Marquee(a, add) => {
@@ -1205,6 +1231,7 @@ impl Editor {
         for (i, item) in self.drawing.items.iter().enumerate() {
             paint_item(&dp, item, map, self.drawing.selected.contains(&i), false);
         }
+        self.guides(&p, map, area, d);
         if self.tools.tab == 4 {
             self.mark_checks(&dp, map, d);
         }
@@ -1512,6 +1539,7 @@ impl Editor {
                     }
                 }
                 Drawing {
+                    rules: Default::default(),
                     repeats: vec![],
                     items: shapes,
                     selected: BTreeSet::new(),
@@ -1600,6 +1628,7 @@ impl Editor {
                     "원·사각형 두 개를 선택하면 중심 거리와 가장 가까운 간격을 표시합니다",
                 );
         }
+        self.cad_panel(ui, d);
         self.ops_panel(ui, d);
         self.rotate(ui, d);
         let selected = self.drawing.selected.len();
@@ -1712,6 +1741,12 @@ impl Editor {
                 if changed {
                     self.numeric.get_or_insert_with(|| self.drawing.clone());
                     self.drawing.move_by(a - r.min, d);
+                }
+            }
+            if let Some(old) = self.numeric.as_ref() {
+                if let Err(e) = self.drawing.reconcile(old) {
+                    self.drawing = old.clone();
+                    self.error = e;
                 }
             }
             if !ui.input(|i| i.pointer.primary_down()) {
@@ -2185,9 +2220,16 @@ impl Editor {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tools.tab {
                         1 => self.array_panel(ui, d),
-                        2 => self.layers(ui, d),
+                        2 => {
+                            self.cross_panel(ui, d);
+                            self.whole(ui, p, step, d, true);
+                            self.layers(ui, d)
+                        }
                         3 => self.process_panel(ui, p, step),
-                        4 => self.check_panel(ui, d),
+                        4 => {
+                            self.whole(ui, p, step, d, false);
+                            self.check_panel(ui, d)
+                        }
                         _ => self.shape_panel(ui, p, step, d, action),
                     });
             },

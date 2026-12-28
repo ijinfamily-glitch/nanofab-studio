@@ -190,6 +190,7 @@ impl Project {
         for m in &mut p.masks {
             m.extra.remove("nativeArray");
             m.extra.remove("nativeArrays");
+            m.extra.remove("nativeConstraints");
             m.rects.retain_mut(|r| {
                 for (i, coord) in r.iter_mut().enumerate() {
                     let (off, n) = if i % 2 == 0 { (x, w) } else { (y, d) };
