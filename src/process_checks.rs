@@ -36,6 +36,29 @@ fn recipe(op: &str, nm: f32, mode: f32) -> Step {
 }
 
 #[test]
+fn nand_32_half_nm_default_deposit() {
+    let mut p = Project::automatic_example(2).resampled(0.5).unwrap();
+    let mut engine = Engine::default();
+    let end = p.steps.len();
+    let original = engine.run(&p, end - 1).unwrap();
+    p.steps.push(composer::preset("deposit", true));
+    let start = Instant::now();
+    let v = engine.run(&p, end).unwrap();
+    eprintln!("NAND 32 · 0.5 nm · 20 nm 기본 증착 {:?}", start.elapsed());
+    assert_eq!((v.w, v.d, v.height()), (1000, 780, 990));
+    assert_eq!(v.stats()[2], 389_159_340);
+    assert_eq!(v.col(100, 150).len(), 190); // channel floor
+    assert_eq!(v.col(94, 150).len(), 933); // coated sidewall
+    assert_eq!(v.col(95, 150).len(), 190); // opening
+    for (old, new) in original.ids.iter().zip(&v.ids) {
+        let before = &original.stacks[*old as usize];
+        let after = &v.stacks[*new as usize];
+        assert!(after.starts_with(before));
+        assert!(after[before.len()..].iter().all(|&m| m == 2));
+    }
+}
+
+#[test]
 fn new_deposit_coats_trench_and_rounds_convex_edge() {
     let mut p = trench();
     p.steps.push(recipe("deposit", 10., 1.));

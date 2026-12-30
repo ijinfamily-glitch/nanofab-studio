@@ -126,6 +126,81 @@ impl Front {
 }
 
 impl Volume {
+    // An unmasked isotropic coating on solid columns is a dilation by a
+    // sphere. A column of height h contributes h + floor(sqrt(r²-dx²-dy²))
+    // to the new surface, including the vertical wall below the rounded rim.
+    // Each contribution fills a continuous interval from the substrate.
+    // No gas can be trapped, so we only need to track the highest cell.
+    fn blanket_growth(&mut self, mat: u8, r: usize, max: usize) -> Result<(), String> {
+        let w = self.w;
+        let top = self.height() as u32;
+        if top == 0 {
+            return Ok(());
+        }
+        if top as usize + r > max {
+            return Err("성장 높이가 도면 높이 한도를 넘습니다".into());
+        }
+        let height = |i: usize| self.stacks[self.ids[i] as usize].len() as u32;
+        let mut out = Vec::with_capacity(self.ids.len());
+        let mut edges = Vec::with_capacity(self.d);
+        for y in 0..self.d {
+            runtime::check()?;
+            let mut row = Vec::new();
+            for x in 0..w {
+                let i = y * w + x;
+                let h = height(i);
+                out.push(if h == 0 { 0 } else { h + r as u32 });
+                // For any other destination a step towards it is closer.
+                // If no neighbour is lower, that neighbour covers the site.
+                if h > 0
+                    && neighbors(i, w, self.ids.len())
+                        .into_iter()
+                        .flatten()
+                        .any(|j| height(j) < h)
+                {
+                    row.push((x as u32, h));
+                }
+            }
+            edges.push(row);
+        }
+        let arcs: Vec<Vec<u32>> = (0..=r)
+            .map(|dy| {
+                let rr = r * r - dy * dy;
+                let half = rr.isqrt();
+                (0..=2 * half)
+                    .map(|x| (rr - x.abs_diff(half).pow(2)).isqrt() as u32)
+                    .collect()
+            })
+            .collect();
+        // Rows are independent. Return to the requesting thread between
+        // batches to honour cancellation when the preview is edited.
+        for (batch, rows) in out.chunks_mut(32 * w).enumerate() {
+            runtime::check()?;
+            rows.par_chunks_mut(w).enumerate().for_each(|(j, dst)| {
+                if dst.iter().all(|&h| h == top + r as u32) {
+                    return;
+                }
+                let y = batch * 32 + j;
+                let start = y.saturating_sub(r);
+                let end = (y + r + 1).min(self.d);
+                for (offset, row) in edges[start..end].iter().enumerate() {
+                    let arc = &arcs[y.abs_diff(start + offset)];
+                    let half = arc.len() / 2;
+                    for &(x, h) in row {
+                        let x = x as usize;
+                        let left = x.saturating_sub(half);
+                        let right = (x + half + 1).min(w);
+                        let shift = half.saturating_sub(x);
+                        for (cell, dz) in dst[left..right].iter_mut().zip(&arc[shift..]) {
+                            *cell = (*cell).max(h + dz);
+                        }
+                    }
+                }
+            });
+        }
+        self.extend_columns(mat, out, max)
+    }
+
     pub(super) fn rounded_growth(
         &mut self,
         s: &Step,
@@ -141,6 +216,21 @@ impl Volume {
             return Err("공정 시간과 반응 속도를 확인하세요".into());
         }
         if nm <= 0. || (!mask.is_empty() && !mask.contains(&true)) {
+            return Ok(());
+        }
+        // Only equal face radii and solid columns admit the spherical
+        // envelope. Bound the arc table and worst-case edge storage.
+        let radius = (nm / u).round() as usize;
+        if s.op == "deposit"
+            && mask.is_empty()
+            && ratio == 1.
+            && self.pitch == [u; 3]
+            && radius <= 256
+            && self.stacks.iter().all(|c| !c.contains(&0))
+            && self.ids.len() <= distance::capacity(20)
+        {
+            self.blanket_growth(s.mat, radius, max)?;
+            self.physics_note = format!("노출면 성장 · 평면 {nm:.2} nm · 측방 100%");
             return Ok(());
         }
         let h = self.height();
@@ -322,6 +412,40 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blanket_matches_all_sources_including_empty_columns_and_boundaries() {
+        let mut v = Volume::new(&Die {
+            w: 11,
+            d: 35,
+            unit: 0.5,
+            ..Default::default()
+        });
+        v.stacks = vec![vec![], vec![1; 2], vec![6; 5], vec![7; 18]];
+        for (i, id) in v.ids.iter_mut().enumerate() {
+            *id = ((i * i + i / 7) % 3) as u32;
+        }
+        v.ids[0] = 3;
+        v.ids[31 * v.w + 9] = 3;
+        for r in [1, 5, 13] {
+            let mut grown = v.clone();
+            grown.blanket_growth(2, r, 40).unwrap();
+            for (i, &id) in grown.ids.iter().enumerate() {
+                let (x, y) = (i % v.w, i / v.w);
+                let mut expected = v.col(x, y).to_vec();
+                for (j, &source) in v.ids.iter().enumerate() {
+                    let h = v.stacks[source as usize].len();
+                    let d2 = x.abs_diff(j % v.w).pow(2) + y.abs_diff(j / v.w).pow(2);
+                    if h > 0 && d2 <= r * r {
+                        let end = h + (r * r - d2).isqrt();
+                        expected.resize(expected.len().max(end), 2);
+                    }
+                }
+                assert_eq!(grown.stacks[id as usize], expected, "{x},{y} r={r}");
+            }
+        }
+        assert!(v.blanket_growth(2, 5, 22).is_err());
+    }
 
     #[test]
     fn rounded_growth_example_survives_reload_and_lateral_rate_changes() {

@@ -371,6 +371,10 @@ impl Volume {
             };
             *h = ((*h as usize + rem + z / 2) / z) as u32;
         }
+        self.extend_columns(m, heights, max)
+    }
+    fn extend_columns(&mut self, m: u8, heights: Vec<u32>, max: usize) -> Result<(), String> {
+        debug_assert_eq!(heights.len(), self.ids.len());
         let mut table = HashMap::new();
         let mut lookup = HashMap::new();
         let mut bytes = 0;
