@@ -11,22 +11,6 @@ pub struct Finding {
     pub bad: bool,
     pub hole: Option<Opening>,
 }
-impl Finding {
-    pub fn text(&self, v: &Volume) -> String {
-        let [x, y, z] = v.position_nm(self.xyz);
-        let mut s = format!("{}  ·  {x}, {y}, {z} nm", self.label);
-        if let Some(o) = &self.hole {
-            let [a, b, c] = o.cd;
-            s.push_str(&format!(
-                "
-CD {a} / {b} / {c} nm
-깊이 {} nm  ·  {:.1}°",
-                o.depth, o.angle
-            ));
-        }
-        s
-    }
-}
 pub fn holes(v: &Volume, m: &Mask, target: f32) -> Result<Vec<Finding>, String> {
     let height = v.height();
     let mut findings = vec![];

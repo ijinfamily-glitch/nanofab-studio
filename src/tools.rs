@@ -1,10 +1,62 @@
 use super::*;
-use crate::inspect;
+
+#[derive(Clone, Copy)]
+pub(super) struct SectionStart {
+    cell: [usize; 2],
+    overlap: bool,
+}
+
+fn pick_endpoint(start: &mut Option<SectionStart>, point: [usize; 2]) -> Option<[usize; 4]> {
+    match start {
+        None => {
+            *start = Some(SectionStart {
+                cell: point,
+                overlap: false,
+            });
+            None
+        }
+        Some(a) if a.cell == point => {
+            a.overlap = true;
+            None
+        }
+        Some(_) => {
+            let [ax, ay] = start.take().unwrap().cell;
+            Some([ax, ay, point[0], point[1]])
+        }
+    }
+}
+
+fn section_coordinates(ui: &mut Ui, v: &Volume, line: &mut [usize; 4]) {
+    for (i, point) in line.chunks_exact_mut(2).enumerate() {
+        ui.columns(2, |cols| {
+            for (axis, ui) in cols.iter_mut().enumerate() {
+                let label = [["A · X (nm)", "A · Y (nm)"], ["B · X (nm)", "B · Y (nm)"]][i][axis];
+                ui.label(sub(label));
+                let origin = v.origin[axis] as f64 / 10.;
+                let pitch = crate::grid::ticks(v.pitch[axis]) as f64 / 10.;
+                let last = [v.w, v.d][axis] - 1;
+                let mut nm = origin + point[axis] as f64 * pitch;
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.],
+                        DragValue::new(&mut nm)
+                            .speed(pitch)
+                            .fixed_decimals(1)
+                            .range(origin..=origin + last as f64 * pitch)
+                            .update_while_editing(false),
+                    )
+                    .changed()
+                {
+                    point[axis] = (((nm - origin) / pitch).round() as usize).min(last);
+                }
+            }
+        });
+    }
+}
 
 impl Studio {
     pub(super) fn set_line(&mut self, line: Option<[usize; 4]>) {
         self.ab = line;
-        self.report.clear();
         self.points.clear();
         self.anchor = None;
         self.section_zoom = 1.;
@@ -95,7 +147,7 @@ impl Studio {
         });
         let [x, y, w, h] = self.roi;
         ui.label(sub(format!(
-            "{:.1} × {:.1} nm    ·    구조 분석에서 3D 영역을 지정하면 이곳에 반영됩니다.",
+            "{:.1} × {:.1} nm    ·    자유 단면에서 3D 영역을 지정하면 이곳에 반영됩니다.",
             w as f32 * px,
             h as f32 * py
         )));
@@ -242,7 +294,6 @@ impl Studio {
     }
     pub(super) fn analysis(&mut self, ui: &mut Ui) {
         ui.add_space(5.);
-        ui.label(title("검사와 계측"));
         let Some(v) = self.view.as_ref().map(|ws| ws.v.clone()) else {
             ui.label("계산 결과 대기 중");
             return;
@@ -251,24 +302,6 @@ impl Studio {
             ui.label("계산 중");
             return;
         }
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 6.) / 2.;
-            if ui
-                .add_enabled(
-                    self.p.steps.iter().any(|s| s.mask >= 0 && !s.off),
-                    Button::new("공정 마진").min_size(vec2(w, 30.)).fill(PALE),
-                )
-                .clicked()
-            {
-                self.margins = Some(margins::Margins::new(&self.p, self.index));
-            }
-            if ui
-                .add_sized([w, 30.], Button::new("SEM 대조").fill(PALE))
-                .clicked()
-            {
-                self.cal = Some(calibrate::Overlay::new(self, &v));
-            }
-        });
         if ui
             .checkbox(&mut self.smooth, "3D 곡면 음영")
             .on_hover_text("정지 시 표면 보간 · 단면과 계측은 원본 격자 유지 · 반투명 모드 제외")
@@ -278,20 +311,17 @@ impl Studio {
                 ws.frame = None;
             }
         }
-        self.metrics(ui, &v);
-        if self.review.integrated {
-            self.finding_ui(ui, &v);
-        }
-        ui.separator();
         ui.label(title("자유 단면"));
-        self.view_tools(ui, &v);
-        ui.label(sub(if self.review.box_mode {
-            "영역의 두 모서리를 찍으세요"
-        } else if self.anchor.is_none() {
-            "평면도에서 시작점 A를 찍으세요"
+        self.view_tools(ui);
+        ui.label(if self.review.box_mode {
+            sub("영역의 두 모서리를 찍으세요")
+        } else if self.anchor.is_some_and(|a| a.overlap) {
+            sub("A와 B가 겹칩니다. B를 다시 찍으세요.").color(WARN)
+        } else if self.anchor.is_some() {
+            sub("끝점 B를 찍으세요")
         } else {
-            "끝점 B를 찍으세요"
-        }));
+            sub("평면도에서 시작점 A를 찍으세요")
+        });
         let (r, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 138.), Sense::click());
         let pitch = vec2(v.pitch[0], v.pitch[1]);
@@ -336,7 +366,7 @@ impl Studio {
                 }
             }
         }
-        if let Some([a, b, x, y]) = self.ab {
+        if let Some([a, b, x, y]) = self.ab.filter(|_| self.anchor.is_none()) {
             p.line_segment([at(a, b), at(x, y)], Stroke::new(2., INK));
             for (pt, label) in [(at(a, b), "A"), (at(x, y), "B")] {
                 p.circle_filled(pt, 7., INK);
@@ -362,8 +392,11 @@ impl Studio {
         if let Some([a, b]) = self.review.start {
             p.circle_filled(at(a, b), 4., BLUE);
         }
-        if let Some([a, b]) = self.anchor {
-            p.circle_filled(at(a, b), 4., WHITE);
+        if let Some(start) = self.anchor {
+            let [x, y] = start.cell;
+            let pt = at(x, y);
+            p.circle(pt, 8., BLUE, Stroke::new(1.5, WHITE));
+            txt(p, pt, Align2::CENTER_CENTER, "A", 11., true, WHITE);
         }
         if let Some(pos) = response
             .interact_pointer_pos()
@@ -380,25 +413,19 @@ impl Studio {
                 } else {
                     self.review.start = Some([x, y]);
                 }
-            } else if let Some([a, b]) = self.anchor {
-                if [a, b] != [x, y] {
-                    self.set_line(Some([a, b, x, y]))
-                }
             } else {
-                self.anchor = Some([x, y])
+                if let Some(line) = pick_endpoint(&mut self.anchor, [x, y]) {
+                    self.set_line(Some(line));
+                }
+                ui.ctx().request_repaint();
             }
         }
-        if let Some(mut line) = self.ab {
-            ui.horizontal(|ui| {
-                for (k, label) in ["Ax", "Ay", "Bx", "By"].iter().enumerate() {
-                    ui.add(
-                        DragValue::new(&mut line[k])
-                            .range(0..=if k % 2 == 0 { v.w - 1 } else { v.d - 1 }),
-                    )
-                    .on_hover_text(*label);
-                }
-            });
-            if line[..2] != line[2..] && Some(line) != self.ab {
+        if let Some(mut line) = self.ab.filter(|_| self.anchor.is_none()) {
+            section_coordinates(ui, &v, &mut line);
+            if line[..2] == line[2..] {
+                self.message(Err("A와 B가 겹칩니다. 좌표를 다르게 입력하세요.".into()));
+                line = self.ab.unwrap();
+            } else if Some(line) != self.ab {
                 self.set_line(Some(line))
             }
             if ui.link("A와 B 바꾸기 · 반대쪽 절단").clicked() {
@@ -408,96 +435,80 @@ impl Studio {
                 self.set_line(None)
             }
         }
-        ui.separator();
-        ui.label(title("공정 전후 비교"));
-        if let Some((_, name)) = &self.reference {
-            ui.label(sub(format!("기준 · {name}")));
-            ui.label(sub("녹색 추가   빨강 제거   주황 재료 변경"));
-            if button(ui, "비교 종료", false).clicked() {
-                if self.sequence.mode == 2 {
-                    self.sequence.mode = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_endpoints_keep_a_and_allow_retrying_b() {
+        let mut start = None;
+        assert_eq!(pick_endpoint(&mut start, [3, 4]), None);
+        assert!(!start.unwrap().overlap);
+        for _ in 0..2 {
+            assert_eq!(pick_endpoint(&mut start, [3, 4]), None);
+            assert!(start.unwrap().overlap);
+            assert_eq!(start.unwrap().cell, [3, 4]);
+        }
+        assert_eq!(pick_endpoint(&mut start, [3, 9]), Some([3, 4, 3, 9]));
+        assert!(start.is_none());
+    }
+
+    #[test]
+    fn distinct_endpoints_complete_a_section_and_reset_the_next_pick() {
+        let mut start = None;
+        for [ax, ay, bx, by] in [[0, 0, 8, 3], [7, 6, 0, 6], [1, 9, 1, 8]] {
+            assert!(pick_endpoint(&mut start, [ax, ay]).is_none());
+            assert_eq!(start.unwrap().cell, [ax, ay]);
+            assert_eq!(pick_endpoint(&mut start, [bx, by]), Some([ax, ay, bx, by]));
+            assert!(start.is_none());
+        }
+    }
+
+    #[test]
+    fn endpoint_fields_show_named_world_coordinates_in_nm() {
+        let ctx = Context::default();
+        style(&ctx);
+        let v = Volume::new(&Die {
+            w: 32,
+            d: 32,
+            unit: 0.5,
+            pitch: Some([0.5, 2.5, 1.]),
+            origin: [-40, 70],
+            ..Default::default()
+        });
+        let mut line = [2, 3, 14, 5];
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| section_coordinates(ui, &v, &mut line));
+        });
+        let strings: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let Shape::Text(t) = &shape.shape {
+                    Some(t.galley.text().replace('−', "-"))
+                } else {
+                    None
                 }
-                self.reference = None;
-            }
-        } else if button(ui, "현재 단계를 기준으로 고정", false).clicked() {
-            self.reference = Some((v.clone(), self.p.steps[self.end()].name.clone()));
-            if self.mode == 1 {
-                self.mode = 0
-            }
+            })
+            .collect();
+        for label in [
+            "A · X (nm)",
+            "A · Y (nm)",
+            "B · X (nm)",
+            "B · Y (nm)",
+            "-3.0",
+            "14.5",
+            "3.0",
+            "19.5",
+        ] {
+            assert!(
+                strings.iter().any(|s| s == label),
+                "missing {label} in {strings:?}"
+            );
         }
-        ui.separator();
-        ui.label(title("홀 계측과 검사"));
-        if !self.p.masks.is_empty() {
-            self.inspection_mask = self.inspection_mask.min(self.p.masks.len() - 1);
-            let prev = self.inspection_mask;
-            ComboBox::from_id_salt("sites")
-                .width(ui.available_width() - 5.)
-                .selected_text(&self.p.masks[self.inspection_mask].name)
-                .show_ui(ui, |ui| {
-                    for (i, m) in self.p.masks.iter().enumerate() {
-                        ui.selectable_value(&mut self.inspection_mask, i, &m.name);
-                    }
-                });
-            if prev != self.inspection_mask {
-                self.review.clear();
-                self.report.clear()
-            }
-            ui.horizontal(|ui| {
-                ui.label("목표 바닥 Z");
-                if ui
-                    .add(
-                        DragValue::new(&mut self.target)
-                            .speed(v.unit)
-                            .range(0.0..=self.p.die.z_limit() as f32 * self.p.die.axes()[2])
-                            .suffix(" nm"),
-                    )
-                    .changed()
-                {
-                    self.review.clear();
-                    self.report.clear()
-                }
-            });
-            if button(ui, "마스크 중심 검사", true).clicked() {
-                self.report.clear();
-                let mask = &self.p.masks[self.inspection_mask];
-                self.review.clear();
-                match crate::audit::holes(&v, mask, self.target) {
-                    Ok(rows) => self.review.findings = rows,
-                    Err(e) => self.report.push(e),
-                }
-            }
-        }
-        if !self.review.integrated {
-            self.finding_ui(ui, &v);
-        }
-        self.electrical(ui, &v);
-        if button(ui, "3D 공극 · Seam 검사", false).clicked() {
-            self.report = vec![match crate::compressed::voids(&v) {
-                Ok((n, thin)) => format!(
-                    "밀폐 공극 {:.2} nm³ · 1칸 틈 {thin}셀",
-                    n as f64 * v.pitch.map(f64::from).iter().product::<f64>()
-                ),
-                Err(e) => e,
-            }];
-        }
-        if button(ui, "두 점 사이 금속 연결 검사", false).clicked() {
-            let plane = Plane {
-                s: self.slice,
-                ab: self.ab,
-            };
-            self.report = vec![if self.points.len() == 2 {
-                let [a, b] = self.point_cells.map(|[x, y]| plane.xyz(x, y));
-                match inspect::connected(&v, a, b) {
-                    Ok(true) => "금속 연결 · 별도 배선이면 단락 의심".into(),
-                    Ok(false) => "금속 경로 없음".into(),
-                    Err(e) => e,
-                }
-            } else {
-                "단면에서 두 금속 내부를 찍으세요".into()
-            }];
-        }
-        for msg in &self.report {
-            ui.label(RichText::new(msg).color(BLUE).size(12.));
-        }
+        assert_eq!(line, [2, 3, 14, 5]);
     }
 }

@@ -3,13 +3,11 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Batch {
     fill: usize,
-    branch: String,
     bulk: Option<f32>,
     pub selected: BTreeSet<usize>,
     pub open: bool,
     copy: Vec<Step>,
     group: String,
-    recipe: String,
     count: usize,
     sheet: String,
     pub(super) table: Option<Project>,
@@ -40,7 +38,11 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
         let op = OPS
             .iter()
             .skip(1)
-            .find(|(code, name)| *code == cells[1] || *name == cells[1])
+            .find(|(code, name)| {
+                *code == cells[1]
+                    || *name == cells[1]
+                    || (*code == "deposit" && cells[1] == "수직 증착")
+            })
             .ok_or_else(err)?
             .0;
         let mat = cells[2]
@@ -64,6 +66,9 @@ fn parse(text: &str, p: &Project) -> Result<Vec<Step>, String> {
                 .ok_or_else(err)?,
         };
         let mut step = Step::new(op, mat, nm, mask);
+        if op == "deposit" && cells[1] != "수직 증착" {
+            step.params.insert("lateralPct".into(), 100.);
+        }
         step.name = cells[0].into();
         for opt in cells
             .get(5)
@@ -195,7 +200,7 @@ fn process_table(ui: &mut Ui, p: &mut Project, h: f32) {
                             );
                         }
                         if has_nm(&s.op) || s.op == "multi" {
-                            let c = design::Control::get(s, z);
+                            let c = control::Control::get(s, z);
                             let mut v = c.value;
                             if ui
                                 .add_sized(
@@ -284,7 +289,6 @@ impl Studio {
             self.batch.selected.clear();
         }
         self.index = i;
-        self.play = None;
     }
     fn insert_batch(&mut self, steps: Vec<Step>) -> Result<(), String> {
         if steps.is_empty() || self.p.steps.len() + steps.len() > 1024 {
@@ -304,7 +308,6 @@ impl Studio {
         if !self.batch.open {
             return;
         }
-        self.play = None;
         let modal = Modal::new("batch".into()).show(ctx, |ui| {
             if let Some(mut draft) = self.batch.table.take() {
                 let available = ctx.screen_rect().width() - 76.;
@@ -498,33 +501,8 @@ impl Studio {
                 .collect::<Vec<_>>()
                 .join("  →  ")));
         }
-        self.library_panel(ui, &steps);
         self.recipe_tools(ui, &selected);
         let mut insertion = None;
-        ui.collapsing("공정 라이브러리 · 프로젝트에 저장",|ui|{
-            let mut library=self.p.extra.get("nativeRecipes").and_then(|r|serde_json::from_value::<Vec<(String,Vec<Step>)>>(r.clone()).ok()).unwrap_or_default();
-            let mut save=false;
-            ui.horizontal(|ui|{
-                ui.add(TextEdit::singleline(&mut self.batch.recipe).hint_text("묶음 이름").char_limit(36));
-                let name=self.batch.recipe.trim();
-                if ui.add_enabled(!name.is_empty()&&!steps.is_empty()&&library.len()<64&&!library.iter().any(|(n,_)|n==name),Button::new("선택 저장")).clicked(){
-                    library.push((name.to_owned(),steps.clone()));self.batch.recipe.clear();save=true;
-                }
-            });
-            ui.label(sub("현재 프로젝트의 마스크와 재료 번호를 공유합니다. 이름은 중복 없이 최대 64개까지 저장됩니다."));
-            let mut remove=None;
-            ScrollArea::vertical().id_salt("library").max_height(120.).show(ui,|ui|{
-                for (i,(name,group)) in library.iter().enumerate(){
-                    ui.horizontal(|ui|{
-                        if ui.button("뒤에 추가").clicked(){insertion=Some(Ok(group.clone()));}
-                        if ui.small_button("삭제").clicked(){remove=Some(i);}
-                        ui.label(format!("{name} · {}단계",group.len()));
-                    });
-                }
-            });
-            if let Some(i)=remove{library.remove(i);save=true;}
-            if save{self.p.extra.insert("nativeRecipes".into(),serde_json::json!(library));}
-        });
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!steps.is_empty(), Button::new("선택 복사"))
@@ -684,6 +662,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.len(), 2);
+        assert_eq!(s[0].params["lateralPct"], 100.);
+        assert!(parse("막\t수직 증착\tSiO2\t20", &p).unwrap()[0]
+            .params
+            .is_empty());
         assert_eq!(s[1].param("bottomPct", 0.), 20.);
         p.steps.extend(s);
         p.validate().unwrap();
@@ -727,7 +709,7 @@ pub(super) fn scrub(ui: &mut Ui, s: &mut Step, z: f32) {
     if s.physics() > 0 || (!has_nm(&s.op) && s.op != "multi") {
         return;
     }
-    let c = design::Control::get(s, z);
+    let c = control::Control::get(s, z);
     let id = ui.make_persistent_id(("scrub", &s.op, c.unit));
     let base = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(c.value);
     let spread = ((base * 0.5 / c.step).round().max(10.)) * c.step;
@@ -778,8 +760,8 @@ fn apply_conditions(
             return Err("같은 종류의 공정만 선택하세요".into());
         }
         if let Some(v) = value {
-            let c = design::Control::get(s, z);
-            if c.unit != design::Control::get(src, z).unit || !(c.step..=c.max).contains(&v) {
+            let c = control::Control::get(s, z);
+            if c.unit != control::Control::get(src, z).unit || !(c.step..=c.max).contains(&v) {
                 return Err("단위와 입력 범위를 확인하세요".into());
             }
             c.set(s, v);
@@ -801,80 +783,14 @@ fn apply_conditions(
     q.validate()?;
     Ok(q)
 }
-const BRANCHES: &str = "nativeBranches";
-fn branch(p: &Project, name: &str, switch: bool) -> Result<Project, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("분기 이름을 입력하세요".into());
-    }
-    let mut current = p.clone();
-    let mut data = current
-        .extra
-        .remove(BRANCHES)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let map = data.as_object_mut().ok_or("분기 형식 오류")?;
-    let mut next = if switch {
-        let raw = map
-            .get(name)
-            .and_then(|v| v.as_str())
-            .ok_or("분기를 찾을 수 없습니다")?;
-        let mut q: Project = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        q.validate()?;
-        if let Some(id) = p.extra.get("nativeId") {
-            q.extra.insert("nativeId".into(), id.clone());
-        }
-        q
-    } else {
-        if map.contains_key(name) {
-            return Err("이미 저장된 분기 이름입니다".into());
-        }
-        current.clone()
-    };
-    map.insert(
-        name.into(),
-        serde_json::to_string(&current)
-            .map_err(|e| e.to_string())?
-            .into(),
-    );
-    next.extra.insert(BRANCHES.into(), data);
-    next.validate()?;
-    if serde_json::to_vec_pretty(&next)
-        .map_err(|e| e.to_string())?
-        .len()
-        > 16 * 1024 * 1024
-    {
-        return Err("분기를 포함한 파일이 16 MiB를 넘습니다".into());
-    }
-    Ok(next)
-}
 impl Studio {
-    fn reset_branch_view(&mut self) {
-        self.batch = Default::default();
-        self.sequence.folded.clear();
-        self.focus = Default::default();
-        self.probe = None;
-        self.inspection_mask = 0;
-        self.roi = [0, 0, self.p.die.w, self.p.die.d];
-        self.detail = self.p.die.axes();
-        self.grid_state = self.p.die.clone();
-        self.slice = Slice {
-            axis: 1,
-            pos: self.p.die.d / 2,
-            cut: true,
-            hidden: 0,
-        };
-        self.reference = None;
-        self.ab = None;
-        self.review = Default::default();
-        self.jump(self.p.steps.len() - 1);
-    }
     fn recipe_tools(&mut self, ui: &mut Ui, selected: &BTreeSet<usize>) {
         let k = self.index;
         let z = self.p.die.axes()[2];
         if k > 0 {
             ui.collapsing(format!("{}단계 기준 · 조건 복사와 일괄 변경",k+1),|ui|{
                 let s=&self.p.steps[k];
-                let c=design::Control::get(s,z);
+                let c=control::Control::get(s,z);
                 if ui.button(format!("{} · {} 공정 모두 선택", self.p.materials.name(s.mat as usize),label(&s.op))).clicked(){
                     self.batch.selected=self.p.steps.iter().enumerate().skip(1).filter_map(|(i,t)|(s.op==t.op&&s.mat==t.mat).then_some(i)).collect();
                     self.batch.bulk=None;
@@ -894,31 +810,6 @@ impl Studio {
                 }}
             });
         }
-        ui.collapsing("공정 분기 · 현재 설계와 교환",|ui|{
-            ui.label(sub("현재 설계를 저장한 뒤 다른 조건을 시도하세요. 교환 시 현재 설계가 해당 슬롯에 남습니다."));
-            let mut action=None;
-            ui.horizontal(|ui|{
-                ui.add(TextEdit::singleline(&mut self.batch.branch).hint_text("분기 이름").char_limit(32));
-                if ui.button("분기 저장").clicked(){action=Some((self.batch.branch.clone(),false));}
-            });
-            let mut remove=None;
-            if let Some(list)=self.p.extra.get(BRANCHES).and_then(|v|v.as_object()){
-                for name in list.keys(){ui.horizontal(|ui|{
-                    if ui.button("교환").clicked(){action=Some((name.clone(),true));}
-                    if ui.small_button("삭제").clicked(){remove=Some(name.clone());}
-                    ui.label(name);
-                });}
-            }
-            if let Some(key)=remove{if let Some(m)=self.p.extra.get_mut(BRANCHES).and_then(|v|v.as_object_mut()){m.remove(&key);self.sequence.moved=true;}}
-            if let Some((name,switch))=action{
-                match branch(&self.p,&name,switch){
-                    Ok(q)=>{self.p=q;self.sequence.moved=true;self.batch.error.clear();self.batch.branch.clear();
-                        if switch{ self.reset_branch_view(); }
-                    }
-                    Err(e)=>self.batch.error=e
-                }
-            }
-        });
         ui.collapsing("연결된 공정 · 초록색 표시", |ui| {
             let mut found = false;
             for (j, s) in self.p.steps.iter().enumerate() {
@@ -944,20 +835,16 @@ impl Studio {
     }
 }
 #[test]
-fn branch_exchange_and_condition_scope() {
+fn copy_conditions_preserves_target_mask() {
     let mut p = example(0);
     p.steps.truncate(1);
     p.steps.extend([
         Step::new("deposit", 2, 5., 0),
         Step::new("deposit", 2, 10., 1),
     ]);
-    let saved = branch(&p, "A", false).unwrap();
-    let q = apply_conditions(&saved, 1, &[2].into(), None).unwrap();
+    let q = apply_conditions(&p, 1, &[2].into(), None).unwrap();
     assert_eq!(q.steps[2].mask, 1);
     assert_eq!(q.steps[2].nm, 5.);
-    let old = branch(&q, "A", true).unwrap();
-    assert_eq!(old.steps, p.steps);
-    assert_eq!(branch(&old, "A", true).unwrap().steps, q.steps);
 }
 #[test]
 fn simply_displaying_a_scrubber_preserves_odd_grid_amounts() {

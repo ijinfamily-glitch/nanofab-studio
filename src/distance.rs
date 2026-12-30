@@ -98,9 +98,14 @@ pub fn edt(field: &mut [f32], dims: [usize; 3], pitch: [f32; 3], gap: bool) -> R
     });
     crate::runtime::check()
 }
+pub fn capacity(bytes: usize) -> usize {
+    12_000_000_000usize
+        .saturating_sub(crate::runtime::resident())
+        .min(1_250_000_000)
+        / bytes
+}
 pub fn bound(n: usize, bytes: usize) -> Result<(), String> {
-    let need = n.saturating_mul(bytes);
-    if need > 1_250_000_000 || crate::runtime::resident().saturating_add(need) > 12_000_000_000 {
+    if n > capacity(bytes) {
         return Err("정밀 계산 범위 초과 · ROI를 줄이거나 격자 간격을 키우세요".into());
     }
     Ok(())

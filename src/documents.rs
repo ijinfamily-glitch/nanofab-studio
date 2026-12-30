@@ -36,6 +36,34 @@ fn unchanged(path: &Path, data: &[u8]) -> bool {
         && fs::read(path).is_ok_and(|b| b == data)
 }
 
+pub(super) fn read_project(path: &Path) -> Result<(Project, Option<Vec<u8>>), String> {
+    if path.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+        return Err("16 MiB 이하 JSON만 열 수 있습니다".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut p: Project = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let original = p
+        .extra
+        .get("nativeId")
+        .and_then(|v| v.as_u64())
+        .map(|_| bytes);
+    p.extra.remove("editorIndex");
+    crate::recovery::identify_file(&mut p, path);
+    p.validate()?;
+    Ok((p, original))
+}
+pub(super) fn write_project(path: &Path, project: &Project) -> Result<Vec<u8>, String> {
+    let data = serde_json::to_vec(project).map_err(|e| e.to_string())?;
+    if data.len() > 16 * 1024 * 1024 {
+        return Err("프로젝트 파일 한도 16 MiB 초과".into());
+    }
+    let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| e.to_string())?;
+    f.write_all(&data).map_err(|e| e.to_string())?;
+    f.as_file().sync_all().map_err(|e| e.to_string())?;
+    f.persist(path).map_err(|e| e.to_string())?;
+    Ok(data)
+}
 impl Documents {
     pub fn load() -> Self {
         Self {
@@ -133,20 +161,7 @@ impl Studio {
             }
             p
         };
-        let result = || -> Result<Vec<u8>, String> {
-            let data = serde_json::to_vec(&self.p).map_err(|e| e.to_string())?;
-            if data.len() > 16 * 1024 * 1024 {
-                return Err("프로젝트 파일 한도 16 MiB 초과".into());
-            }
-            let mut f =
-                tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
-                    .map_err(|e| e.to_string())?;
-            f.write_all(&data).map_err(|e| e.to_string())?;
-            f.as_file().sync_all().map_err(|e| e.to_string())?;
-            f.persist(&path).map_err(|e| e.to_string())?;
-            Ok(data)
-        };
-        match result() {
+        match write_project(&path, &self.p) {
             Ok(bytes) => {
                 let name = path
                     .file_name()

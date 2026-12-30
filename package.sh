@@ -5,8 +5,16 @@ dest="$(realpath -m "${NANOFAB_DEST:-../.output/nanofab-studio}")"
 mkdir -p "$dest"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-cp README.md Process-review.md assets/Noto-LICENSE examples/Cu-Array.json examples/Inspection.json examples/Auto-Canvas.json examples/DRAM-1T1C.json examples/CMP-Stop.json examples/Ru-Stop.json examples/Cu-Fill.json examples/Release.json examples/Contact-CD.json examples/Local-Recess.json examples/DRAM-Cylinder.json examples/DRAM-Pillar.json examples/Physics-Etch.json examples/Physics-DRAM.json examples/Physics-NAND.json examples/NAND-Stairs.json examples/Hex-Array.json examples/Linked-Array.json examples/Integration-Edit.json examples/Target-DOE.json examples/Ru-Contact.json "$stage/"
-cp examples/Cu-Array.json examples/Inspection.json examples/Auto-Canvas.json examples/DRAM-1T1C.json examples/CMP-Stop.json examples/Ru-Stop.json examples/Cu-Fill.json examples/Release.json examples/Contact-CD.json examples/Local-Recess.json examples/DRAM-Cylinder.json examples/DRAM-Pillar.json examples/Physics-Etch.json examples/Physics-DRAM.json examples/Physics-NAND.json examples/NAND-Stairs.json examples/Hex-Array.json examples/Linked-Array.json examples/Integration-Edit.json examples/Target-DOE.json examples/Ru-Contact.json "$dest/"
+examples=(
+  Closed-Neck.json Seed-Continue.json Wet-Split.json Rounded-Growth.json
+  Auto-Canvas.json CMP-Stop.json Contact-CD.json Cu-Array.json Cu-Fill.json
+  DRAM-1T1C.json DRAM-Cylinder.json DRAM-Pillar.json Hex-Array.json
+  Integration-Edit.json Linked-Array.json Local-Recess.json NAND-Stairs.json
+  Physics-DRAM.json Physics-Etch.json Physics-NAND.json Release.json
+  Ru-Contact.json Ru-Stop.json
+)
+cp README.md Process-review.md assets/Noto-LICENSE "${examples[@]/#/examples/}" "$stage/"
+cp "${examples[@]/#/examples/}" "$dest/"
 python3 - "$stage" <<'PY'
 import json,pathlib,subprocess,sys
 stage=pathlib.Path(sys.argv[1])
@@ -23,12 +31,15 @@ with open(stage/'Third-party.txt','w') as f:
                 print(path.read_text(errors='replace'),file=f)
 PY
 cp target/x86_64-pc-windows-gnu/release/nanofab.exe "$stage/NanoFab.exe"
-printf '@echo off\r\ncd /d "%%~dp0"\r\nstart /wait "" "NanoFab.exe" --bench\r\nif exist NanoFab-bench.txt start "" notepad.exe NanoFab-bench.txt\r\n' > "$stage/Benchmark.cmd"
-(cd "$stage" && zip -q "$dest/NanoFab-Windows-x64.zip" NanoFab.exe Benchmark.cmd README.md Process-review.md Cu-Array.json Inspection.json Auto-Canvas.json DRAM-1T1C.json CMP-Stop.json Ru-Stop.json Cu-Fill.json Release.json Contact-CD.json Local-Recess.json DRAM-Cylinder.json DRAM-Pillar.json Physics-Etch.json Physics-DRAM.json Physics-NAND.json NAND-Stairs.json Hex-Array.json Linked-Array.json Integration-Edit.json Target-DOE.json Ru-Contact.json Noto-LICENSE Third-party.txt)
+docs=(README.md Process-review.md Noto-LICENSE Third-party.txt)
+# Build fresh archives. Updating an old ZIP can resurrect removed modules.
+(cd "$stage" && zip -q NanoFab-Windows-x64.zip NanoFab.exe "${docs[@]}" "${examples[@]}")
 cp target/release/nanofab "$stage/"
-tar -czf "$dest/NanoFab-Linux-arm64.tar.gz" -C "$stage" nanofab README.md Process-review.md Cu-Array.json Inspection.json Auto-Canvas.json DRAM-1T1C.json CMP-Stop.json Ru-Stop.json Cu-Fill.json Release.json Contact-CD.json Local-Recess.json DRAM-Cylinder.json DRAM-Pillar.json Physics-Etch.json Physics-DRAM.json Physics-NAND.json NAND-Stairs.json Hex-Array.json Linked-Array.json Integration-Edit.json Target-DOE.json Ru-Contact.json Noto-LICENSE Third-party.txt
-zip -q "$dest/NanoFab-Source.zip" Cargo.toml Cargo.lock README.md Process-review.md package.sh src/*.rs assets/* examples/Cu-Array.json examples/Inspection.json examples/Auto-Canvas.json examples/DRAM-1T1C.json examples/CMP-Stop.json examples/Ru-Stop.json examples/Cu-Fill.json examples/Release.json examples/Contact-CD.json examples/Local-Recess.json examples/DRAM-Cylinder.json examples/DRAM-Pillar.json examples/Physics-Etch.json examples/Physics-DRAM.json examples/Physics-NAND.json examples/NAND-Stairs.json examples/Hex-Array.json examples/Linked-Array.json examples/Integration-Edit.json examples/Target-DOE.json examples/Ru-Contact.json
+tar -czf "$stage/NanoFab-Linux-arm64.tar.gz" -C "$stage" nanofab "${docs[@]}" "${examples[@]}"
+# The source archive includes legacy fixtures used by the test suite.
+zip -q "$stage/NanoFab-Source.zip" Cargo.toml Cargo.lock README.md Process-review.md package.sh src/*.rs assets/* "${examples[@]/#/examples/}" examples/Inspection.json examples/Target-DOE.json
+archives=(NanoFab-Windows-x64.zip NanoFab-Linux-arm64.tar.gz NanoFab-Source.zip)
+cp "${archives[@]/#/$stage/}" "$dest/"
 cp Process-review.md "$dest/"
 cp README.md "$dest/Guide.txt"
-cp NanoFab-bench.txt "$dest/ARM64-bench.txt"
-(cd "$dest" && sha256sum NanoFab-* Process-review.md Cu-Array.json Inspection.json Auto-Canvas.json DRAM-1T1C.json CMP-Stop.json Ru-Stop.json Cu-Fill.json Release.json Contact-CD.json Local-Recess.json DRAM-Cylinder.json DRAM-Pillar.json Physics-Etch.json Physics-DRAM.json Physics-NAND.json NAND-Stairs.json Hex-Array.json Linked-Array.json Integration-Edit.json Target-DOE.json Ru-Contact.json > SHA256SUMS.txt)
+(cd "$dest" && sha256sum "${archives[@]}" Process-review.md Guide.txt "${examples[@]}" > SHA256SUMS.txt)

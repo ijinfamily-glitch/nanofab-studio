@@ -1,0 +1,19 @@
+{
+  "version": 3,
+  "name": "입체 성장 · 왼쪽 W 선택 증착, 오른쪽 열산화",
+  "die": {"W": 320, "D": 160, "unit": 0.5, "maxZ": 120, "autoExpand": true},
+  "masks": [
+    {"name":"TiN 시드 위치", "rects":[[52,44,100,116]]},
+    {"name":"Si 단차 위치", "rects":[[214,44,262,116]]},
+    {"name":"산화 창", "rects":[[180,24,296,136]]}
+  ],
+  "steps": [
+    {"name":"Si 기판", "op":"base", "mat":1, "nm":18, "mask":-1},
+    {"name":"왼쪽 · TiN 시드", "op":"deposit", "mat":5, "nm":12, "mask":0},
+    {"name":"오른쪽 · Si 단차", "op":"deposit", "mat":1, "nm":14, "mask":1},
+    {"name":"왼쪽 · W 선택 증착", "op":"selective", "mat":7, "nm":12, "mask":-1,
+      "params":{"seedMat":5, "lateralPct":100}},
+    {"name":"오른쪽 · 열산화", "op":"oxide", "mat":2, "nm":14, "mask":2,
+      "params":{"physics":1, "timeSec":798, "consumePct":44, "lateralPct":100}}
+  ]
+}

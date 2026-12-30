@@ -1,5 +1,9 @@
+#[path = "continuous.rs"]
+mod continuous;
 #[path = "contour.rs"]
 mod contour;
+#[path = "growth.rs"]
+mod growth;
 #[path = "mechanics.rs"]
 mod mechanics;
 #[path = "precision.rs"]
@@ -79,15 +83,14 @@ impl Volume {
         if x >= p.die.w || y >= p.die.d || end >= p.steps.len() {
             return Err("좌표 범위 초과".into());
         }
-        let mut v = Self::new(&p.die);
-        v.materials = p.materials.clone();
+        let mut engine = Engine::default();
         let mut change = None;
-        for (i, s) in p.steps[..=end].iter().enumerate() {
-            crate::runtime::check()?;
-            let before = v.at(x, y, z);
-            v.apply(p, s)?;
-            if before != v.at(x, y, z) {
+        let mut before = 0;
+        for i in 0..=end {
+            let after = engine.run(p, i)?.at(x, y, z);
+            if before != after {
                 change = Some(i);
+                before = after;
             }
         }
         change.ok_or("이 위치에 재료 변화가 없습니다".into())
@@ -125,6 +128,10 @@ impl Volume {
         let mask = pattern_at(p, s, self);
         crate::runtime::check()?;
         let max = p.die.z_limit();
+        if s.params.contains_key("lateralPct") {
+            self.carry = None;
+            return self.rounded_growth(s, &mask, max);
+        }
         if s.physics() > 0 {
             return self.physical(&s.with_reaction(&p.materials), &mask, max);
         }
@@ -1098,9 +1105,8 @@ impl Checkpoint {
 }
 #[derive(Default, Clone, Copy)]
 pub struct StageCost {
-    pub cpu_ms: f32,
     pub ms: f32,
-    pub bytes: usize,
+    #[cfg(test)]
     pub partial: bool,
 }
 #[derive(Default)]
@@ -1194,7 +1200,6 @@ impl Engine {
         }
         self.costs.truncate(same);
         self.costs.resize(p.steps.len(), None);
-        let cpu = crate::runtime::cpu_ms();
         let patch_start = std::time::Instant::now();
         // Patch the longest cached prefix with independent columns. Later
         // neighborhood-dependent operations must still see the entire result.
@@ -1230,9 +1235,8 @@ impl Engine {
         self.prev = Some(p.clone());
         if let Some(v) = patched {
             self.costs[last] = Some(StageCost {
-                cpu_ms: (crate::runtime::cpu_ms() - cpu).max(0.) as f32,
                 ms: patch_start.elapsed().as_secs_f32() * 1000.,
-                bytes: v.bytes(),
+                #[cfg(test)]
                 partial: true,
             });
             let v = Arc::new(v);
@@ -1241,10 +1245,13 @@ impl Engine {
                 return Ok(v);
             }
         }
+        let inside = continuous::boundaries(&p.steps[..=end]);
         let (start, mut v) = match self
             .cache
             .iter()
-            .filter(|(i, _)| *i <= end)
+            // A cached intermediate surface has already been rounded onto
+            // the grid. Reuse it only at the end of a continuous exposure.
+            .filter(|(i, _)| *i <= end && !inside[*i])
             .max_by_key(|(i, _)| i)
         {
             Some((i, a)) if *i == end => return Ok(a.restore()),
@@ -1252,17 +1259,24 @@ impl Engine {
             None => (0, Volume::new(&p.die)),
         };
         v.materials = p.materials.clone();
-        for i in start..=end {
+        let mut first = start;
+        for (i, continuing) in inside.into_iter().enumerate().skip(start) {
             crate::runtime::check()?;
-            let cpu = crate::runtime::cpu_ms();
+            if continuing {
+                continue;
+            }
             let t = std::time::Instant::now();
-            v.apply(p, &p.steps[i])
+            let step = continuous::exposure(&p.steps[first..=i]);
+            v.apply(p, &step)
                 .map_err(|err| format!("{}단계 · {}", i + 1, err))?;
+            if i > first && !v.physics_note.is_empty() {
+                v.physics_note.insert_str(0, "연속 공정 합계 · ");
+            }
+            first = i + 1;
             v.peak = v.peak.max(v.height());
             self.costs[i] = Some(StageCost {
-                cpu_ms: (crate::runtime::cpu_ms() - cpu).max(0.) as f32,
                 ms: t.elapsed().as_secs_f32() * 1000.,
-                bytes: v.bytes(),
+                #[cfg(test)]
                 partial: false,
             });
             if i == end
@@ -1307,6 +1321,7 @@ fn columnwise(s: &Step) -> bool {
             | "clean"
             | "recess"
     ) && s.physics() == 0
+        && !s.params.contains_key("lateralPct")
         && !s.params.contains_key("profileCd")
         && !s.params.contains_key("blurNm")
         && !s.params.contains_key("prAngle")

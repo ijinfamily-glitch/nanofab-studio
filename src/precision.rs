@@ -32,8 +32,15 @@ impl Volume {
         };
         let start = low.saturating_sub(2 + (reach / u).ceil() as usize);
         let nz = h - start + if wet { 1 } else { n.max(1) + 1 };
+        let capacity = distance::capacity(if wet { 26 } else { 14 }) / nz;
+        if self.ids.len() > capacity {
+            drop(outside);
+            drop(keys);
+            return self.split_field(mask, capacity, side.max(reach), true, |v, bits| {
+                v.precise(s, n, bits, max)
+            });
+        }
         let size = nz * self.ids.len();
-        distance::bound(size, if wet { 26 } else { 14 })?;
         let dims = [self.w, self.d, nz];
         let source = |i: usize, z: usize| {
             outside[keys[i] as usize]

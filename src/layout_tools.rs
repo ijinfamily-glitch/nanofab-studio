@@ -25,14 +25,6 @@ pub(super) struct LayoutTools {
     mat: u8,
     shift: Vec2,
     pub(super) layers: BTreeMap<usize, Color32>,
-    cd: f32,
-    gap: f32,
-    join: bool,
-    landing: bool,
-    enclosure: f32,
-    audit: Checks,
-    cache: Option<(Vec<Item>, Settings)>,
-    confirmed: Option<(usize, Vec<Item>, Settings)>,
     opacity: BTreeMap<usize, f32>,
     bg: Option<Background>,
 }
@@ -57,14 +49,6 @@ impl LayoutTools {
             mat: 2,
             layers: Default::default(),
             shift: Vec2::ZERO,
-            cd: 1.,
-            gap: 1.,
-            join: true,
-            landing: false,
-            enclosure: 0.,
-            audit: Default::default(),
-            cache: None,
-            confirmed: None,
             opacity: Default::default(),
             bg: None,
         }
@@ -255,7 +239,7 @@ impl Editor {
         ui.checkbox(&mut self.options.align, "경계·중심 스냅");
         ui.separator();
         ui.label(title("재료 영역 가져오기"));
-        metrics::choose(ui, &v.materials, "from-surface", &mut t.mat, 203.);
+        choose(ui, &v.materials, "from-surface", &mut t.mat, 203.);
         let z = t.slice();
         let mat = t.mat;
         if ui
@@ -582,402 +566,12 @@ impl Editor {
                 ))
                 .color(if warn { Color32::DARK_RED } else { MUTED }),
             )
-            .on_hover_text("음수이면 경계 상자가 겹칩니다. 실제 간격은 검사 탭에서 확인하세요");
+            .on_hover_text("음수이면 경계 상자가 겹칩니다. 겹친 영역은 하나로 적용됩니다.");
         }
     }
 }
 
-#[derive(Default)]
-struct Checks {
-    features: usize,
-    bad: usize,
-    nearest: Option<f32>,
-    small: usize,
-    tight: usize,
-    missed: usize,
-    partial: bool,
-    marked: BTreeSet<usize>,
-}
-// Join only rectangle edges of positive length. Corner contacts and
-// intersections between separately drawn features remain reportable.
-fn components(
-    a: &Drawing,
-    sorted: &[(usize, Rect)],
-    join: bool,
-    remaining: &mut usize,
-) -> Vec<usize> {
-    fn root(ids: &mut [usize], mut i: usize) -> usize {
-        while ids[i] != i {
-            ids[i] = ids[ids[i]];
-            i = ids[i];
-        }
-        i
-    }
-    let mut ids: Vec<_> = (0..a.items.len()).collect();
-    if !join {
-        return ids;
-    }
-    'outer: for (k, &(i, b)) in sorted.iter().enumerate() {
-        if !matches!(a.items[i], Item::Box(_)) {
-            continue;
-        }
-        for &(j, c) in &sorted[k + 1..] {
-            if c.left() > b.right() {
-                break;
-            }
-            if *remaining == 0 {
-                break 'outer;
-            }
-            *remaining -= 1;
-            if !matches!(a.items[j], Item::Box(_)) {
-                continue;
-            }
-            let overlap = b.intersect(c).size();
-            if (overlap.x == 0. && overlap.y > 0.) || (overlap.x > 0. && overlap.y == 0.) {
-                let l = root(&mut ids, i);
-                let r = root(&mut ids, j);
-                ids[r] = l;
-            }
-        }
-    }
-    for i in 0..ids.len() {
-        ids[i] = root(&mut ids, i);
-    }
-    ids
-}
-fn separation(a: &Item, b: &Item) -> f32 {
-    match (a, b) {
-        (Item::Box(left), Item::Box(right)) => {
-            left.intersect(*right).size().min(Vec2::ZERO).length()
-        }
-        (Item::Circle(p, r), Item::Circle(q, s)) => (p.distance(*q) - r - s).max(0.),
-        (Item::Circle(p, r), Item::Box(b)) | (Item::Box(b), Item::Circle(p, r)) => {
-            (p.distance(b.clamp(*p)) - r).max(0.)
-        }
-        _ => ops::gap(a, b),
-    }
-}
-impl LayoutTools {
-    // Scan occupied simulation cell centres, including the requested enclosure.
-    // An out-of-window region must not be classified as a missing film.
-    fn landed(&self, item: &Item, v: &Volume, d: &Die, budget: &mut usize) -> Option<bool> {
-        let (start, step) = grid(v, d);
-        let b = item.bounds().expand(self.enclosure);
-        let end = start + step * vec2(v.w as f32, v.d as f32);
-        if !Rect::from_min_max(start.to_pos2(), end.to_pos2()).contains_rect(b) {
-            if !die_rect(d).contains_rect(b) && !d.auto {
-                return Some(false);
-            }
-            if start == Vec2::ZERO && end == vec2(d.w as f32, d.d as f32) {
-                return Some(false);
-            }
-            return None;
-        }
-        let mark = |x: f32, k: usize| ((x - start[k]) / step[k] - 0.5).ceil().max(0.) as usize;
-        let mut spans = Vec::new();
-        let mut visited = false;
-        let row_cost = if let Item::Path(p) = item {
-            p.points.len()
-        } else {
-            1
-        };
-        for y in mark(b.min.y, 1)..mark(b.max.y, 1).min(v.d) {
-            *budget = budget.checked_sub(row_cost)?;
-            let y0 = start.y + (y as f32 + 0.5) * step.y;
-            spans.clear();
-            match item {
-                Item::Box(_) => spans.push((b.min.x, b.max.x)),
-                Item::Circle(c, r) => {
-                    let dx = ((r + self.enclosure).powi(2) - (y0 - c.y).powi(2))
-                        .max(0.)
-                        .sqrt();
-                    spans.push((c.x - dx, c.x + dx));
-                }
-                Item::Path(p) => p.spans(y0, self.enclosure, &mut spans),
-            }
-            for &(l, r) in &spans {
-                for x in mark(l, 0)..mark(r, 0).min(v.w) {
-                    *budget = budget.checked_sub(1)?;
-                    visited = true;
-                    if material(v, x, y, self.slice()) != self.mat {
-                        return Some(false);
-                    }
-                }
-            }
-        }
-        visited.then_some(true)
-    }
-    fn checks(&self, a: &Drawing, v: Option<&Volume>, d: &Die) -> Checks {
-        self.scan(a, v, d, false)
-    }
-    fn scan(&self, a: &Drawing, v: Option<&Volume>, d: &Die, full: bool) -> Checks {
-        let mut report = Checks::default();
-        let mut indices: Vec<_> = a
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| (i, item.bounds()))
-            .collect();
-        indices.sort_unstable_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
-        let mut join_budget = if full { usize::MAX } else { 500_000 };
-        let ids = components(a, &indices, self.join, &mut join_budget);
-        report.partial = join_budget == 0;
-        let mut bounds = vec![Rect::NOTHING; ids.len()];
-        let mut bad = vec![false; ids.len()];
-        let mut missed = BTreeSet::new();
-        let mut samples = if full { usize::MAX } else { 2_000_000 };
-        for &(i, b) in &indices {
-            let key = ids[i];
-            bounds[key] = bounds[key].union(b);
-            if self.landing && !missed.contains(&key) {
-                match v.and_then(|v| self.landed(&a.items[i], v, d, &mut samples)) {
-                    Some(false) => {
-                        missed.insert(key);
-                        bad[key] = true;
-                    }
-                    None => report.partial = true,
-                    _ => (),
-                }
-            }
-        }
-        report.missed = missed.len();
-        for (key, b) in bounds.iter().enumerate().filter(|(_, b)| b.is_positive()) {
-            report.features += 1;
-            let cd = match &a.items[key] {
-                Item::Path(p) if p.width > 0. => p.width,
-                _ => b.size().min_elem(),
-            };
-            if cd + 1e-4 < self.cd {
-                report.small += 1;
-                bad[key] = true;
-            }
-        }
-        let mut pairs = BTreeSet::new();
-        let mut bitmap = if full {
-            vec![false; ids.len() * ids.len()]
-        } else {
-            vec![]
-        };
-        let mut budget = if full { usize::MAX } else { 600_000usize };
-        let cost = |item: &Item| match item {
-            Item::Path(p) => p.points.len(),
-            Item::Box(_) => 4,
-            _ => 1,
-        };
-        let mut nearest = f32::INFINITY;
-        'pairs: for (k, &(i, b)) in indices.iter().enumerate() {
-            if full && crate::runtime::check().is_err() {
-                report.partial = true;
-                break;
-            }
-            for &(j, c) in &indices[k + 1..] {
-                let reach = nearest.max(self.gap);
-                if c.left() > b.right() + reach {
-                    break;
-                }
-                if budget == 0 {
-                    report.partial = true;
-                    break 'pairs;
-                }
-                budget -= 1;
-                if ids[i] == ids[j] || !b.expand(reach).intersects(c) {
-                    continue;
-                }
-                let work =
-                    if matches!(a.items[i], Item::Path(_)) || matches!(a.items[j], Item::Path(_)) {
-                        cost(&a.items[i]) * cost(&a.items[j])
-                    } else {
-                        1
-                    };
-                if budget < work {
-                    report.partial = true;
-                    break 'pairs;
-                }
-                budget -= work;
-                let dist = separation(&a.items[i], &a.items[j]);
-                nearest = nearest.min(dist);
-                if dist < 0.0001 || dist + 0.0001 < self.gap {
-                    let key = (ids[i].min(ids[j]), ids[i].max(ids[j]));
-                    if full {
-                        let cell = &mut bitmap[key.0 * ids.len() + key.1];
-                        if !*cell {
-                            *cell = true;
-                            report.tight += 1;
-                        }
-                    } else {
-                        pairs.insert(key);
-                    }
-                    bad[ids[i]] = true;
-                    bad[ids[j]] = true;
-                    if pairs.len() >= 32768 {
-                        report.partial = true;
-                        break 'pairs;
-                    }
-                }
-            }
-        }
-        report.tight += pairs.len();
-        if nearest.is_finite() && !report.partial {
-            report.nearest = Some(nearest * d.unit);
-        }
-        report.bad = bad.iter().filter(|&&b| b).count();
-        report
-            .marked
-            .extend((0..ids.len()).filter(|&i| bad[ids[i]]));
-        report
-    }
-}
 impl Editor {
-    pub(super) fn confirm_drc(&mut self, d: &Die) -> Result<(), String> {
-        let candidate = if self.preview {
-            Some(self.proposed(d)?)
-        } else {
-            None
-        };
-        let a = candidate.as_ref().unwrap_or(&self.drawing);
-        let r = self.tools.checks(a, self.live.before.as_deref(), d);
-        if r.bad > 0 || r.partial {
-            let key = (self.index, a.items.clone(), self.tools.settings());
-            if self.tools.confirmed.take().as_ref() != Some(&key) {
-                self.tools.confirmed = Some(key);
-                self.tools.tab = 4;
-                return Err(format!(
-                    "주의 {}개{} · 확인 후 같은 적용 버튼을 다시 누르세요",
-                    r.bad,
-                    if r.partial {
-                        " · 일부 미검사"
-                    } else {
-                        ""
-                    }
-                ));
-            }
-        }
-        Ok(())
-    }
-    fn marks(&self, p: &Painter, map: Map, a: &Drawing, r: &Checks, area: Rect) {
-        for &i in &r.marked {
-            p.rect_stroke(
-                map.rect(a.items[i].bounds()).expand(2.),
-                3,
-                Stroke::new(2., Color32::from_rgb(229, 63, 67)),
-                StrokeKind::Outside,
-            );
-        }
-        if r.bad > 0 || r.partial {
-            let b = Rect::from_center_size(area.center_bottom() - vec2(0., 20.), vec2(254., 28.));
-            p.rect_filled(b, 8, WHITE);
-            txt(
-                p,
-                b.center(),
-                Align2::CENTER_CENTER,
-                format!(
-                    "주의 {}개  ·  겹침/간격 {}쌍  {}",
-                    r.bad,
-                    r.tight,
-                    if r.partial {
-                        "일부 미검사"
-                    } else {
-                        "검사 탭"
-                    }
-                ),
-                12.,
-                true,
-                WARN,
-            );
-        }
-    }
-    pub(super) fn mark_checks(&mut self, p: &Painter, map: Map, d: &Die, area: Rect) {
-        let preview = if self.preview {
-            self.proposed(d).ok()
-        } else {
-            None
-        };
-        let a = preview.as_ref().unwrap_or(&self.drawing);
-        if let Some(job) = &self.full {
-            if let Some(Ok(Completed::Audit(r))) = &job.answer {
-                if a.items == job.drawing.items && job.settings == self.tools.settings() {
-                    self.marks(p, map, a, r, area);
-                    return;
-                }
-            }
-        }
-        let settings = self.tools.settings();
-        if !settings.landing
-            && !self.preview
-            && self
-                .tools
-                .cache
-                .as_ref()
-                .is_some_and(|(items, s)| settings == *s && a.items == *items)
-        {
-            self.marks(p, map, a, &self.tools.audit, area);
-            return;
-        }
-        self.tools.cache = if !settings.landing && !self.preview {
-            Some((a.items.clone(), settings))
-        } else {
-            None
-        };
-        let mut result = self.tools.checks(a, self.live.before.as_deref(), d);
-        result.partial |=
-            self.preview && preview.is_none() || self.tools.landing && self.live.before.is_none();
-        self.marks(p, map, a, &result, area);
-        self.tools.audit = result;
-    }
-    pub(super) fn check_panel(&mut self, ui: &mut Ui, d: &Die) {
-        let t = &mut self.tools;
-        ui.label(title("마스크 검사  ·  nm"));
-        ui.horizontal(|ui| {
-            nm(ui, "최소 CD", &mut t.cd, d.unit, 0., 500000.);
-        });
-        ui.horizontal(|ui| {
-            nm(ui, "최소 간격", &mut t.gap, d.unit, 0., 500000.);
-        });
-        ui.checkbox(&mut t.join, "변을 공유하는 사각형 합치기")
-            .on_hover_text(
-                "검사에서만 연결된 영역을 한 패턴으로 봅니다. 모서리만 닿은 경우는 구분합니다.",
-            );
-        ui.checkbox(&mut t.landing, "하부 재료 위에 놓였는지 검사");
-        if t.landing {
-            if let Some(v) = self.live.before.as_ref() {
-                metrics::choose(ui, &v.materials, "check-target", &mut t.mat, 200.);
-                ui.label(sub(if let Some(z) = t.slice() {
-                    format!("XY  ·  Z {} nm", v.coordinate(2, z))
-                } else {
-                    "직전 공정 표면".into()
-                }));
-                ui.horizontal(|ui| {
-                    nm(ui, "포함 여유", &mut t.enclosure, d.unit, 0., 500000.);
-                });
-            }
-        }
-        ui.separator();
-        let r = self
-            .full
-            .as_ref()
-            .and_then(|j| match &j.answer {
-                Some(Ok(Completed::Audit(r))) if j.settings == t.settings() => Some(r),
-                _ => None,
-            })
-            .unwrap_or(&t.audit);
-        ui.label(title(format!("패턴 {}개  ·  주의 {}개", r.features, r.bad)));
-        if let Some(g) = r.nearest {
-            ui.label(sub(format!("가장 좁은 간격  {g:.2} nm")).color(BLUE));
-        }
-        if r.partial {
-            ui.colored_label(Color32::DARK_RED, "일부만 검사했습니다");
-        }
-        ui.label(format!(
-            "CD 부족  {}개\n겹침·접촉·간격 부족  {}쌍\n하부 재료 이탈  {}개",
-            r.small, r.tight, r.missed
-        ));
-        ui.label(sub("CD는 지름·배선 폭·패턴 외곽의 짧은 변 기준입니다. 하부 재료는 공정 보정 전 도형 안의 격자 중심을 검사합니다."));
-        if !self.preview && !r.marked.is_empty() && ui.button("주의 도형 모두 선택").clicked()
-        {
-            self.drawing.selected = r.marked.clone();
-            self.tool = Tool::Select;
-        }
-    }
     pub(in crate::ui) fn capture(
         &mut self,
         v: &Volume,
@@ -1056,33 +650,6 @@ mod tests {
         assert!(extract(&v, &d, Some(0), 3).is_err());
     }
     #[test]
-    fn gap_cd_and_sampled_landing_are_independent() {
-        let p = example(0);
-        let d = p.die.layout();
-        let v = Engine::default().run(&p, 0).unwrap();
-        let mut a = Drawing::default();
-        a.insert(
-            vec![
-                Item::Circle(pos2(8., 8.), 3.),
-                Item::Circle(pos2(15., 8.), 3.),
-            ],
-            &d,
-        )
-        .unwrap();
-        let mut t = LayoutTools::new(d.unit);
-        t.mat = 1;
-        t.landing = true;
-        t.cd = 7.;
-        t.gap = 2.;
-        let r = t.checks(&a, Some(&v), &d);
-        assert_eq!((r.small, r.tight, r.missed), (2, 1, 0));
-        t.enclosure = 6.;
-        t.gap = 1.;
-        t.cd = 6.;
-        let r = t.checks(&a, Some(&v), &d);
-        assert_eq!((r.small, r.tight, r.missed), (0, 0, 2));
-    }
-    #[test]
     fn alt_drag_and_undo_retain_the_source() {
         let p = example(0);
         let d = p.die.layout();
@@ -1101,75 +668,23 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod rules_tests {
-    use super::*;
-    #[test]
-    fn extracted_hexagons_have_no_internal_gap_violations() {
-        let p: Project = serde_json::from_str(include_str!("../examples/Hex-Array.json")).unwrap();
-        let a = Drawing::read(&p.masks[2]);
-        let mut t = LayoutTools::new(p.die.unit);
-        let r = t.checks(&a, None, &p.die.layout());
-        assert_eq!((r.features, r.tight, r.bad), (6, 0, 0));
-        assert!((r.nearest.unwrap() - 9.433981).abs() < 0.0001);
-        t.gap = 10.;
-        assert!(t.checks(&a, None, &p.die.layout()).tight > 0);
-        t.join = false;
-        t.gap = 1.;
-        assert_eq!(t.checks(&a, None, &p.die.layout()).tight, 60);
-    }
-    #[test]
-    fn corner_contacts_overlaps_and_internal_voids_are_detected() {
-        let p = example(0);
-        let d = p.die.layout();
-        let mut t = LayoutTools::new(d.unit);
-        let mut a = Drawing::default();
-        let rect = |x, y| Item::Box(Rect::from_min_size(pos2(x, y), Vec2::splat(12.)));
-        a.insert(vec![rect(0., 0.), rect(12., 12.), rect(15., 15.)], &d)
-            .unwrap();
-        assert_eq!(t.checks(&a, None, &d).tight, 2);
-        let mut v = (*Engine::default().run(&p, 0).unwrap()).clone();
-        v.ids[2 * v.w + 4] = v.stacks.len() as u32;
-        v.stacks.push(vec![]);
-        t.landing = true;
-        t.mat = 1;
-        assert_eq!(t.checks(&a, Some(&v), &d).missed, 1);
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
-    cd: f32,
-    gap: f32,
-    join: bool,
-    landing: bool,
     mat: u8,
-    enclosure: f32,
     z: Option<usize>,
 }
 impl LayoutTools {
     fn settings(&self) -> Settings {
         Settings {
-            cd: self.cd,
-            gap: self.gap,
-            join: self.join,
-            landing: self.landing,
             mat: self.mat,
-            enclosure: self.enclosure,
             z: self.slice(),
         }
     }
 }
-enum Completed {
-    Audit(Checks),
-    Shapes(Vec<Item>),
-}
-type ResultFull = Result<Completed, String>;
+type ResultFull = Result<Vec<Item>, String>;
 pub(super) struct Full {
     input: Project,
-    drawing: Drawing,
     settings: Settings,
-    extracting: bool,
     ticket: crate::runtime::Ticket,
     rx: mpsc::Receiver<ResultFull>,
     answer: Option<ResultFull>,
@@ -1181,24 +696,14 @@ impl Drop for Full {
     }
 }
 impl Editor {
-    pub(super) fn whole(
-        &mut self,
-        ui: &mut Ui,
-        p: &Project,
-        step: usize,
-        d: &Die,
-        extracting: bool,
-    ) {
+    pub(super) fn whole(&mut self, ui: &mut Ui, p: &Project, step: usize, d: &Die) {
         let settings = self.tools.settings();
         if let Some(job) = self.full.take() {
-            if job.settings == settings
-                && job.extracting == extracting
-                && self.commit(p, step).is_ok_and(|q| job.input == q)
-            {
+            if job.settings == settings && self.commit(p, step).is_ok_and(|q| job.input == q) {
                 self.full = Some(job)
             }
         }
-        if extracting && !self.live.local_only() {
+        if !self.live.local_only() {
             return;
         }
         if let Some(job) = &mut self.full {
@@ -1222,17 +727,7 @@ impl Editor {
                     Some(Err(e)) => {
                         ui.colored_label(Color32::DARK_RED, e);
                     }
-                    Some(Ok(Completed::Audit(r))) => {
-                        ui.label(
-                            sub(if r.partial {
-                                "미확인 영역 있음"
-                            } else {
-                                "전체 검사 완료"
-                            })
-                            .color(BLUE),
-                        );
-                    }
-                    Some(Ok(Completed::Shapes(v))) => {
+                    Some(Ok(v)) => {
                         if ui.button(format!("전체 {}개 추가", v.len())).clicked() {
                             insert = Some(v.clone());
                             clear = true;
@@ -1254,14 +749,7 @@ impl Editor {
                 self.edit(|a| a.insert(items, d));
                 self.tool = Tool::Select;
             }
-        } else if ui
-            .button(if extracting {
-                "전체 영역 재료 추출"
-            } else {
-                "백그라운드 전체 검사"
-            })
-            .clicked()
-        {
+        } else if ui.button("전체 영역 재료 추출").clicked() {
             let input = match self.commit(p, step) {
                 Ok(q) => q,
                 Err(e) => {
@@ -1269,18 +757,6 @@ impl Editor {
                     return;
                 }
             };
-            let drawing = if self.preview {
-                match self.proposed(d) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        self.error = e;
-                        return;
-                    }
-                }
-            } else {
-                self.drawing.clone()
-            };
-            let a = drawing.clone();
             let die = d.clone();
             let ticket = crate::runtime::Ticket::default();
             let sig = ticket.clone();
@@ -1290,39 +766,15 @@ impl Editor {
             std::thread::spawn(move || {
                 crate::runtime::begin(sig, 0);
                 let work = || -> ResultFull {
-                    let v = if settings.landing || extracting {
-                        Some(Engine::default().run(&q, step.saturating_sub(1))?)
-                    } else {
-                        None
-                    };
-                    if extracting {
-                        return extract(
-                            v.as_deref().ok_or("직전 공정 없음")?,
-                            &die,
-                            settings.z,
-                            settings.mat,
-                        )
-                        .map(Completed::Shapes);
-                    }
-                    let mut t = LayoutTools::new(die.unit);
-                    t.cd = settings.cd;
-                    t.gap = settings.gap;
-                    t.join = settings.join;
-                    t.mat = settings.mat;
-                    t.landing = settings.landing;
-                    t.enclosure = settings.enclosure;
-                    t.plane = settings.z.is_some();
-                    t.z = settings.z.unwrap_or(0);
-                    Ok(Completed::Audit(t.scan(&a, v.as_deref(), &die, true)))
+                    let v = Engine::default().run(&q, step.saturating_sub(1))?;
+                    extract(&v, &die, settings.z, settings.mat)
                 };
                 let _ = tx.send(work());
                 ctx.request_repaint();
             });
             self.full = Some(Full {
                 input,
-                drawing,
                 settings,
-                extracting,
                 ticket,
                 rx,
                 answer: None,
@@ -1332,19 +784,6 @@ impl Editor {
     }
 }
 
-#[test]
-fn complete_check_counts_pairs_beyond_interactive_limit() {
-    let a = Drawing {
-        items: vec![Item::Circle(pos2(10., 10.), 4.); 300],
-        ..Default::default()
-    };
-    let t = LayoutTools::new(1.);
-    let d = example(0).die;
-    assert!(t.checks(&a, None, &d).partial);
-    let result = t.scan(&a, None, &d, true);
-    assert!(!result.partial);
-    assert_eq!(result.tight, 44850);
-}
 impl Editor {
     fn translate_layers(&mut self, d: &Die, shift: Vec2) -> Result<(), String> {
         let mut changes = vec![];
@@ -1448,4 +887,27 @@ fn linked_layer_translation_is_atomic() {
         e.draft(1).unwrap().items[0].bounds(),
         b.items[0].bounds().translate(Vec2::X)
     );
+}
+fn choose(
+    ui: &mut Ui,
+    list: &Materials,
+    key: impl std::hash::Hash,
+    id: &mut u8,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    if *id as usize >= list.len() {
+        *id = 1;
+        changed = true;
+    }
+    ComboBox::from_id_salt(key)
+        .width(width)
+        .truncate()
+        .selected_text(list.name(*id as usize))
+        .show_ui(ui, |ui| {
+            for i in 1..list.len() {
+                changed |= ui.selectable_value(id, i as u8, list.name(i)).changed();
+            }
+        });
+    changed
 }

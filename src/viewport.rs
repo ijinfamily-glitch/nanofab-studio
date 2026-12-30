@@ -245,10 +245,6 @@ impl Studio {
                         };
                         self.cam.pan = [0.; 2];
                     }
-                    if ui.small_button("이력").clicked() {
-                        self.lab.open = true;
-                        self.lab.tab = 6;
-                    }
                     if ui.small_button("닫기").clicked() {
                         self.probe = None;
                         self.review.marker = None;

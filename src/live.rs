@@ -191,7 +191,7 @@ fn render_preview(v: &Volume, camera: Option<Camera>, fast: bool) -> Result<Colo
     crate::runtime::check()?;
     let mesh = Mesh::build(v, Slice::default())?;
     crate::runtime::check()?;
-    let (im, _) = render::render(
+    let (mut im, frame) = render::render(
         v,
         &mesh,
         camera.unwrap_or_default(),
@@ -211,6 +211,7 @@ fn render_preview(v: &Volume, camera: Option<Camera>, fast: bool) -> Result<Colo
         },
         false,
     );
+    frame.clear_background(&mut im);
     Ok(im)
 }
 
@@ -336,7 +337,7 @@ impl Worker {
                                 draft: Snapshot::new(
                                     &ctx,
                                     v.clone(),
-                                    ColorImage::new([1, 1], color(0)),
+                                    ColorImage::new([1, 1], Color32::TRANSPARENT),
                                 ),
                                 original: original.clone(),
                             };
@@ -407,15 +408,6 @@ impl Worker {
                                     .filter(|&m| m != 14 && count[m as usize] > 0)
                                     .collect();
                                 exposed.sort_by_key(|&m| std::cmp::Reverse(count[m as usize]));
-                            }
-                            if !s.off && sim.volume.ids.len() <= 120_000 {
-                                let report =
-                                    outcome::Outcome::measure(p, i, &sim.previous, &sim.volume);
-                                if report.site.is_some()
-                                    || matches!(s.op.as_str(), "etch" | "multi" | "hole" | "cmp")
-                                {
-                                    note = report.text.replace('\n', " · ");
-                                }
                             }
                             if s.follows() {
                                 let active = crate::engine::pattern_at(p, s, &sim.previous);
@@ -655,6 +647,8 @@ fn section_image(now: &Volume, old: &Volume, cut: Slice, mode: usize) -> ColorIm
                 0
             };
             *pixel = match mode {
+                0 if new == 0 => Color32::TRANSPARENT,
+                1 if prior == 0 => Color32::TRANSPARENT,
                 0 => now.materials.color(new),
                 1 => old.materials.color(prior),
                 _ => difference(prior, new),
@@ -748,6 +742,9 @@ impl Preview {
             &mut panel.mode,
             (width - 6.) / 3.,
         );
+        if panel.mode != 1 && !out.draft.volume.physics_note.is_empty() {
+            ui.add(Label::new(sub(&out.draft.volume.physics_note)).wrap());
+        }
         if !out.note.is_empty() && panel.mode != 1 {
             ui.add(Label::new(sub(&out.note).color(BLUE)).wrap())
                 .on_hover_text(&out.note);
@@ -783,7 +780,7 @@ impl Preview {
         resp.on_hover_cursor(CursorIcon::Grab)
             .on_hover_text("드래그 회전 · 휠 확대 · 더블클릭 초기화");
         let painter = ui.painter();
-        painter.rect_filled(r, 10, color(0));
+        painter.rect_filled(r, 12, chrome::CANVAS);
         let size = vec2(3., 2.) * ((width - 4.) / 3.).min((r.height() - 18.) / 2.);
         painter.image(
             shown.texture.id(),
@@ -890,7 +887,7 @@ impl Preview {
             v.height().max(old.height()).max(1) as f32 * v.unit,
         );
         let actual = span * (inner.width() / span.x).min(inner.height() / span.y);
-        ui.painter().rect_filled(box_rect, 10, color(0));
+        ui.painter().rect_filled(box_rect, 12, chrome::CANVAS);
         ui.painter().image(
             panel.cache.as_ref().unwrap().2.id(),
             Rect::from_center_size(inner.center(), actual),
@@ -1023,6 +1020,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_background_is_transparent_and_solid_has_opaque_pixels() {
+        let v = Engine::default().run(&example(4), 0).unwrap();
+        for fast in [false, true] {
+            let image = render_preview(&v, Some(Camera::default()), fast).unwrap();
+            assert_eq!(image[(0, 0)].a(), 0);
+            assert!(image.pixels.iter().any(|c| c.a() == 255));
+        }
+    }
+
+    #[test]
     fn local_nand_keeps_channel_and_physical_grid() {
         let p = example(5);
         let w = preview_window(&p, &p, Some(pos2(384., 384.)), false, 2).unwrap();
@@ -1105,8 +1112,11 @@ mod tests {
         assert_eq!(diff[(5, 0)], difference(8, 8));
         assert_eq!(diff[(9, 0)], difference(0, 8));
         assert_eq!(diff[(0, 5)], difference(0, 1));
-        assert_eq!(section_image(&now, &old, xz, 1)[(9, 0)], color(0));
-        assert_eq!(section_image(&now, &old, xz, 0)[(9, 0)], color(8));
+        assert_eq!(
+            section_image(&now, &old, xz, 1)[(9, 0)],
+            Color32::TRANSPARENT
+        );
+        assert_eq!(section_image(&now, &old, xz, 0)[(9, 0)], render::color(8));
         let yz = Slice {
             axis: 0,
             pos: 5,
@@ -1248,3 +1258,61 @@ fn impact_palette_separates_add_remove_replace_and_unchanged() {
     assert_eq!(impact.col(0, 0), [23, 21, 20, 22]);
     assert_eq!(q.col(0, 0), [1, 0, 7, 6]);
 }
+
+#[test]
+fn large_field_cvd_add_preview_matches_applied_step() {
+    let mut p = example(4);
+    p.die = Die {
+        w: 640,
+        d: 512,
+        unit: 0.5,
+        ..Default::default()
+    };
+    p.masks = vec![Mask {
+        name: "개구".into(),
+        rects: vec![[314, 251, 326, 261]],
+        ..Default::default()
+    }];
+    let mut deposit = Step::new("deposit", 4, 16., 0);
+    deposit.invert = true;
+    let mut cvd = Step::new("cvd", 2, 16., -1);
+    cvd.params.insert("physics".into(), 1.);
+    cvd.params.insert("timeSec".into(), 16.);
+    p.steps.extend([deposit, cvd]);
+    let mut engine = Engine::default();
+    let preview = image(&p, 2, &mut engine, None, false, |_, _| {}).unwrap();
+    assert!(preview
+        .image
+        .pixels
+        .iter()
+        .any(|&c| c != preview.image.pixels[0]));
+    assert_eq!(preview.volume.height(), preview.previous.height() + 32);
+    // The cap can close above the old rim. Check its entire cross-section
+    // against a direct solve with the same opening and pitch.
+    let mut local = p.clone();
+    local.die.w = 64;
+    local.die.d = 64;
+    local.masks[0].rects = vec![[26, 27, 38, 37]];
+    let reference = Engine::default().run(&local, 2).unwrap();
+    for x in 0..64 {
+        assert_eq!(preview.volume.col(288 + x, 256), reference.col(x, 32));
+    }
+    let rim = preview.previous.height();
+    let center = preview.volume.col(320, 256);
+    assert_eq!(center[rim - 16], 0);
+    assert!(center.len() >= rim + 26);
+    assert!(center[rim + 6..].iter().all(|&m| m == 2));
+    let applied = Engine::default().run(&p, 2).unwrap();
+    assert_eq!(preview.volume.stats(), applied.stats());
+    for x in 0..640 {
+        assert_eq!(preview.volume.col(x, 256), applied.col(x, 256));
+    }
+}
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod input_tests;
+
+#[cfg(test)]
+#[path = "process_checks.rs"]
+mod process_checks;

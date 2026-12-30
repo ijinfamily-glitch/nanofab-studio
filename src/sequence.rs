@@ -67,7 +67,6 @@ impl Studio {
         ) {
             self.sequence.moved = true;
             self.jump(i);
-            self.play = None;
         }
     }
     pub(super) fn sequence_bar(&mut self, ui: &mut Ui) {
@@ -80,7 +79,6 @@ impl Studio {
             width,
         );
         if old != self.sequence.mode {
-            self.play = None;
             self.reference = None;
             if self.sequence.mode == 2 {
                 self.mode = 0;

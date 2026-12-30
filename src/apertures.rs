@@ -13,8 +13,6 @@ pub(super) struct Row {
     pub area: usize,
     pub hit: usize,
     pub depth: [usize; 2],
-    center: [f32; 2],
-    pub center_reached: bool,
     pub probe: [usize; 2],
 }
 impl Row {
@@ -26,13 +24,6 @@ impl Row {
         } else {
             2
         }
-    }
-    fn color(&self) -> Color32 {
-        [
-            Color32::from_rgb(205, 55, 65),
-            Color32::from_rgb(185, 103, 0),
-            Color32::from_rgb(1, 128, 104),
-        ][self.status()]
     }
     fn percent(&self) -> f64 {
         100. * self.hit as f64 / self.area as f64
@@ -140,7 +131,6 @@ impl Apertures {
             let mut site = [0; 3];
             let mut probe = [0; 2];
             let mut nearest = f32::INFINITY;
-            let mut center_reached = false;
             for &i in &queue {
                 let (x, y) = (i % v.w, i / v.w);
                 let d = ((x as f32 - center[0]) * v.pitch[0]).powi(2)
@@ -148,10 +138,6 @@ impl Apertures {
                 if d < nearest {
                     nearest = d;
                     probe = [x, y];
-                    center_reached = reached(i);
-                } else if d == nearest {
-                    // Even widths have two or four equally central voxels.
-                    center_reached &= reached(i);
                 }
                 if hit < area && reached(i) {
                     continue;
@@ -167,9 +153,7 @@ impl Apertures {
                 area,
                 hit,
                 depth,
-                center,
                 probe,
-                center_reached,
             };
             out.counts[row.status()] += 1;
             out.rows.push(row);
@@ -220,95 +204,6 @@ impl Apertures {
             )?;
         }
         w.flush()
-    }
-
-    pub fn panel(
-        &self,
-        ui: &mut Ui,
-        v: &Volume,
-        selected: Option<[usize; 3]>,
-        export: &mut bool,
-    ) -> Option<[usize; 3]> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let mut goto = None;
-        let issues = self.counts[0] + self.counts[1];
-        let title = if self.stop == 0 {
-            "대상막 제거"
-        } else {
-            "정지층 도달"
-        };
-        let frame = egui::Frame::NONE
-            .fill(SOFT)
-            .corner_radius(9)
-            .inner_margin(8);
-        frame.show(ui,|ui|{
-            ui.horizontal(|ui|{
-                ui.label(RichText::new(format!("개구 {}개 · {title}",self.rows.len())).font(bold(12.)).color(INK))
-                    .on_hover_text("XY에서 변을 공유하는 칸을 하나로 묶습니다. 지정한 정지층이 있으면 윗면 노출, 없으면 대상막 제거를 확인합니다.");
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    if ui.small_button("CSV").on_hover_text("개구별 위치·면적·표면 하강량 저장").clicked(){*export=true;}
-                });
-            });
-            ui.horizontal(|ui|{
-                for (status,n) in self.counts.iter().copied().enumerate(){
-                    let label=self.status_label(status);
-                    let color=[Color32::from_rgb(190,44,56),Color32::from_rgb(162,87,0),Color32::from_rgb(0,115,89)][status];
-                    ui.label(sub(format!("{label} {n}")).color(if n==0{MUTED}else{color}));
-                }
-            });
-            let row=selected.and_then(|pos|self.rows.iter().find(|r|r.site==pos)).unwrap_or(&self.rows[0]);
-            if let Some(o)=crate::inspect::opening(v,row.probe[0],row.probe[1]){
-                let [a,b,c]=o.cd;
-                ui.label(sub(format!("#{}  X CD 상·중·하  {a} / {b} / {c} nm",row.id))).on_hover_text("개구 중심에 가장 가까운 칸에서 양쪽 벽 사이를 측정합니다.");
-            }
-            if self.rows.len()<=2048{
-                let (r,resp)=ui.allocate_exact_size(vec2(ui.available_width(),92.),Sense::click());
-                ui.painter().rect_filled(r,6,WHITE);
-                let size=vec2(v.w as f32*v.pitch[0],v.d as f32*v.pitch[1]);
-                let frame=Rect::from_center_size(r.center(),size*((r.width()-12.)/size.x).min((r.height()-12.)/size.y));
-                ui.painter().rect_stroke(frame,3,Stroke::new(1.,LINE),StrokeKind::Inside);
-                let pointer=resp.hover_pos();
-                let mut nearest=9.;
-                let mut hovered=None;
-                let radius=((frame.area()/self.rows.len() as f32).sqrt()*0.18).clamp(1.6,5.);
-                for row in &self.rows{
-                    let pos=pos2(frame.left()+frame.width()*(row.center[0]+0.5)/v.w as f32,frame.bottom()-frame.height()*(row.center[1]+0.5)/v.d as f32);
-                    ui.painter().circle_filled(pos,radius,row.color());
-                    if selected==Some(row.site){ui.painter().circle_stroke(pos,radius+2.,Stroke::new(1.5,BLUE));}
-                    if let Some(pt)=pointer{
-                        let d=pos.distance(pt);
-                        if d<nearest{nearest=d;hovered=Some(row);}
-                    }
-                }
-                if let Some(row)=hovered{
-                    if resp.clicked(){goto=Some(row.site);}
-                    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("#{}  {} · {:.1}%\n클릭하면 단면으로 이동",row.id,self.status_label(row.status()),row.percent()));
-                }
-            }
-            let picked=selected.and_then(|site|self.rows.iter().position(|r|r.site==site));
-            ui.horizontal(|ui|{
-                if issues>0 && ui.small_button("다음 미완료").on_hover_text("미완료 개구만 순서대로 확인합니다.").clicked(){
-                    let next=picked.filter(|&i|i<issues).map_or(0,|i|(i+1)%issues);
-                    goto=Some(self.rows[next].site);
-                }
-                if let Some(i)=picked{
-                    let row=&self.rows[i];
-                    ui.label(sub(format!("#{}  {:.1}%",row.id,row.percent())).color(row.color()));
-                }else if issues==0{ui.label(sub("전체 개구 완료").color(BLUE));}
-            });
-            ui.collapsing("개구별 결과 · 미완료 우선",|ui|{
-                ScrollArea::vertical().id_salt("hole-rows").max_height(130.).show_rows(ui,22.,self.rows.len(),|ui,range|{
-                    for i in range{
-                        let row=&self.rows[i];
-                        let text=format!("#{}   {}   {:.1}%",row.id,self.status_label(row.status()),row.percent());
-                        if ui.selectable_label(selected==Some(row.site),sub(text).color(row.color())).on_hover_text(format!("표면 하강 {} – {} nm",v.coordinate(2,row.depth[0]),v.coordinate(2,row.depth[1]))).clicked(){goto=Some(row.site);}
-                    }
-                });
-            });
-        });
-        goto
     }
 }
 

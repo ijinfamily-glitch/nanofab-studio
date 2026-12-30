@@ -132,7 +132,7 @@ impl Materials {
 
 pub const OPS: &[(&str, &str)] = &[
     ("base", "기판"),
-    ("deposit", "수직 증착"),
+    ("deposit", "기본 증착"),
     ("ald", "ALD 등각 증착"),
     ("cvd", "CVD 증착"),
     ("pvd", "PVD 증착"),
@@ -498,6 +498,9 @@ impl Project {
                     }
                     "shrinkPct" => op == "anneal" && (0.0..=100.).contains(v),
                     "flowPasses" => op == "anneal" && v.fract() == 0. && (0.0..=100.).contains(v),
+                    "lateralPct" => {
+                        matches!(op, "deposit" | "selective" | "oxide") && (1.0..=200.).contains(v)
+                    }
                     "leakPct" => op == "selective" && (0.0..=100.).contains(v),
                     "roundRim" => op == "spacer" && matches!(*v, 0. | 1.),
                     "epiX" | "epiY" => op == "epi" && (0.0..=200.).contains(v),

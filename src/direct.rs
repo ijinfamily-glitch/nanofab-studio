@@ -76,7 +76,7 @@ fn search(p: &mut Project, end: usize, h: Handle, target: usize) -> Result<Offer
     let reverse =
         remove && !(s.recess_target() || (s.op == "cmp" && s.physics() == 0 && !s.cmp_removal()));
     let unit = p.die.axes()[2];
-    let c = design::Control::get(s, unit);
+    let c = control::Control::get(s, unit);
     let sign = if (target > h.edge) ^ reverse { 1. } else { -1. };
     let mut jump = (target.abs_diff(h.edge) as f32
         * unit
@@ -100,7 +100,7 @@ fn search(p: &mut Project, end: usize, h: Handle, target: usize) -> Result<Offer
         runtime::check()?;
         let v = (c.value + sign * jump).clamp(c.step, c.max);
         c.set(&mut p.steps[k], v);
-        let val = design::Control::get(&p.steps[k], unit).value;
+        let val = control::Control::get(&p.steps[k], unit).value;
         let out = e.run(p, end)?;
         let got = h.height(&out);
         if let Some(z) = got {
@@ -206,7 +206,6 @@ impl Studio {
                     start: point.y,
                     scale,
                 });
-                self.play = None;
             }
         }
         if self.direct.owner != Some(resp.id) {
@@ -313,7 +312,7 @@ impl Studio {
                     ));
                     ui.label(sub("같은 공정이 적용되는 다른 위치도 함께 바뀝니다."));
                     if button(ui, "조건 적용", true).clicked() {
-                        design::Control::get(s, z).set(s, a.new);
+                        control::Control::get(s, z).set(s, a.new);
                         self.sequence.moved = true;
                         done = true;
                     }

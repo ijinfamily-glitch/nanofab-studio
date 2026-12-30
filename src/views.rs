@@ -37,6 +37,12 @@ impl Studio {
         ui.painter().rect_filled(r, 10, WHITE);
         let mut scene = r.shrink(4.);
         scene.min.y += 27.;
+        // A 3D measurement is independent of the three linked 2D sections.
+        let mut cursor = ws
+            .quad_cursor
+            .or(self.probe)
+            .unwrap_or_else(|| self.slice.dims(&ws.v).map(|n| n / 2));
+        let mut selected = false;
         self.scene(ui, scene, ws);
         ui.scope_builder(
             UiBuilder::new()
@@ -55,7 +61,6 @@ impl Studio {
         );
         let v = &ws.v;
         let dims = self.slice.dims(v);
-        let mut cursor = self.probe.unwrap_or_else(|| dims.map(|n| n / 2));
         cursor[self.slice.axis] = self.slice.pos;
         for k in 0..3 {
             cursor[k] = cursor[k].min(dims[k] - 1);
@@ -82,6 +87,7 @@ impl Studio {
                         .add(Slider::new(&mut cursor[axis], 0..=dims[axis] - 1).show_value(false))
                         .changed()
                     {
+                        selected = true;
                         self.slice.axis = axis;
                         self.ab = None;
                     }
@@ -126,6 +132,7 @@ impl Studio {
                 .on_hover_cursor(CursorIcon::Crosshair);
             if resp.dragged() || resp.clicked() {
                 if let Some(p) = resp.interact_pointer_pos() {
+                    selected = true;
                     let q = (p - fit.min) / fit.size();
                     cursor = s.xyz(
                         ((q.x * nx as f32) as usize).min(nx - 1),
@@ -154,7 +161,11 @@ impl Studio {
                 ink,
             );
         }
-        self.probe = Some(cursor);
+        ws.quad_cursor = Some(cursor);
+        if selected {
+            self.probe = Some(cursor);
+            self.review.marker = Some(cursor);
+        }
         self.slice.pos = cursor[self.slice.axis];
     }
 }

@@ -281,24 +281,26 @@ impl Project {
             {
                 combinations = (combinations * 2).min(area);
             }
-            let surface = matches!(
-                s.op.as_str(),
-                "cvd"
-                    | "pvd"
-                    | "coat"
-                    | "ald"
-                    | "spacer"
-                    | "metal"
-                    | "wet"
-                    | "strip"
-                    | "release"
-                    | "lateral"
-            );
-            if surface {
-                let growing = matches!(
+            let surface = s.params.contains_key("lateralPct")
+                || matches!(
                     s.op.as_str(),
-                    "cvd" | "pvd" | "coat" | "ald" | "spacer" | "metal"
+                    "cvd"
+                        | "pvd"
+                        | "coat"
+                        | "ald"
+                        | "spacer"
+                        | "metal"
+                        | "wet"
+                        | "strip"
+                        | "release"
+                        | "lateral"
                 );
+            if surface {
+                let growing = s.params.contains_key("lateralPct")
+                    || matches!(
+                        s.op.as_str(),
+                        "cvd" | "pvd" | "coat" | "ald" | "spacer" | "metal"
+                    );
                 let steps = if growing {
                     let quantum = ticks(d.unit);
                     let rounds = n * ticks(z) / quantum;

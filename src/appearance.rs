@@ -59,8 +59,14 @@ fn night(c: Color32, text: bool) -> Color32 {
         (226, 239, 255) => [35, 65, 100],
         (222, 227, 235) => [65, 75, 91],
         (29, 35, 48) if text => [235, 240, 248],
-        (103, 114, 134) => [167, 181, 202],
-        (0, 111, 242) if text => [105, 181, 255],
+        (81, 96, 117) => [176, 190, 211],
+        (59, 73, 94) => [207, 217, 233],
+        (246, 248, 251) => [35, 41, 52],
+        (0, 98, 203) => [118, 188, 255],
+        (248, 252, 255) => [248, 252, 255],
+        (60, 60, 60) if !text => [235, 240, 248],
+        (0, 96, 204) if text => [132, 199, 255],
+        (0, 96, 204) => [8, 102, 210],
         (191, 233, 217) => [32, 102, 88],
         _ if text && r > 145 && g < 100 && b < 100 => [255, 139, 106],
         _ if text && r < 65 && (110..=165).contains(&g) && b < 135 => [89, 221, 173],
@@ -70,6 +76,56 @@ fn night(c: Color32, text: bool) -> Color32 {
     };
     Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], a)
 }
+#[test]
+fn controls_keep_text_and_symbols_readable_in_both_themes() {
+    fn luminance(c: Color32) -> f32 {
+        let channel = |v: u8| {
+            let x = f32::from(v) / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+    for dark in [false, true] {
+        for (fg, bg, text) in [
+            (WHITE, BLUE, true),
+            (BLUE, PALE, true),
+            (INK, WHITE, true),
+            (MUTED, WHITE, true),
+            (MUTED, SOFT, true),
+            (MUTED, PALE, true),
+            (chrome::SYMBOL, SOFT, false),
+            (chrome::ACCENT_STROKE, PALE, false),
+        ] {
+            let a = luminance(if dark { night(fg, text) } else { fg });
+            let b = luminance(if dark { night(bg, false) } else { bg });
+            let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(
+                contrast >= if text { 4.5 } else { 3.0 },
+                "{fg:?} on {bg:?}, dark={dark}: {contrast}"
+            );
+        }
+    }
+}
+
+#[test]
+fn window_close_strokes_are_visible_on_the_dark_title_bar() {
+    let ctx = Context::default();
+    style(&ctx);
+    let config = ctx.style();
+    let widgets = &config.visuals.widgets;
+    let background = night(widgets.open.weak_bg_fill, false);
+    for state in [widgets.inactive, widgets.hovered, widgets.active] {
+        let icon = night(state.fg_stroke.color, false);
+        for (fg, bg) in icon.to_array()[..3].iter().zip(background.to_array()) {
+            assert!(fg.saturating_sub(bg) >= 100);
+        }
+    }
+}
+
 impl Studio {
     pub fn shade(&self, shapes: &mut [ClippedPrimitive]) {
         if !self.layout.dark {
@@ -106,13 +162,13 @@ impl Studio {
         if s.off || !(has_nm(&s.op) || s.op == "multi") {
             return;
         }
-        let c = design::Control::get(s, unit);
+        let c = control::Control::get(s, unit);
         let original = self
             .saved
             .steps
             .get(idx)
             .filter(|a| a.op == s.op && a.name == s.name)
-            .map(|a| design::Control::get(a, unit))
+            .map(|a| control::Control::get(a, unit))
             .filter(|old| old.unit == c.unit && old.value != c.value);
         let label = match (c.unit, s.op.as_str()) {
             ("초", _) => "공정 시간",
@@ -141,26 +197,7 @@ impl Studio {
                             c.set(s, old.value);
                         }
                     }
-                    let mut n = c.value;
-                    let lo = if c.unit == "nm" && matches!(s.op.as_str(), "cmp" | "recess") {
-                        0.
-                    } else {
-                        c.step
-                    };
-                    if ui
-                        .add_sized(
-                            [90., 33.],
-                            DragValue::new(&mut n)
-                                .update_while_editing(false)
-                                .clamp_existing_to_range(false)
-                                .range(lo..=c.max)
-                                .speed(c.step)
-                                .suffix(format!(" {}", c.unit)),
-                        )
-                        .changed()
-                    {
-                        c.set(s, n);
-                    }
+                    quick_value(ui, s, c);
                 });
             });
             if matches!(s.op.as_str(), "etch" | "hole") && s.physics() == 0 {
@@ -168,6 +205,31 @@ impl Studio {
             }
         });
         ui.separator();
+    }
+}
+pub(super) fn quick_value(ui: &mut Ui, s: &mut Step, c: control::Control) {
+    let mut n = c.value;
+    let lo = if c.unit == "초" && s.op != "multi" {
+        0.001
+    } else if c.unit == "nm" && matches!(s.op.as_str(), "cmp" | "recess") {
+        0.
+    } else {
+        c.step
+    };
+    if ui
+        .add_sized(
+            [90., 33.],
+            DragValue::new(&mut n)
+                .update_while_editing(c.unit == "초" || c.unit == "회")
+                .clamp_existing_to_range(false)
+                .range(lo..=c.max)
+                .max_decimals(if c.unit == "회" { 0 } else { 3 })
+                .speed(c.step)
+                .suffix(format!(" {}", c.unit)),
+        )
+        .changed()
+    {
+        c.set(s, n);
     }
 }
 pub(super) fn parameter(
@@ -191,37 +253,4 @@ pub(super) fn parameter(
         ui.label(label);
     }
     false
-}
-pub(super) fn tool_button(ui: &mut Ui, label: &str, icon: usize) -> Response {
-    let response = button(ui, &format!("     {label}"), false);
-    let p = ui.painter();
-    let a = response.rect.left_center() + vec2(ui.spacing().button_padding.x + 5., 0.);
-    let stroke = Stroke::new(1.5, if response.hovered() { BLUE } else { MUTED });
-    match icon {
-        0 => {
-            p.rect_stroke(
-                Rect::from_center_size(a, Vec2::splat(12.)),
-                2,
-                stroke,
-                StrokeKind::Inside,
-            );
-            for u in [Vec2::X, Vec2::Y] {
-                p.line_segment([a - u * 5., a + u * 5.], stroke);
-            }
-        }
-        1 => {
-            p.circle_stroke(a - vec2(1.5, 1.5), 4.5, stroke);
-            p.line_segment([a + vec2(2., 2.), a + vec2(6., 6.)], stroke);
-        }
-        _ => {
-            let dir = if icon == 2 { -1. } else { 1. };
-            let q = |x: f32, y: f32| a + vec2(x * dir, y);
-            p.add(Shape::line(
-                vec![q(-4., 5.), q(-5., 1.), q(-4., -2.), q(-2., -3.), q(6., -3.)],
-                stroke,
-            ));
-            p.add(Shape::line(vec![q(2., -7.), q(6., -3.), q(2., 1.)], stroke));
-        }
-    }
-    response
 }

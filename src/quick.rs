@@ -19,8 +19,7 @@ enum Go {
     Layers,
     Grid,
     Fit,
-    Compare,
-    Analysis,
+    Section,
     Batch,
     View(usize),
 }
@@ -72,15 +71,9 @@ fn results(p: &Project, index: usize, q: &str, only: bool) -> Vec<Hit> {
             "G",
             "grid roi 해상도 자동 확장",
         ),
-        (
-            Go::Compare,
-            "단면 비교 기준 설정 · 해제",
-            "B",
-            "compare 차이",
-        ),
         (Go::Fit, "화면 맞춤", "F", "fit 초기화"),
         (Go::New, "새 마스크 그리기", "Shift M", "new mask"),
-        (Go::Analysis, "구조 분석", "", "검사 자유 단면 analysis"),
+        (Go::Section, "자유 단면", "", "자유 단면 section"),
         (Go::Batch, "일괄 편집 · 표 가져오기", "", "excel paste 엑셀"),
         (Go::View(0), "분할 보기", "1", "split"),
         (Go::View(1), "3D 보기", "2", "입체"),
@@ -177,7 +170,6 @@ fn results(p: &Project, index: usize, q: &str, only: bool) -> Vec<Hit> {
 
 impl Studio {
     pub(super) fn open_search(&mut self, only: bool) {
-        self.play = None;
         self.search = Search {
             open: true,
             steps_only: only,
@@ -203,7 +195,6 @@ impl Studio {
         self.execute(Go::Edit);
     }
     fn execute(&mut self, go: Go) {
-        self.play = None;
         match go {
             Go::Step(i) => {
                 self.jump(i);
@@ -238,7 +229,7 @@ impl Studio {
                 self.tab = 2;
                 self.reveal_layer = true;
             }
-            Go::Analysis => self.tab = 1,
+            Go::Section => self.tab = 1,
             Go::Grid => self.open_grid(),
             Go::Fit => {
                 self.cam = Camera::default();
@@ -248,23 +239,6 @@ impl Studio {
             }
             Go::Batch => self.batch.open = true,
             Go::View(n) => self.mode = n,
-            Go::Compare => {
-                if self.sequence.mode == 2 {
-                    self.sequence.mode = 0;
-                }
-                if self.reference.take().is_some() {
-                    self.message(Ok("단면 비교 해제".into()));
-                } else if let Some(w) = self.view.as_ref().filter(|_| !self.pending) {
-                    let name = self.p.steps[self.end()].name.clone();
-                    self.reference = Some((w.v.clone(), name.clone()));
-                    if self.mode == 1 {
-                        self.mode = 0;
-                    }
-                    self.message(Ok(format!("{name} 기준 고정 · 좌우 키로 비교 · B로 해제")));
-                } else {
-                    self.message(Ok("계산 완료 후 비교할 수 있습니다".into()));
-                }
-            }
         }
     }
     pub(super) fn quick_keys(&mut self, ctx: &Context) {
@@ -287,7 +261,6 @@ impl Studio {
         for (key, go) in [
             (Key::M, if mods.shift { Go::New } else { Go::Edit }),
             (Key::L, Go::Layers),
-            (Key::B, Go::Compare),
             (Key::G, Go::Grid),
             (Key::F, Go::Fit),
             (Key::Num1, Go::View(0)),

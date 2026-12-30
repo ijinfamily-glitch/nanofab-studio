@@ -1,31 +1,22 @@
 use crate::inspect::Plane;
-#[path = "analysis_tools.rs"]
-mod analysis_tools;
 #[path = "appearance.rs"]
 mod appearance;
-#[path = "experiment.rs"]
-mod experiment;
-#[path = "lab.rs"]
-mod lab;
-#[path = "library.rs"]
-mod library;
-#[path = "targets.rs"]
-mod targets;
 #[path = "viewport.rs"]
 mod viewport;
 const WARN: Color32 = Color32::from_rgb(197, 66, 30);
+#[cfg(test)]
 #[path = "apertures.rs"]
 mod apertures;
 #[path = "batch.rs"]
 mod batch;
-#[path = "calibrate.rs"]
-mod calibrate;
+#[path = "chrome.rs"]
+mod chrome;
 #[path = "composer.rs"]
 mod composer;
 #[path = "conditions.rs"]
 mod conditions;
-#[path = "design.rs"]
-mod design;
+#[path = "control.rs"]
+mod control;
 #[path = "direct.rs"]
 mod direct;
 #[path = "documents.rs"]
@@ -36,12 +27,9 @@ mod editor;
 mod focus;
 #[path = "live.rs"]
 mod live;
-#[path = "margins.rs"]
-mod margins;
 #[path = "materials.rs"]
 mod materials;
-#[path = "metrics.rs"]
-mod metrics;
+#[cfg(test)]
 #[path = "outcome.rs"]
 mod outcome;
 #[path = "probe.rs"]
@@ -52,8 +40,6 @@ mod quick;
 mod review;
 #[path = "sequence.rs"]
 mod sequence;
-#[path = "sweep.rs"]
-mod sweep;
 #[path = "tools.rs"]
 mod tools;
 #[path = "views.rs"]
@@ -62,17 +48,18 @@ use crate::{
     engine::{Engine, Volume},
     model::*,
     platform::dialog,
-    render::{self, color, Camera, Mesh, Slice},
+    render::{self, Camera, Mesh, Slice},
 };
+use chrome::{tool, Icon};
 use egui::*;
 use std::{
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
-const BLUE: Color32 = Color32::from_rgb(0, 111, 242);
+const BLUE: Color32 = Color32::from_rgb(0, 96, 204);
 const INK: Color32 = Color32::from_rgb(29, 35, 48);
-const MUTED: Color32 = Color32::from_rgb(103, 114, 134);
+const MUTED: Color32 = Color32::from_rgb(81, 96, 117);
 const LINE: Color32 = Color32::from_rgb(222, 227, 235);
 const SOFT: Color32 = Color32::from_rgb(241, 244, 249);
 const PALE: Color32 = Color32::from_rgb(226, 239, 255);
@@ -84,7 +71,7 @@ fn title(t: impl Into<String>) -> RichText {
     RichText::new(t).font(bold(15.)).color(INK)
 }
 fn sub(t: impl Into<String>) -> RichText {
-    RichText::new(t).color(MUTED).size(12.)
+    RichText::new(t).color(MUTED).size(12.5)
 }
 fn txt(
     p: &Painter,
@@ -130,20 +117,28 @@ fn segment(ui: &mut Ui, items: &[&str], selected: &mut usize, width: f32) {
     for (i, t) in items.iter().enumerate() {
         let r = Rect::from_min_size(rect.min + vec2(3. + i as f32 * width, 3.), vec2(width, 26.));
         let resp = ui
-            .interact(
-                r,
-                ui.id()
-                    .with((rect.left().to_bits(), rect.top().to_bits(), i)),
-                Sense::click(),
-            )
+            .interact(r, ui.auto_id_with(i), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if resp.clicked() {
             *selected = i
         }
         let on = i == *selected;
+        resp.widget_info(|| {
+            WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), on, *t)
+        });
         if on {
             ui.painter()
+                .rect_filled(r.translate(vec2(0., 1.)), 7, Color32::from_black_alpha(22));
+            ui.painter()
                 .rect(r, 7, WHITE, Stroke::new(1., LINE), StrokeKind::Outside);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                r,
+                7,
+                Stroke::new(1.5, chrome::ACCENT_STROKE),
+                StrokeKind::Inside,
+            );
         }
         txt(
             ui.painter(),
@@ -206,9 +201,26 @@ fn style(ctx: &Context) {
     s.spacing.button_padding = vec2(10., 5.);
     s.spacing.interact_size = vec2(30., 27.);
     s.visuals.override_text_color = Some(INK);
+    s.visuals.hyperlink_color = BLUE;
+    s.visuals.window_stroke = Stroke::new(1., LINE);
+    s.visuals.widgets.hovered.bg_stroke = Stroke::new(1., chrome::ACCENT_STROKE);
+    s.visuals.widgets.active.weak_bg_fill = PALE;
+    s.visuals.widgets.active.bg_stroke = Stroke::new(1.5, chrome::ACCENT_STROKE);
+    for widget in [
+        &mut s.visuals.widgets.inactive,
+        &mut s.visuals.widgets.hovered,
+        &mut s.visuals.widgets.active,
+        &mut s.visuals.widgets.open,
+    ] {
+        widget.corner_radius = 5.into();
+    }
     s.visuals.widgets.inactive.weak_bg_fill = SOFT;
     s.visuals.widgets.inactive.bg_fill = SOFT;
     s.visuals.widgets.inactive.bg_stroke = Stroke::new(1., LINE);
+    // Window close icons are strokes, so the text color override misses them.
+    s.visuals.widgets.inactive.fg_stroke.color = MUTED;
+    s.visuals.widgets.hovered.fg_stroke.color = Color32::from_gray(60);
+    s.visuals.widgets.active.fg_stroke.color = Color32::from_gray(60);
     s.visuals.widgets.hovered.weak_bg_fill = PALE;
     s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., LINE);
     s.visuals.selection.bg_fill = PALE;
@@ -224,15 +236,10 @@ fn style(ctx: &Context) {
 }
 type Computed = Result<Arc<Volume>, String>;
 struct Analysis {
-    targets: Vec<targets::Row>,
-    report: metrics::Report,
-    costs: Vec<Option<crate::engine::StageCost>>,
-    cache_bytes: usize,
     impact: Option<Arc<Volume>>,
     removed: Option<Arc<Volume>>,
     added: Option<Arc<Volume>>,
     effect: Option<live::Effect>,
-    outcome: outcome::Outcome,
     trace: Option<Result<usize, String>>,
 }
 type Reply = (u64, Computed, f32, Option<Computed>, Analysis);
@@ -245,7 +252,6 @@ enum Action {
 }
 type SectionKey = (Plane, bool, Vec2, Vec2, f32, [usize; 2]);
 struct Job {
-    rules: metrics::Rules,
     id: u64,
     project: Project,
     end: usize,
@@ -255,15 +261,11 @@ struct Job {
 }
 type Inbox = Arc<Mutex<Option<Job>>>;
 struct Workspace {
-    targets: Vec<targets::Row>,
-    notes: Vec<String>,
-    contact: Option<([u8; 2], crate::metrology::Area)>,
-    costs: Vec<Option<crate::engine::StageCost>>,
-    cache_bytes: usize,
     full: Option<Mesh>,
     motion_scale: f32,
     last_draw: f32,
     quad: [Option<(Slice, TextureHandle)>; 3],
+    quad_cursor: Option<[usize; 3]>,
     impact: Option<Arc<Volume>>,
     removed: Option<Arc<Volume>>,
     added: Option<Arc<Volume>>,
@@ -271,19 +273,14 @@ struct Workspace {
     v: Arc<Volume>,
     stats: [u64; MATERIAL_CAP],
     effect: Option<(bool, String)>,
-    outcome: outcome::Outcome,
     previous_top: Option<f32>,
     mesh: Option<(Slice, Mesh)>,
     frame: Option<(Camera, bool, render::Frame, TextureHandle)>,
     section: Option<(SectionKey, TextureHandle)>,
-    comparisons: [Option<(Plane, TextureHandle)>; 4],
 }
 pub struct Studio {
     layout: appearance::LayoutPrefs,
     persisted: appearance::LayoutPrefs,
-    tools: analysis_tools::Tools,
-    library: library::Library,
-    lab: lab::Lab,
     direct: direct::Direct,
     docs: documents::Documents,
     search: quick::Search,
@@ -293,20 +290,13 @@ pub struct Studio {
     grid_state: Die,
     review: review::Review,
     batch: batch::Batch,
-    design: Option<design::Panel>,
-    sweep: Option<sweep::Sweep>,
-    margins: Option<margins::Margins>,
-    cal: Option<calibrate::Overlay>,
     smooth: bool,
     sequence: sequence::Sequence,
     tab: usize,
     opacity: [u8; MATERIAL_CAP],
     ab: Option<[usize; 4]>,
-    anchor: Option<[usize; 2]>,
+    anchor: Option<tools::SectionStart>,
     reference: Option<(Arc<Volume>, String)>,
-    report: Vec<String>,
-    inspection_mask: usize,
-    target: f32,
     roi: [usize; 4],
     detail: [f32; 3],
     focus: focus::Focus,
@@ -321,7 +311,6 @@ pub struct Studio {
     view: Option<Workspace>,
     gen: u64,
     ticket: crate::runtime::Ticket,
-    monitor: crate::runtime::Monitor,
     tx: mpsc::SyncSender<()>,
     inbox: Inbox,
     last_size: Vec2,
@@ -334,7 +323,6 @@ pub struct Studio {
     slice: Slice,
     cam: Camera,
     scroll_to: bool,
-    play: Option<Instant>,
     points: Vec<[f32; 2]>,
     point_cells: [[usize; 2]; 2],
     section_zoom: f32,
@@ -350,7 +338,6 @@ pub struct Studio {
     pub limited: bool,
     pub exit: bool,
     pub capture: Option<PathBuf>,
-    help: bool,
 }
 impl Studio {
     pub fn new(ctx: &Context) -> Self {
@@ -371,7 +358,6 @@ impl Studio {
                 };
                 let start = Instant::now();
                 crate::runtime::begin(signal.clone(), job.id);
-                let targets = targets::evaluate(&mut engine, &job.project, job.end);
                 let result = engine.run(&job.project, job.end);
                 let effect = result.as_ref().ok().and_then(|v| {
                     if job.end == 0 || (!job.compare && !live::affordable(&job.project)) {
@@ -380,19 +366,6 @@ impl Studio {
                     let prev = engine.run(&job.project, job.end - 1).ok()?;
                     Some(live::Effect::measure(&job.project, job.end, prev, v))
                 });
-                let outcome = effect
-                    .as_ref()
-                    .zip(result.as_ref().ok())
-                    .map(|(e, v)| outcome::Outcome::measure(&job.project, job.end, &e.previous, v))
-                    .unwrap_or_default();
-                let report = result
-                    .as_ref()
-                    .ok()
-                    .map(|v| {
-                        job.rules
-                            .check(v, &outcome, effect.is_some() && v.ids.len() <= 1_048_576)
-                    })
-                    .unwrap_or_default();
                 let added = if job.compare && job.project.die.w * job.project.die.d <= 1_048_576 {
                     effect
                         .as_ref()
@@ -436,11 +409,6 @@ impl Studio {
                         start.elapsed().as_secs_f32() * 1000.,
                         detail,
                         Analysis {
-                            targets,
-                            report,
-                            costs: engine.costs.clone(),
-                            cache_bytes: engine.cached_bytes(),
-                            outcome,
                             effect,
                             trace,
                             impact,
@@ -455,17 +423,13 @@ impl Studio {
                 wake.request_repaint()
             }
         });
-        let mut p: Project = serde_json::from_str(include_str!("../examples/Physics-Etch.json"))
-            .expect("physics example");
+        let mut p = Project::automatic_example(4);
         let mid = p.die.d / 2;
         crate::recovery::identify(&mut p);
         let layout = appearance::LayoutPrefs::load(ctx);
         let mut a = Self {
             layout,
             persisted: layout,
-            tools: Default::default(),
-            library: library::Library::load(),
-            lab: Default::default(),
             direct: Default::default(),
             index: p.steps.len() - 1,
             review: Default::default(),
@@ -476,9 +440,6 @@ impl Studio {
             ab: None,
             anchor: None,
             reference: None,
-            report: vec![],
-            inspection_mask: 0,
-            target: p.steps[0].nm,
             roi: [0, 0, p.die.w, p.die.d],
             detail: p.die.axes(),
             focus: Default::default(),
@@ -487,10 +448,6 @@ impl Studio {
             docs: documents::Documents::load(),
             search: Default::default(),
             probe: None,
-            design: None,
-            sweep: None,
-            margins: None,
-            cal: None,
             smooth: true,
             reveal_layer: false,
             pending_cut: None,
@@ -503,7 +460,6 @@ impl Studio {
             view: None,
             gen: 0,
             ticket,
-            monitor: Default::default(),
             inbox,
             last_size: Vec2::ZERO,
             tx,
@@ -521,7 +477,6 @@ impl Studio {
             },
             cam: Camera::default(),
             scroll_to: true,
-            play: None,
             points: vec![],
             point_cells: [[0; 2]; 2],
             section_zoom: 1.,
@@ -537,7 +492,6 @@ impl Studio {
             limited: false,
             exit: false,
             capture: None,
-            help: false,
         };
         if crate::recovery::path().is_some_and(|p| p.is_file()) {
             a.message(Ok("프로젝트 메뉴에서 자동 저장본을 열 수 있습니다".into()))
@@ -546,7 +500,6 @@ impl Studio {
         a
     }
     fn run(&mut self) {
-        self.tools.invalidate();
         let old = std::mem::replace(&mut self.grid_state, self.p.die.clone());
         if old.origin != self.p.die.origin
             || old.axes() != self.p.die.axes()
@@ -560,7 +513,6 @@ impl Studio {
             self.review.dimensions_changed();
             self.focus = Default::default();
         }
-        self.report.clear();
         self.review.clear();
         if self.reference.as_ref().is_some_and(|(v, _)| {
             v.w != self.p.die.w || v.d != self.p.die.d || v.pitch != self.p.die.axes()
@@ -573,7 +525,6 @@ impl Studio {
         {
             self.ab = None;
         }
-        self.lab.cancel_run();
         self.gen += 1;
         self.ticket
             .store(self.gen, std::sync::atomic::Ordering::Relaxed);
@@ -589,19 +540,6 @@ impl Studio {
         let end = self.end();
         let trace = self.sequence.trace.take();
         *self.inbox.lock().unwrap() = Some(Job {
-            rules: metrics::Rules {
-                nets: self.review.nets.clone(),
-                electrodes: self.review.electrodes,
-                film: self.review.integrated.then_some((
-                    if self.review.material == 0 {
-                        2
-                    } else {
-                        self.review.material as u8
-                    },
-                    self.review.limit,
-                )),
-                pair: self.review.pair,
-            },
             id: self.gen,
             project: self.p.clone(),
             end,
@@ -636,7 +574,6 @@ impl Studio {
                 self.docs.opened(path, original);
             }
             Action::Load(mut p) => {
-                self.lab = Default::default();
                 self.docs.current = None;
                 self.search = Default::default();
                 self.probe = None;
@@ -664,33 +601,11 @@ impl Studio {
                     hidden: 0,
                 };
                 self.review = Default::default();
-                self.margins = None;
-                self.cal = None;
-                self.smooth = p.extra.contains_key("nativeIsolation")
-                    || p.steps.iter().any(|s| s.physics() > 0);
-                if let Some([a, b, f]) = p
-                    .extra
-                    .get("nativeIsolation")
-                    .and_then(|x| serde_json::from_value::<[u8; 3]>(x.clone()).ok())
-                    .or_else(|| (p.name == "첫 DRAM · 기본형 1T1C").then_some([5, 7, 4]))
-                    .filter(|ids| {
-                        ids.iter()
-                            .all(|&m| m > 0 && (m as usize) < p.materials.len())
-                    })
-                {
-                    self.review.electrodes = Some([a, b]);
-                    self.review.material = f as usize;
-                    self.review.integrated = true;
-                    self.review.limit = p.die.axes()[2];
-                    self.review.pair = Some([a, f]);
-                }
                 self.tab = 0;
                 self.ab = None;
                 self.anchor = None;
                 self.reference = None;
                 self.opacity = [100; MATERIAL_CAP];
-                self.inspection_mask = 0;
-                self.target = p.steps[0].nm;
                 self.backup = None;
                 self.recovered = false;
                 self.p = p;
@@ -698,11 +613,9 @@ impl Studio {
                 self.cam = Camera::default();
                 self.section_pan = Vec2::ZERO;
                 self.section_zoom = 1.;
-                self.play = None;
                 self.mask = None;
                 self.grid = false;
                 self.editor = None;
-                self.help = false;
                 self.material_dialog = None;
                 self.composer = None;
                 self.scroll_to = true;
@@ -742,23 +655,7 @@ impl Studio {
             }
             return;
         }
-        let read = || -> Result<_, String> {
-            if path.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
-                return Err("16 MiB 이하 JSON만 열 수 있습니다".into());
-            }
-            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-            let mut p: Project = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            let original = p
-                .extra
-                .get("nativeId")
-                .and_then(|v| v.as_u64())
-                .map(|_| bytes);
-            p.extra.remove("editorIndex");
-            crate::recovery::identify_file(&mut p, &path);
-            p.validate()?;
-            Ok((p, original))
-        };
-        match read() {
+        match documents::read_project(&path) {
             Ok((p, original)) => self.request(if crate::recovery::is_backup(&path) {
                 Action::Restore(p)
             } else {
@@ -823,7 +720,6 @@ impl Studio {
             self.scroll_to = true;
             self.mask = None;
             self.editor = None;
-            self.play = None;
             self.run()
         }
     }
@@ -873,11 +769,6 @@ impl Studio {
                         self.through(axis, [x, y, v.col(x, y).len().saturating_sub(1)]);
                         self.reveal_layer = true;
                     }
-                    if self.review.integrated {
-                        self.review.findings = analysis.report.findings;
-                    } else if self.review.auto {
-                        self.review.findings = crate::audit::wiring(&v, &self.review.nets);
-                    }
                     let mesh = self.view.as_ref().and_then(|old| {
                         let (s, m) = old.mesh.as_ref()?;
                         if old.part != 0
@@ -907,29 +798,12 @@ impl Studio {
                             )
                         });
                     }
-                    if let Some((xyz, axis)) = self.lab.locate.take() {
-                        self.focus_location(xyz, &v);
-                        self.through(axis, xyz);
-                    } else if let Some(xyz) =
-                        self.lab.track(self.end(), &analysis.targets, self.probe)
-                    {
-                        self.probe = Some(xyz);
-                        self.review.marker = Some(xyz);
-                        if self.slice.axis < 2 {
-                            self.slice.pos = xyz[self.slice.axis];
-                        }
-                    }
                     self.view = Some(Workspace {
-                        targets: analysis.targets,
-                        notes: analysis.report.notes,
-                        contact: analysis.report.contact,
-                        costs: analysis.costs,
-                        cache_bytes: analysis.cache_bytes,
                         full: None,
                         motion_scale: 1.,
                         last_draw: 0.,
                         quad: Default::default(),
-                        outcome: analysis.outcome,
+                        quad_cursor: None,
                         added: analysis.added,
                         part: 0,
                         impact: analysis.impact,
@@ -941,7 +815,6 @@ impl Studio {
                         mesh,
                         frame: None,
                         section: None,
-                        comparisons: Default::default(),
                     });
                     if let Some(found) = analysis.trace {
                         match found {
@@ -970,15 +843,10 @@ impl Studio {
                     self.pending_cut = None;
                     self.error = e;
                     self.view = None;
-                    self.play = None
                 }
             }
         }
         let modal = self.direct.busy()
-            || self.margins.is_some()
-            || self.cal.is_some()
-            || self.design.is_some()
-            || self.sweep.is_some()
             || self.material_dialog.is_some()
             || self.search.open
             || self.batch.open
@@ -987,7 +855,6 @@ impl Studio {
             || self.picked.is_some()
             || ctx.memory(|m| m.any_popup_open())
             || self.grid
-            || self.help
             || self.confirm.is_some();
         if !modal {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
@@ -1029,23 +896,6 @@ impl Studio {
             if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
                 self.jump(self.index + 1)
             }
-            if ctx.input(|i| i.key_pressed(Key::Space)) {
-                self.toggle_play()
-            }
-        }
-        if let Some(since) = self.play {
-            if !modal
-                && !self.pending
-                && since.elapsed().as_millis() >= [520, 1000, 190][self.tools.speed]
-            {
-                if self.index + 1 == self.p.steps.len() {
-                    self.play = None
-                } else {
-                    self.jump(self.index + 1);
-                    self.play = Some(Instant::now())
-                }
-            }
-            ctx.request_repaint_after(Duration::from_millis(40))
         }
         self.footer(ctx);
         self.timeline(ctx);
@@ -1053,31 +903,12 @@ impl Studio {
         CentralPanel::default()
             .frame(egui::Frame::NONE.fill(WHITE))
             .show(ctx, |ui| self.center(ui));
-        if self.lab.open
-            && before.0 == self.p
-            && before.1 == self.index
-            && self.mask.is_none()
-            && self.composer.is_none()
-            && self.design.is_none()
-        {
-            self.lab_window(ctx);
-        }
         self.picked_dialog(ctx);
-        self.design_dialog(ctx);
-        self.sweep_dialog(ctx);
-        self.margin_dialog(ctx);
-        self.cal_dialog(ctx);
         self.batch_dialog(ctx);
         self.direct_dialog(ctx);
-        self.comparisons(ctx);
         self.focus_window(ctx);
         if let Some(d) = &mut self.material_dialog {
-            if d.show(
-                ctx,
-                &mut self.p.materials,
-                &mut self.p.steps[self.index],
-                &mut self.library,
-            ) {
+            if d.show(ctx, &mut self.p.materials, &mut self.p.steps[self.index]) {
                 self.material_dialog = None;
             }
         } else if self.search.open {
@@ -1113,7 +944,6 @@ impl Studio {
                 self.last_edit = now;
                 self.backup = Some(now);
                 self.redo.clear();
-                self.play = None;
             }
             self.run();
             ctx.request_repaint()
@@ -1136,7 +966,6 @@ impl Studio {
             && (self.slice.axis != old_slice.axis || self.slice.pos != old_slice.pos)
         {
             self.points.clear();
-            self.report.clear();
             ctx.request_repaint()
         }
         if self.pending {
@@ -1163,7 +992,7 @@ impl Studio {
     }
     fn header(&mut self, ctx: &Context) {
         TopBottomPanel::top("header")
-            .exact_height(66.)
+            .exact_height(58.)
             .frame(
                 Frame::NONE
                     .fill(WHITE)
@@ -1172,12 +1001,13 @@ impl Studio {
             .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let compact = ctx.screen_rect().width() < 1190.;
+                    let compact = ctx.screen_rect().width() < 1220.;
+                    ui.spacing_mut().item_spacing.x = 6.;
                     if compact {
                         ui.spacing_mut().button_padding.x = 6.;
                         ui.spacing_mut().item_spacing.x = 5.;
                     }
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(r, 10, BLUE);
                     for j in (0..3).rev() {
@@ -1189,17 +1019,23 @@ impl Studio {
                                 c + vec2(12., 0.),
                                 c + vec2(0., 6.),
                             ],
-                            WHITE.gamma_multiply(1. - 0.26 * j as f32),
+                            [
+                                Color32::from_rgb(248, 252, 255),
+                                Color32::from_rgb(159, 210, 255),
+                                Color32::from_rgb(89, 163, 244),
+                            ][j],
                             Stroke::NONE,
                         ));
                     }
                     if !compact {
-                        ui.label(RichText::new("NanoFab").font(bold(19.)));
+                        ui.label(RichText::new("NanoFab").font(bold(17.)));
                     }
-                    ui.add_space(6.);
-                    ui.menu_button("프로젝트", |ui| {
-                        ui.checkbox(&mut self.layout.dark, "다크 모드");
-                        ui.checkbox(&mut self.layout.focus, "양쪽 패널 숨기기    F11");
+                    ui.add_space(3.);
+                    ui.menu_button(RichText::new("프로젝트").font(bold(13.)), |ui| {
+                        if ui.button("새 프로젝트").clicked() {
+                            ui.close_menu();
+                            self.request(Action::Load(Project::automatic_example(4)));
+                        }
                         ui.separator();
                         if ui.button("열기    Ctrl+O").clicked() {
                             ui.close_menu();
@@ -1214,6 +1050,16 @@ impl Studio {
                         if ui.button("다른 이름으로 저장    Ctrl+Shift+S").clicked() {
                             ui.close_menu();
                             self.save_as(true);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.pending && self.error.is_empty(),
+                                Button::new("화면 PNG 저장"),
+                            )
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.capture = dialog(Some("NanoFab.png"), "png")
                         }
                         if ui.button("재료 추가 · 관리").clicked() {
                             ui.close_menu();
@@ -1259,13 +1105,6 @@ impl Studio {
                             }
                         }
                         ui.separator();
-                        if ui.button("콘택트 · 목표 검사와 DOE").clicked() {
-                            ui.close_menu();
-                            self.request(Action::Load(
-                                serde_json::from_str(include_str!("../examples/Target-DOE.json"))
-                                    .unwrap(),
-                            ));
-                        }
                         ui.menu_button("물리 공정 · DRAM · NAND", |ui| {
                             for (name, source) in [
                                 (
@@ -1311,66 +1150,30 @@ impl Studio {
                                 }
                             }
                         });
-                        ui.menu_button("예제 및 새 설계", |ui| {
+                        ui.menu_button("공정 예제", |ui| {
                             for (i, name) in EXAMPLES.iter().enumerate() {
+                                if i == 4 {
+                                    continue;
+                                }
                                 if ui.button(*name).clicked() {
                                     ui.close_menu();
                                     self.request(Action::Load(Project::automatic_example(i)))
                                 }
                             }
                         });
+                        ui.separator();
+                        ui.checkbox(&mut self.layout.dark, "다크 모드");
+                        ui.checkbox(&mut self.layout.focus, "양쪽 패널 숨기기    F11");
                     });
-                    if appearance::tool_button(ui, "격자", 0).clicked() {
+                    ui.add(Separator::default().vertical().spacing(9.).shrink(13.));
+                    if tool(ui, Icon::Grid, "격자", true)
+                        .on_hover_text("격자와 계산 범위  (G)")
+                        .clicked()
+                    {
                         self.open_grid()
                     }
-                    if appearance::tool_button(
-                        ui,
-                        if compact {
-                            "검색"
-                        } else {
-                            "검색    Ctrl K"
-                        },
-                        1,
-                    )
-                    .on_hover_text("Ctrl+K 빠른 실행 · Ctrl+F 단계 찾기")
-                    .clicked()
-                    {
-                        self.open_search(false);
-                    }
-                    if button(ui, if compact { "설계" } else { "설계 도구" }, false)
-                        .on_hover_text("목표 탐색 · 변수 연동 · 이상 추적 · 공정 묶음")
-                        .clicked()
-                    {
-                        self.design = Some(design::Panel::new(&self.p, self.index, self.probe));
-                    }
-                    let fails = self
-                        .view
-                        .as_ref()
-                        .filter(|_| !self.pending)
-                        .map_or(0, |ws| ws.targets.iter().filter(|g| !g.pass()).count());
-                    let lab = if fails > 0 {
-                        format!("검증 {fails}")
-                    } else {
-                        "검증".into()
-                    };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(lab).font(bold(13.)).color(if fails > 0 {
-                                WARN
-                            } else {
-                                BLUE
-                            }))
-                            .fill(PALE)
-                            .corner_radius(8),
-                        )
-                        .on_hover_text("설계 목표 · 공정 이력 · 정밀 계산 · 형상 분석 · 3D 도구 · DOE · 성능 분석")
-                        .clicked()
-                    {
-                        self.lab.open = !self.lab.open;
-                        self.play = None;
-                    }
                     if has_mask(&self.p.steps[self.index].op) {
-                        if button(ui, "마스크 편집", true)
+                        if button(ui, "마스크 편집", false)
                             .on_hover_text("M · 현재 단계의 마스크 편집 또는 새로 그리기")
                             .clicked()
                         {
@@ -1378,11 +1181,10 @@ impl Studio {
                         }
                     } else {
                         ui.scope(|ui| {
-                            ui.visuals_mut().widgets.inactive.weak_bg_fill = PALE;
+                            ui.visuals_mut().widgets.inactive.weak_bg_fill = SOFT;
                             ui.menu_button(
-                                RichText::new("마스크 편집").font(bold(13.)).color(BLUE),
+                                RichText::new("마스크 편집").font(bold(13.)).color(INK),
                                 |ui| {
-                                    self.play = None;
                                     ui.label(sub("편집할 공정 선택"));
                                     ScrollArea::vertical().max_height(320.).show(ui, |ui| {
                                         for i in (1..self.p.steps.len()).rev() {
@@ -1418,7 +1220,7 @@ impl Studio {
                         });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, "저장", true)
+                        if button(ui, "저장", self.dirty())
                             .on_hover_text(self.docs.current.as_ref().map_or_else(
                                 || "Ctrl+S · 저장 위치 선택".to_owned(),
                                 |(path, _)| {
@@ -1432,46 +1234,38 @@ impl Studio {
                         {
                             self.save();
                         }
-                        if ui
-                            .add_enabled(
-                                !self.pending && self.error.is_empty(),
-                                Button::new("PNG").corner_radius(8),
-                            )
-                            .on_hover_text("현재 화면 내보내기")
-                            .clicked()
-                        {
-                            self.capture = dialog(Some("NanoFab.png"), "png")
-                        }
-                        if button(ui, "?", false).clicked() {
-                            self.help = true
-                        }
+                        ui.add_space(3.);
                         ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                            if appearance::tool_button(ui, "다시", 3)
-                                .on_hover_text("다시 실행")
+                            if tool(ui, Icon::Redo, "다시 실행", false)
+                                .on_hover_text("다시 실행  (Ctrl+Shift+Z)")
                                 .clicked()
                             {
                                 self.history(true)
                             }
                         });
                         ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                            if appearance::tool_button(ui, "취소", 2)
-                                .on_hover_text("실행 취소")
+                            if tool(ui, Icon::Undo, "실행 취소", false)
+                                .on_hover_text("실행 취소  (Ctrl+Z)")
                                 .clicked()
                             {
                                 self.history(false)
                             }
                         });
-                        if button(
-                            ui,
-                            if self.layout.focus {
-                                "패널"
-                            } else {
-                                "확대"
-                            },
-                            false,
-                        )
-                        .on_hover_text("F11 · 양쪽 패널 표시 전환")
-                        .clicked()
+                        ui.add(Separator::default().vertical().spacing(8.).shrink(13.));
+                        if tool(ui, Icon::Search, "검색", !compact)
+                            .on_hover_text("검색  (Ctrl+K)    단계 찾기  (Ctrl+F)")
+                            .clicked()
+                        {
+                            self.open_search(false);
+                        }
+                        let panel = if self.layout.focus {
+                            "패널 표시"
+                        } else {
+                            "패널 숨기기"
+                        };
+                        if tool(ui, Icon::Panels, panel, false)
+                            .on_hover_text(format!("{panel}  (F11)"))
+                            .clicked()
                         {
                             self.layout.focus = !self.layout.focus;
                         }
@@ -1480,8 +1274,14 @@ impl Studio {
                             vec2(available, 38.),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                let each = ((available - 10.) / 4.).clamp(38., 52.);
-                                ui.add_space(((available - each * 4. - 6.) * 0.5).max(0.));
+                                let each = ((available - 10.) / 4.).clamp(38., 60.);
+                                let offset = ctx.screen_rect().center().x
+                                    - ui.cursor().left()
+                                    - each * 2.
+                                    - 3.;
+                                ui.add_space(
+                                    offset.clamp(0., (available - each * 4. - 6.).max(0.)),
+                                );
                                 segment(ui, &["분할", "3D", "단면", "4분할"], &mut self.mode, each)
                             },
                         );
@@ -1490,8 +1290,6 @@ impl Studio {
             });
     }
     fn footer(&mut self, ctx: &Context) {
-        self.monitor.refresh();
-        ctx.request_repaint_after(Duration::from_secs(1));
         TopBottomPanel::bottom("status")
             .exact_height(33.)
             .frame(
@@ -1515,12 +1313,13 @@ impl Studio {
                         },
                     );
                     ui.label(sub(if self.pending {
-                        "계산 중".into()
+                        "계산 중".to_owned()
                     } else if self.error.is_empty() {
-                        format!("공정 계산 {:.1} ms", self.ms)
+                        "계산 완료".to_owned()
                     } else {
                         "계산 중단".into()
-                    }));
+                    }))
+                    .on_hover_text(format!("계산 시간 {:.1} ms", self.ms));
                     if self.pending && ui.small_button("중단").clicked() {
                         self.ticket
                             .store(self.gen + 1, std::sync::atomic::Ordering::Relaxed);
@@ -1528,7 +1327,6 @@ impl Studio {
                         self.pending = false;
                         self.pending_cut = None;
                         self.error = "취소됨".into();
-                        self.play = None;
                         self.view = None;
                     }
                     if !self.pending
@@ -1537,70 +1335,48 @@ impl Studio {
                     {
                         self.run();
                     }
-                    ui.label(sub(&self.monitor.label))
-                        .on_hover_text("앱 CPU 사용률 · 1코어 100% / 실제 상주 메모리");
+                    if !self.limited {
+                        ui.label(sub("메모리 제한 미적용"));
+                    }
                     let d = &self.p.die;
                     ui.label(sub(format!(
-                        "   {} 스레드 · {}     /     {} nm 격자     /     {} {} × {} nm",
-                        rayon::current_num_threads(),
-                        if self.limited {
-                            "16 GB 제한"
-                        } else {
-                            "OS 제한 미적용"
-                        },
+                        "    격자 {} nm     ·     {} {} × {} nm",
                         d.label(),
-                        if d.auto { "자동" } else { "고정" },
+                        if d.auto {
+                            "자동 영역"
+                        } else {
+                            "고정 영역"
+                        },
                         d.w as f32 * d.axes()[0],
                         d.d as f32 * d.axes()[1]
                     )));
                     if let Some(v) = &self.view {
                         ui.label(sub(format!(
-                            "   /     높이 {} nm     /     구조 {:.2} MiB",
-                            (v.v.height() * crate::grid::ticks(v.v.unit)) as f32 / 10.,
-                            v.v.bytes() as f32 / 1048576.
-                        )))
-                        .on_hover_text(
-                            "현재 압축 구조의 배열 용량입니다. 렌더링, 캐시, 작업 공간 제외",
-                        );
+                            "   ·     높이 {} nm",
+                            v.v.coordinate(2, v.v.height())
+                        )));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(sub(if self.dirty() {
-                            "수정됨"
+                            "저장되지 않은 변경 사항"
                         } else if ctx.screen_rect().width() < 1200. {
-                            "2.0"
+                            env!("CARGO_PKG_VERSION")
                         } else {
-                            "NanoFab Studio    2.0"
+                            concat!("NanoFab Studio    ", env!("CARGO_PKG_VERSION"))
                         }));
                     });
                 });
             });
     }
-    fn toggle_play(&mut self) {
-        if self.play.is_some() {
-            self.play = None
-        } else {
-            if self.sequence.mode == 1 {
-                self.sequence.mode = 0;
-            }
-            if self.index + 1 == self.p.steps.len() {
-                self.jump(0)
-            }
-            self.play = Some(Instant::now())
-        }
-    }
     fn timeline(&mut self, ctx: &Context) {
-        let width = if ctx.screen_rect().width() < 1220. {
-            211.
-        } else {
-            249.
-        };
+        let width = (ctx.screen_rect().width() * 0.175).clamp(214., 256.);
         SidePanel::left("timeline")
             .exact_width(width)
             .resizable(false)
             .frame(
                 Frame::NONE
                     .fill(Color32::from_rgb(249, 250, 252))
-                    .inner_margin(Margin::symmetric(12, 14)),
+                    .inner_margin(Margin::symmetric(12, 13)),
             )
             .show_separator_line(true)
             .show_animated(ctx, !self.layout.focus, |ui| {
@@ -1612,25 +1388,13 @@ impl Studio {
                         .char_limit(50),
                 );
                 ui.horizontal(|ui| {
-                    ui.label(sub(format!(
-                        "공정 순서    {} / {}",
-                        self.index + 1,
-                        self.p.steps.len()
-                    )));
+                    ui.label(RichText::new("공정 순서").font(bold(13.)).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(
-                            ui,
-                            if self.play.is_some() {
-                                "정지"
-                            } else {
-                                "재생"
-                            },
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.toggle_play()
-                        }
+                        ui.label(sub(format!(
+                            "{} / {} 단계",
+                            self.index + 1,
+                            self.p.steps.len()
+                        )));
                     });
                 });
                 self.sequence_bar(ui);
@@ -1693,7 +1457,7 @@ impl Studio {
                                 }
                             }
                             let (r, resp) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 50.),
+                                vec2(ui.available_width(), 54.),
                                 if i == 0 {
                                     Sense::click()
                                 } else {
@@ -1757,11 +1521,16 @@ impl Studio {
                                 self.scroll_to = false
                             }
                             let p = ui.painter();
-                            if self.batch.selected.contains(&i) {
-                                p.rect_filled(r, 10, PALE);
+                            if on || resp.hovered() || self.batch.selected.contains(&i) {
+                                p.rect_filled(r, 10, if on { PALE } else { SOFT });
                             }
-                            if on || resp.hovered() {
-                                p.rect_filled(r, 10, if on { BLUE } else { SOFT });
+                            if self.batch.selected.contains(&i) {
+                                p.rect_stroke(
+                                    r,
+                                    10,
+                                    Stroke::new(1.3, chrome::ACCENT_STROKE),
+                                    StrokeKind::Inside,
+                                );
                             }
                             if let Some(why) =
                                 batch::dependency(&self.p.steps[self.index], s, self.index, i)
@@ -1778,25 +1547,25 @@ impl Studio {
                             }
                             let a = r.left_center();
                             let fg = if on {
-                                WHITE
+                                BLUE
                             } else if later {
                                 MUTED
                             } else {
                                 INK
                             };
-                            let dim = if on {
-                                Color32::from_rgb(204, 229, 255)
-                            } else {
-                                MUTED
-                            };
+                            let dim = MUTED;
+                            let badge = a + vec2(20., 0.);
+                            if on {
+                                p.circle_filled(badge, 13., BLUE);
+                            }
                             txt(
                                 p,
-                                a + vec2(20., 0.),
+                                badge,
                                 Align2::CENTER_CENTER,
                                 format!("{:02}", i + 1),
-                                11.,
+                                11.5,
                                 true,
-                                dim,
+                                if on { WHITE } else { MUTED },
                             );
                             p.rect_filled(
                                 Rect::from_center_size(a + vec2(41., 0.), vec2(5., 27.)),
@@ -1804,19 +1573,9 @@ impl Studio {
                                 self.p.materials.color(s.mat),
                             );
                             let mut clip = r.shrink(4.);
-                            if on || resp.hovered() {
+                            if resp.hovered() {
                                 clip.max.x = plus.left() - 2.;
-                                p.rect_filled(
-                                    plus,
-                                    8,
-                                    if over_plus {
-                                        WHITE
-                                    } else if on {
-                                        Color32::from_white_alpha(40)
-                                    } else {
-                                        PALE
-                                    },
-                                );
+                                p.rect_filled(plus, 8, if over_plus { BLUE } else { WHITE });
                                 txt(
                                     p,
                                     plus.center(),
@@ -1824,7 +1583,7 @@ impl Studio {
                                     "+",
                                     18.,
                                     true,
-                                    if on && !over_plus { WHITE } else { BLUE },
+                                    if over_plus { WHITE } else { BLUE },
                                 );
                                 if over_plus {
                                     resp.clone()
@@ -1832,14 +1591,13 @@ impl Studio {
                                         .on_hover_text("다음에 공정 추가");
                                 }
                             }
-                            let textp = p.with_clip_rect(p.clip_rect().intersect(clip));
-                            txt(
-                                &textp,
-                                a + vec2(54., -9.),
-                                Align2::LEFT_CENTER,
-                                s.name.clone(),
-                                13.,
-                                true,
+                            let x = a.x + 52.;
+                            let short = chrome::fitted_line(
+                                p,
+                                pos2(x, a.y - 10.),
+                                &s.name,
+                                clip.right() - x,
+                                bold(13.5),
                                 fg,
                             );
                             let suffix = if s.op == "stack" && !s.off {
@@ -1875,19 +1633,20 @@ impl Studio {
                             } else {
                                 label(&s.op).into()
                             };
-                            txt(
-                                &textp,
-                                a + vec2(54., 10.),
-                                Align2::LEFT_CENTER,
-                                format!(
-                                    "{}   ·   {}",
-                                    self.p.materials.name(s.mat as usize),
-                                    suffix
-                                ),
-                                11.5,
-                                false,
+                            let detail =
+                                format!("{}  ·  {}", self.p.materials.name(s.mat as usize), suffix);
+                            let clipped = chrome::fitted_line(
+                                p,
+                                pos2(x, a.y + 10.),
+                                &detail,
+                                clip.right() - x,
+                                FontId::proportional(12.),
                                 dim,
                             );
+                            if (clipped || short) && !over_plus {
+                                resp.clone()
+                                    .on_hover_text(format!("{}\n{}", s.name, detail));
+                            }
                             if let Some(source) = resp.dnd_hover_payload::<sequence::Drag>() {
                                 let before = i > 0
                                     && ui.input(|input| {
@@ -1896,14 +1655,6 @@ impl Studio {
                                             .hover_pos()
                                             .is_some_and(|pos| pos.y < r.center().y)
                                     });
-                                self.tools.drag_preview(
-                                    ui,
-                                    &self.p,
-                                    &self.batch.selected,
-                                    self.gen,
-                                    source.0,
-                                    if before { i } else { i + 1 },
-                                );
                                 let y = if before { r.top() } else { r.bottom() };
                                 let p = ui.painter();
                                 p.line_segment(
@@ -1929,7 +1680,6 @@ impl Studio {
                         }
                     });
                 if let Some((i, choice)) = action {
-                    self.play = None;
                     match choice {
                         RowAction::Select => self.batch_click(i, ui.input(|i| i.modifiers)),
                         RowAction::Add => self.open_composer(i),
@@ -1948,10 +1698,11 @@ impl Studio {
                 if ui
                     .add_sized(
                         [ui.available_width(), 30.],
-                        Button::new(format!(
-                            "일괄 편집 · 표 편집  {}",
-                            self.batch.selected.len()
-                        ))
+                        Button::new(if self.batch.selected.is_empty() {
+                            "공정 표 편집".to_owned()
+                        } else {
+                            format!("선택한 {}단계 일괄 편집", self.batch.selected.len())
+                        })
                         .corner_radius(8),
                     )
                     .clicked()
@@ -1961,14 +1712,12 @@ impl Studio {
                 if ui
                     .add_sized(
                         [ui.available_width(), 36.],
-                        Button::new(
-                            RichText::new("+  공정 추가     A")
-                                .color(BLUE)
-                                .font(bold(13.)),
-                        )
-                        .fill(PALE)
-                        .corner_radius(9),
+                        Button::new(RichText::new("+  공정 추가").color(WHITE).font(bold(13.)))
+                            .fill(BLUE)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(9),
                     )
+                    .on_hover_text("선택한 단계 다음에 공정 추가  (A)")
                     .clicked()
                 {
                     self.open_composer(self.index)
@@ -1976,28 +1725,21 @@ impl Studio {
             });
     }
     fn inspector(&mut self, ctx: &Context) {
-        let mut goto = None;
-        let mut hole = None;
-        let mut export_holes = false;
-        let width = if ctx.screen_rect().width() < 1220. {
-            240.
-        } else {
-            276.
-        };
+        let width = (ctx.screen_rect().width() * 0.21).clamp(246., 294.);
         SidePanel::right("inspect")
             .exact_width(width)
             .resizable(false)
             .frame(
                 Frame::NONE
                     .fill(WHITE)
-                    .inner_margin(Margin::symmetric(17, 15)),
+                    .inner_margin(Margin::symmetric(14, 13)),
             )
             .show_separator_line(true)
             .show_animated(ctx, !self.layout.focus, |ui| {
                 let width = (ui.available_width() - 6.) / 3.;
                 segment(
                     ui,
-                    &["공정 설정", "구조 분석", "층 정보"],
+                    &["공정 설정", "자유 단면", "층 정보"],
                     &mut self.tab,
                     width,
                 );
@@ -2011,7 +1753,12 @@ impl Studio {
                         .show(ui, |ui| self.analysis(ui));
                     return;
                 }
-                self.quick_condition(ui);
+                // Only pin an editor once its controls have scrolled away.
+                let pin = ui.make_persistent_id(("pin-amount", self.index));
+                let pinned = ui.data(|d| d.get_temp::<bool>(pin)).unwrap_or(false);
+                if pinned {
+                    self.quick_condition(ui);
+                }
                 panel_scroll(ui);
                 ScrollArea::vertical()
                     .id_salt(("step-body", self.index))
@@ -2025,7 +1772,11 @@ impl Studio {
                         let mut copy_mask = None;
                         let s = &mut self.p.steps[idx];
                         ui.horizontal(|ui| {
-                            ui.label(sub(format!("단계 {:02}", idx + 1)));
+                            ui.label(
+                                RichText::new(format!("{:02}단계", idx + 1))
+                                    .font(bold(13.))
+                                    .color(MUTED),
+                            );
                             if ui
                                 .link("+ 재료")
                                 .on_hover_text("프로젝트 재료 추가 · 이름, 색상과 분류 관리")
@@ -2038,11 +1789,9 @@ impl Studio {
                                 if idx > 0 {
                                     let mut active = !s.off;
                                     if ui
-                                        .toggle_value(
-                                            &mut active,
-                                            if s.off { "꺼짐" } else { "활성" },
-                                        )
-                                        .clicked()
+                                        .checkbox(&mut active, "사용")
+                                        .on_hover_text("이 단계를 계산에 포함")
+                                        .changed()
                                     {
                                         s.off = !active
                                     }
@@ -2052,6 +1801,7 @@ impl Studio {
                         ui.add(
                             TextEdit::singleline(&mut s.name)
                                 .font(bold(14.))
+                                .hint_text("공정 이름")
                                 .desired_width(w)
                                 .char_limit(50)
                                 .margin(Margin::symmetric(9, 6)),
@@ -2065,14 +1815,13 @@ impl Studio {
                             .filter(|_| at_step)
                             .and_then(|v| v.previous_top);
                         conditions::basic(ui, &self.p.materials, s, u, top);
+                        let hidden = ui.cursor().top() < ui.clip_rect().top();
+                        if pinned != hidden {
+                            ui.data_mut(|d| d.insert_temp(pin, hidden));
+                            ui.ctx().request_repaint();
+                        }
                         if idx > 0 && !s.off {
                             batch::scrub(ui, s, u);
-                        }
-                        if !s.off
-                            && (has_nm(&s.op) || s.op == "multi")
-                            && ui.small_button("세 조건 비교  ·  A / B / C").clicked()
-                        {
-                            self.sweep = Some(sweep::Sweep::new(s, idx, self.slice, u));
                         }
                         if at_step {
                             if let Some((changed, label)) = self
@@ -2096,77 +1845,12 @@ impl Studio {
                             }
                         }
                         if let Some(work) = self.view.as_ref().filter(|_| at_step) {
-                            if s.physics() > 0 && !work.v.physics_note.is_empty() {
+                            if !work.v.physics_note.is_empty() {
                                 ui.label(sub(&work.v.physics_note));
-                            }
-                            let report = &work.outcome;
-                            if matches!(s.op.as_str(), "etch" | "multi" | "hole") {
-                                if work.effect.is_none() || work.v.ids.len() > 1_048_576 {
-                                    ui.label(sub(
-                                        "자동 검사 범위 초과 · 관심 영역을 잘라 검사하세요.",
-                                    ));
-                                } else if s.op == "multi" && !s.params.contains_key("stopMat") {
-                                    ui.label(sub(
-                                        "정지층을 선택하면 개구별 도달률을 확인할 수 있습니다.",
-                                    ));
-                                }
-                            }
-                            if !report.text.is_empty() {
-                                ui.label(sub(&report.text).color(if report.site.is_some() {
-                                    Color32::from_rgb(172, 83, 0)
-                                } else {
-                                    BLUE
-                                }));
-                            }
-                            if let Some(site) = report.site {
-                                if ui.small_button("첫 위치 단면 보기").clicked() {
-                                    goto = Some(site);
-                                }
-                            }
-                            hole = report.apertures.panel(
-                                ui,
-                                &work.v,
-                                self.review.marker,
-                                &mut export_holes,
-                            );
-                            if !report.openings.is_empty() {
-                                ui.collapsing(
-                                    format!("개구 {}개 · 측방 거리", report.openings.len()),
-                                    |ui| {
-                                        ui.label(sub("가장 가까운 개구 기준 XY 격자 거리"));
-                                        ScrollArea::vertical().max_height(120.).show_rows(
-                                            ui,
-                                            22.,
-                                            report.openings.len(),
-                                            |ui, range| {
-                                                for j in range {
-                                                    let (i, dist) = report.openings[j];
-                                                    if ui
-                                                        .link(format!(
-                                                            "개구 {}   {} nm",
-                                                            j + 1,
-                                                            dist as f32 / 10.
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        let (x, y) = (i % work.v.w, i / work.v.w);
-                                                        goto = Some([
-                                                            x,
-                                                            y,
-                                                            work.v
-                                                                .col(x, y)
-                                                                .len()
-                                                                .saturating_sub(1),
-                                                        ]);
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    },
-                                );
                             }
                         }
                         if has_mask(&s.op) {
+                            ui.separator();
                             conditions::mask_picker(
                                 ui,
                                 s,
@@ -2399,27 +2083,6 @@ impl Studio {
                         }
                     });
             });
-        if let Some(site) = goto {
-            self.through(1, site);
-        }
-        if let Some(site) = hole {
-            self.through(1, site);
-            self.tab = 0;
-        }
-        if export_holes {
-            if let (Some(work), Some(path)) = (&self.view, dialog(Some("openings.csv"), "csv")) {
-                let result = std::fs::File::create(path).and_then(|file| {
-                    work.outcome
-                        .apertures
-                        .write(&work.v, &mut std::io::BufWriter::new(file))
-                });
-                self.message(
-                    result
-                        .map(|_| "개구별 검사 CSV 저장 완료".into())
-                        .map_err(|e| e.to_string()),
-                );
-            }
-        }
     }
     fn center(&mut self, ui: &mut Ui) {
         if !self.error.is_empty() {
@@ -2585,34 +2248,6 @@ impl Studio {
                                 self.slice_controls(ui, &ws.v);
                             }
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(!self.pending, Button::new("CSV").corner_radius(8))
-                                .clicked()
-                            {
-                                self.export(&ws.v)
-                            }
-                            if ui.available_width() > 51.
-                                && ui
-                                    .add_enabled(
-                                        !self.pending,
-                                        Button::new("비교")
-                                            .selected(self.reference.is_some())
-                                            .corner_radius(8),
-                                    )
-                                    .on_hover_text("B · 현재 단계 고정 또는 비교 종료")
-                                    .clicked()
-                            {
-                                if self.sequence.mode == 2 {
-                                    self.sequence.mode = 0;
-                                }
-                                self.reference = if self.reference.is_some() {
-                                    None
-                                } else {
-                                    Some((ws.v.clone(), self.p.steps[self.end()].name.clone()))
-                                };
-                            }
-                        });
                     },
                 );
                 let mut top = toolbar.bottom();
@@ -2898,7 +2533,6 @@ impl Studio {
             r.min + vec2(a[0] / frame.w as f32, a[1] / frame.h as f32) * r.size()
         };
         if ws.part == 0 {
-            self.tools.overlay(self.gen, &p, project);
             let dims = self.slice.dims(&ws.v);
             let zscale = (project([0, 0, 1]).y - project([0, 0, 0]).y).abs();
             self.edit_boundary(ui, &resp, &ws.v, zscale, |pos| {
@@ -2907,14 +2541,6 @@ impl Studio {
                     std::array::from_fn(|k| (xyz[k].floor() as usize).min(dims[k] - 1))
                 })
             });
-        }
-        for f in self.review.findings.iter().filter(|f| f.bad) {
-            p.circle(
-                project(f.xyz),
-                4.,
-                Color32::from_rgb(231, 55, 72),
-                Stroke::new(1., WHITE),
-            );
         }
         if let Some(xyz) = self.review.marker {
             let q = project(xyz);
@@ -2981,28 +2607,17 @@ impl Studio {
                 });
                 if resp.secondary_clicked() && !self.pending && m != 0 && m != 14 {
                     self.picked = Some((xyz, m));
-                    self.play = None;
                 }
-                if resp.clicked() && !self.pending && ui.input(|i| i.modifiers.shift) {
-                    self.play = None;
-                    self.sequence.trace = Some(xyz);
-                    self.probe = Some(xyz);
-                    self.review.marker = Some(xyz);
-                } else if resp.clicked()
-                    && !self.pending
-                    && (self.ab.is_none() || self.tab == 2 || ui.input(|i| i.modifiers.alt))
-                {
-                    if self.tab == 2 || ui.input(|i| i.modifiers.alt) {
+                if resp.clicked() && !self.pending {
+                    // Probing a surface must not move or replace the user's cut.
+                    if ui.input(|i| i.modifiers.shift) {
+                        self.sequence.trace = Some(xyz);
+                    } else if self.tab == 2 || ui.input(|i| i.modifiers.alt) {
                         self.tab = 2;
                         self.reveal_layer = true;
-                        if self.ab.is_some() {
-                            self.set_line(None);
-                            self.slice.axis = 1;
-                        }
                     }
                     self.probe = Some(xyz);
                     self.review.marker = Some(xyz);
-                    self.slice.pos = xyz[self.slice.axis]
                 }
                 let [x, y, z] = ws.v.position_nm(xyz);
                 txt(
@@ -3048,12 +2663,10 @@ impl Studio {
             self.section_zoom = 1.;
             self.section_pan = Vec2::ZERO;
             self.points.clear();
-            self.report.clear()
         }
         let cleared = resp.secondary_clicked() && !self.points.is_empty();
         if resp.secondary_clicked() {
             self.points.clear();
-            self.report.clear()
         }
         if !self.direct.dragging(ui) {
             self.section_pan += resp.drag_delta();
@@ -3203,7 +2816,6 @@ impl Studio {
             let (m, width, height) = s.span(v, x, y);
             if resp.secondary_clicked() && !cleared && !self.pending && m != 0 && m != 14 {
                 self.picked = Some((s.xyz(x, y), m));
-                self.play = None;
             }
             text = format!(
                 "{}{}   ·   가로 {:.2} nm    세로 {:.2} nm    ·    원본 기준",
@@ -3251,7 +2863,6 @@ impl Studio {
                 let xyz = s.xyz(x, y);
                 self.probe = Some(xyz);
                 if ui.input(|i| i.modifiers.shift) && m != 0 {
-                    self.play = None;
                     self.sequence.trace = Some(xyz);
                 } else if self.tab == 2 || ui.input(|i| i.modifiers.alt) {
                     self.tab = 2;
@@ -3263,7 +2874,6 @@ impl Studio {
                     if self.points.len() == 2 {
                         self.points.clear()
                     }
-                    self.report.clear();
                     self.review.marker = Some(xyz);
                     ui.ctx().request_repaint();
                     self.point_cells[self.points.len()] = [x, y];
@@ -3356,34 +2966,6 @@ impl Studio {
             if self.points.is_empty() { MUTED } else { BLUE },
         )
     }
-    fn export(&mut self, v: &Volume) {
-        let Some(path) = dialog(Some("section.csv"), "csv") else {
-            return;
-        };
-        let plane = Plane {
-            s: self.slice,
-            ab: self.ab,
-        };
-        let (nx, ny) = plane.size(v);
-        use std::io::Write;
-        let result = || -> std::io::Result<()> {
-            let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-            writeln!(f, "\u{feff}X_nm,Y_nm,Z_nm,material")?;
-            for y in 0..ny {
-                for x in 0..nx {
-                    let [px, py, pz] = v.position_nm(plane.xyz(x, y));
-                    let m = plane.raw(v, x, y);
-                    writeln!(f, "{},{},{},{}", px, py, pz, v.materials.name(m as usize))?
-                }
-            }
-            f.flush()
-        };
-        self.message(
-            result()
-                .map(|_| "원본 단면 CSV 저장 완료".into())
-                .map_err(|e| e.to_string()),
-        )
-    }
     fn dialogs(&mut self, ctx: &Context) {
         if self.confirm.is_some() {
             Modal::new("confirm".into()).show(ctx, |ui| {
@@ -3416,7 +2998,6 @@ impl Studio {
             }
         }
         if let Some(i) = self.mask {
-            self.play = None;
             let ed = self
                 .editor
                 .get_or_insert_with(|| editor::Editor::new(&self.p, i));
@@ -3444,19 +3025,6 @@ impl Studio {
                     self.editor = None;
                 }
                 editor::Outcome::Editing => {}
-            }
-        }
-        if self.help {
-            let modal=Modal::new("guide".into()).show(ctx,|ui|{
-                ui.set_width(485.);
-                ui.label(title("NanoFab Studio 사용법"));
-                ScrollArea::vertical().max_height(ctx.screen_rect().height()-165.).show(ui,|ui|{
-                    for t in ["최종 고정은 마지막 결과를 유지합니다. 전후 비교는 직전 단계와 비교합니다.","3D·단면 Ctrl+세로 드래그로 목표 높이를 지정하고 조건을 탐색합니다. 우클릭하면 공정을 추가합니다. Shift+클릭하면 해당 위치의 재료가 마지막으로 바뀐 공정을 찾습니다.","A 공정 추가    Ctrl+D 단계 복제    공정 행 우클릭으로 빠른 편집","Ctrl+K로 기능과 공정을 검색합니다. Ctrl+F는 단계만 찾습니다. 번호, 재료명, 마스크 이름을 입력하세요.","M 마스크 편집    Shift+M 새 마스크    G 격자    F 화면 맞춤    B 단면 비교","1 분할    2 3D    3 단면    4 사분할    좌우 공정 이동    위아래 단면 이동    Shift와 함께 10칸","L 층 정보 또는 Alt+클릭으로 한 지점의 두께를 봅니다. 층을 누르면 XY 평면이 열립니다.","마스크 편집의 자동 확장을 켜고 도면 밖으로 그리세요. 적용하면 하늘색 영역이 추가되고 적층 높이도 자동으로 커집니다.","분할 화면의 가운데 선을 끌어 폭을 조절합니다. 더블클릭하면 반반으로 복원됩니다.","마스크 편집에서 사각형이나 원을 그리거나 배선과 다각형을 여러 번 클릭해 완성합니다. 선택 후 배열 복제로 반복 배치합니다.","구조 분석에서 평면도의 두 점을 찍어 자유 단면을 열고, 기준 단계를 고정해 단면 변화를 확인합니다.","공정 목록에서 Ctrl·Shift 클릭으로 여러 단계를 선택합니다. 일괄 편집에서 그룹을 지정하거나 표를 붙여 넣습니다.","3D를 드래그해 회전하고 오른쪽 버튼으로 이동합니다. Shift를 누른 채 드래그하면 직교 단면을 옮깁니다.","단면에서 휠로 확대하고 드래그로 이동합니다. 두 점을 찍으면 격자 경계 사이의 거리를 잽니다. 우클릭으로 지웁니다.","재료를 클릭해 숨기거나 우클릭해 한 가지만 표시합니다. 숨긴 재료도 원본 계측과 CSV에 포함됩니다.","Ctrl+O 열기    Ctrl+S 저장    Ctrl+Shift+S 다른 이름    Ctrl+Z 취소","이 앱은 격자 기반 구조 모델입니다. 구조 분석에서 실측 치수를 대조할 수 있습니다. 전기 특성과 장비 물리는 계산하지 않습니다."] {ui.label(t);ui.add_space(4.);}
-                });
-                if button(ui,"확인",true).clicked(){self.help=false;}
-            });
-            if modal.should_close() {
-                self.help = false
             }
         }
     }
@@ -3547,4 +3115,18 @@ fn downsample(src: ColorImage, factor: f32) -> ColorImage {
             }
         });
     out
+}
+
+#[test]
+fn loading_a_project_does_not_toggle_surface_shading() {
+    let mut ui = Studio::new(&Context::default());
+    for smooth in [true, false] {
+        let mut project = example(4);
+        ui.smooth = smooth;
+        ui.apply(Action::Load(project.clone()));
+        assert_eq!(ui.smooth, smooth);
+        project.steps.push(composer::preset("cvd", false));
+        ui.apply(Action::Load(project.clone()));
+        assert_eq!(ui.smooth, smooth);
+    }
 }

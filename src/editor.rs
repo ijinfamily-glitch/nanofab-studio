@@ -429,9 +429,6 @@ impl Editor {
                 "하부 재료 영역을 가져오거나 도형을 그린 후 고정 마스크로 전환하세요".into(),
             );
         }
-        let mut d = p.die.layout();
-        d.auto = self.auto;
-        self.confirm_drc(&d)?;
         self.commit(p, step)
     }
     fn commit(&mut self, p: &Project, step: usize) -> Result<Project, String> {
@@ -1363,7 +1360,6 @@ impl Editor {
             paint_item(&dp, item, map, self.drawing.selected.contains(&i), false);
         }
         self.guides(&p, map, area, d);
-        self.mark_checks(&p, map, d, area);
         if resp.hovered() && !pan && self.gesture.is_none() {
             if let Some(item) = self.stamp(q, d) {
                 paint_tinted(&dp, &item, map, false, BLUE.gamma_multiply(0.16), BLUE);
@@ -2408,9 +2404,9 @@ impl Editor {
                 panel_scroll(ui);
                 segment(
                     ui,
-                    &["도형", "배열", "레이어", "공정", "검사"],
+                    &["도형", "배열", "레이어", "공정"],
                     &mut self.tools.tab,
-                    47.,
+                    59.,
                 );
                 ScrollArea::vertical()
                     .id_salt(("tab", self.tools.tab))
@@ -2420,14 +2416,10 @@ impl Editor {
                         1 => self.array_panel(ui, d),
                         2 => {
                             self.cross_panel(ui, d);
-                            self.whole(ui, p, step, d, true);
+                            self.whole(ui, p, step, d);
                             self.layers(ui, d)
                         }
                         3 => self.process_panel(ui, p, step),
-                        4 => {
-                            self.whole(ui, p, step, d, false);
-                            self.check_panel(ui, d)
-                        }
                         _ => self.shape_panel(ui, p, step, d, action),
                     });
             },
@@ -2718,13 +2710,33 @@ mod tests {
     }
 }
 #[test]
-fn apply_requires_confirmation_for_the_current_overlapping_shapes() {
+fn overlapping_shapes_apply_as_a_union_on_the_first_try() {
     let p: Project = serde_json::from_str(include_str!("../examples/Target-DOE.json")).unwrap();
     let mut ed = Editor::new(&p, 0);
-    ed.drawing.items[1] = Item::Circle(pos2(47., 25.), 10.);
-    assert!(ed.apply_draft(&p, 3).is_err());
-    ed.drawing.items[1] = Item::Circle(pos2(48., 25.), 10.);
-    assert!(ed.apply_draft(&p, 3).is_err());
-    assert!(ed.apply_draft(&p, 3).is_ok());
+    for x in [47., 48.] {
+        ed.drawing.items[1] = Item::Circle(pos2(x, 25.), 10.);
+        let applied = ed.apply_draft(&p, 3).unwrap();
+        applied.validate().unwrap();
+        assert_eq!(applied.masks[0].circles[1][0], x);
+        let shape = |m: &Mask| {
+            crate::engine::raster(
+                &applied.die,
+                m,
+                &Step::new("etch", 1, 5., 0),
+                [applied.die.w, applied.die.d],
+            )
+        };
+        let union = shape(&applied.masks[0]);
+        let mut mask = applied.masks[0].clone();
+        mask.circles.remove(1);
+        let a = shape(&mask);
+        mask.circles = vec![[x, 25., 10.]];
+        let b = shape(&mask);
+        assert!(a.iter().zip(&b).any(|(&a, &b)| a && b));
+        assert!(union
+            .iter()
+            .zip(a.iter().zip(&b))
+            .all(|(&m, (&a, &b))| m == (a || b)));
+    }
     assert_eq!(p.masks[0].circles[1][0], 65.);
 }

@@ -3,10 +3,32 @@ use crate::{distance, kinetics, runtime};
 type Result<T> = std::result::Result<T, String>;
 impl Volume {
     pub(super) fn mechanical(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<()> {
+        // Identical columns under identical conditions share the solution,
+        // including stop layers and consumption through an existing oxide.
+        if self.ids.len() > 1 && self.stacks.len() == 1 && mask.iter().all(|&b| b) {
+            let mut plane = Volume {
+                w: 1,
+                d: 1,
+                ids: vec![0],
+                stacks: self.stacks.clone(),
+                unit: self.unit,
+                pitch: self.pitch,
+                materials: self.materials.clone(),
+                origin: self.origin,
+                peak: self.peak,
+                seal_nm: None,
+                carry: None,
+                physics_note: String::new(),
+            };
+            plane.mechanical(s, &[], max)?;
+            self.stacks = plane.stacks;
+            self.physics_note = plane.physics_note;
+            return Ok(());
+        }
         match s.op.as_str() {
             "cmp" => self.pad(s),
             "oxide" => self.oxidation(s, mask, max),
-            "epi" => self.crystal(s, mask, max),
+            "epi" => self.rounded_growth(s, mask, max),
             _ => Err("물리 모델 미지원".into()),
         }
     }
@@ -16,15 +38,23 @@ impl Volume {
         let w = self.w;
         let d = self.d;
         let n = w * d;
-        distance::bound(n, 40)?;
+        let capacity = distance::capacity(40);
+        if n > capacity {
+            return self.split_field(&[], capacity, s.param("windowNm", 50.), false, |v, _| {
+                v.pad(s)
+            });
+        }
         let target = s.nominal();
         if target <= 0. {
             return Ok(());
         }
-        let mut height: Vec<f32> = self
+        // Keep the surface in fractional cell indices. Casting a tall 0.1 nm
+        // stack to f32 nanometres and back can select a nonexistent top cell.
+        let unit = f64::from(self.unit);
+        let mut height: Vec<f64> = self
             .ids
             .iter()
-            .map(|&id| self.stacks[id as usize].len() as f32 * self.unit)
+            .map(|&id| self.stacks[id as usize].len() as f64)
             .collect();
         let mut integral = vec![0f64; (w + 1) * (d + 1)];
         let mut pressure = vec![0f32; n];
@@ -52,24 +82,21 @@ impl Volume {
                 )
             }
         });
-        let mut elapsed = 0.;
+        let mut elapsed = 0f64;
         let mut rounds = 0usize;
-        while elapsed < target - 1e-5 {
+        while elapsed < f64::from(target) - 1e-5 {
             runtime::check()?;
-            if rounds >= 25000 || rounds * n > 500_000_000 {
-                return Err("CMP 계산 한도 · 시간이나 ROI를 줄이세요".into());
-            }
             // Track the actual exposed pattern as polishing reveals buried materials.
             for y in 0..d {
                 let mut exposed_row = 0.;
                 let mut sum = 0.;
                 for x in 0..w {
-                    sum += height[y * w + x] as f64;
+                    sum += height[y * w + x];
                     let i = (y + 1) * (w + 1) + x + 1;
                     integral[i] = integral[i - w - 1] + sum;
                     if !exposed.is_empty() {
                         let j = y * w + x;
-                        let z = (height[j] / self.unit - 0.00001).ceil() as usize;
+                        let z = (height[j] - 0.00001).ceil() as usize;
                         if z > 0 && self.stacks[self.ids[j] as usize].get(z - 1) == Some(&s.mat) {
                             exposed_row += 1.;
                         }
@@ -83,15 +110,14 @@ impl Volume {
                 let (l, b) = (x.saturating_sub(rx), y.saturating_sub(ry));
                 let (r, t) = ((x + rx + 1).min(w), (y + ry + 1).min(d));
                 let at = |a: usize, b: usize| integral[b * (w + 1) + a];
-                let mean = ((at(r, t) + at(l, b) - at(l, t) - at(r, b))
-                    / ((r - l) * (t - b)) as f64) as f32;
-                *p = (1. + (height[i] - mean) / compliance).max(0.);
+                let mean = (at(r, t) + at(l, b) - at(l, t) - at(r, b)) / ((r - l) * (t - b)) as f64;
+                *p = (1. + ((height[i] - mean) * unit) as f32 / compliance).max(0.);
                 if !exposed.is_empty() {
                     let count = |a: usize, b: usize| exposed[b * (w + 1) + a];
                     let area = count(r, t) + count(l, b) - count(l, t) - count(r, b);
                     let fraction = (area / ((r - l) * (t - b)) as f64) as f32;
                     *p *= (1. + density * fraction).max(0.01);
-                    let z = (height[i] / self.unit - 0.00001).ceil() as usize;
+                    let z = (height[i] - 0.00001).ceil() as usize;
                     let film =
                         z > 0 && self.stacks[self.ids[i] as usize].get(z - 1) == Some(&s.mat);
                     *p *= (1. + mix * if film { 1. - fraction } else { fraction }).max(0.01);
@@ -110,11 +136,11 @@ impl Volume {
             let scale = (n as f64 / total.max(1e-10)) as f32;
             for (i, p) in pressure.iter_mut().enumerate() {
                 let c = &self.stacks[self.ids[i] as usize];
-                let mut z = (height[i] / self.unit - 0.00001).ceil() as usize;
+                let mut z = (height[i] - 0.00001).ceil() as usize;
                 z = z.min(c.len());
                 while z > 0 && c[z - 1] == 0 {
                     z -= 1;
-                    height[i] = z as f32 * self.unit;
+                    height[i] = z as f64;
                 }
                 let m = if z > 0 { c[z - 1] } else { 0 };
                 *p *= scale * coeff[m as usize];
@@ -123,14 +149,14 @@ impl Volume {
             if peak == 0. {
                 break;
             }
-            let dt =
-                (target - elapsed).min(self.unit / peak * if s.physics() == 2 { 0.25 } else { 1. });
+            let dt = ((f64::from(target) - elapsed) as f32)
+                .min(self.unit / peak * if s.physics() == 2 { 0.25 } else { 1. });
             for (i, h) in height.iter_mut().enumerate() {
                 if pressure[i] <= 0. {
                     continue;
                 }
-                let z = (*h / self.unit - 0.00001).ceil() as usize;
-                let floor = z.saturating_sub(1) as f32 * self.unit;
+                let z = (*h - 0.00001).ceil() as usize;
+                let floor = z.saturating_sub(1) as f64;
                 let c = &self.stacks[self.ids[i] as usize];
                 let m = c.get(z.saturating_sub(1)).copied();
                 let lower = if z >= 2 && c.get(z - 2).copied() == m {
@@ -138,15 +164,17 @@ impl Volume {
                 } else {
                     floor
                 };
-                *h = (*h - dt * pressure[i]).max(lower);
+                *h = (*h - f64::from(dt) * f64::from(pressure[i]) / unit).max(lower);
             }
-            elapsed += dt;
+            if elapsed + f64::from(dt) == elapsed {
+                return Err("연마 속도에 비해 시간 간격이 너무 작습니다".into());
+            }
+            elapsed += f64::from(dt);
             rounds += 1;
         }
         self.physics_note = format!("패드 압력 갱신 {rounds}회 · 기준 {:.2} nm 제거", target);
-        let unit = self.unit;
         self.physics_columns(usize::MAX, |i, c| {
-            c.truncate((height[i] / unit).round() as usize);
+            c.truncate(height[i].round() as usize);
             trim(c);
         })
     }
@@ -179,6 +207,7 @@ impl Volume {
         if n > 0 {
             self.precise(&q, n, mask, max)?;
         }
+        let solution = std::mem::take(&mut self.physics_note);
         // Extend planar oxide through an existing film using the shifted
         // Deal–Grove solution. Preserve sidewall conversion at patterned edges.
         self.physics_columns(max, |i, c| {
@@ -212,60 +241,10 @@ impl Volume {
             "산화막 없는 Si 기준 {growth:.2} nm · Si 소모 {:.2} nm",
             growth * consume
         );
-        Ok(())
-    }
-    // Kinetic Wulff construction. The growth envelope is the intersection
-    // of {100}, {110}, {111} half-spaces translated to each exposed seed.
-    fn crystal(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<()> {
-        let seed = s.param("seedMat", 1.) as u8;
-        let active = |i: usize| mask.is_empty() || mask[i];
-        let radius = s.nominal();
-        let [sx, sy, u] = self.pitch;
-        let d110 = radius * s.param("r110", 0.85) * 2f32.sqrt();
-        let d111 = radius * s.param("r111", 0.72) * 3f32.sqrt();
-        let mut tops: Vec<usize> = self
-            .ids
-            .iter()
-            .map(|&id| self.stacks[id as usize].len())
-            .collect();
-        let rx = (radius / sx).floor() as usize;
-        let ry = (radius / sy).floor() as usize;
-        let mut work = 0;
-        for (i, &id) in self.ids.iter().enumerate() {
-            if !active(i) || self.stacks[id as usize].last() != Some(&seed) {
-                continue;
-            }
-            runtime::check()?;
-            let (x, y) = (i % self.w, i / self.w);
-            let z = self.stacks[id as usize].len();
-            let x0 = x.saturating_sub(rx);
-            let x1 = (x + rx + 1).min(self.w);
-            let y0 = y.saturating_sub(ry);
-            let y1 = (y + ry + 1).min(self.d);
-            work += (x1 - x0) * (y1 - y0);
-            if work > 180_000_000 {
-                return Err("에피 계산 범위 초과 · ROI를 줄이세요".into());
-            }
-            for b in y0..y1 {
-                let dy = y.abs_diff(b) as f32 * sy;
-                for a in x0..x1 {
-                    let j = b * self.w + a;
-                    if !active(j) {
-                        continue;
-                    }
-                    let dx = x.abs_diff(a) as f32 * sx;
-                    if dx + dy > d110 {
-                        continue;
-                    }
-                    let growth = radius.min(d110 - dx.max(dy)).min(d111 - dx - dy);
-                    if growth > 0. {
-                        tops[j] = tops[j].max(z + (growth / u).round() as usize);
-                    }
-                }
-            }
+        if !solution.is_empty() {
+            self.physics_note.push_str(" · ");
+            self.physics_note.push_str(&solution);
         }
-        self.physics_columns(max, |i, c| c.resize(tops[i], s.mat))?;
-        self.physics_note = format!("결정면 3종 · 기준 성장 {radius:.2} nm");
         Ok(())
     }
 }

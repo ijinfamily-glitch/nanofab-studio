@@ -409,3 +409,208 @@ fn fractional_front_and_shape_response() {
     p.steps[1].params.insert("sideBow".into(), 1.);
     assert!(run(&p).stats()[1] < baseline);
 }
+
+#[test]
+fn selective_thickness_rounds_once_after_delay_and_selectivity() {
+    let mut p = sample();
+    p.steps.push(Step::new("deposit", 6, 4., 0));
+    p.steps.push(tuned(
+        "selective",
+        7,
+        4.,
+        -1,
+        &[
+            ("seedMat", 6.),
+            ("seedDelayNm", 1.25),
+            ("otherDelayNm", 1.),
+            ("leakPct", 20.),
+            ("lateralPct", 100.),
+        ],
+    ));
+    p.validate().unwrap();
+    let v = run(&p);
+    // At 1 nm pitch the nearest layers to 2.75 and 0.6 nm are 3 and 1.
+    assert_eq!(&v.col(10, 10)[14..], &[7, 7, 7]);
+    assert_eq!(&v.col(0, 0)[10..], &[7]);
+    assert_eq!(v.at(2, 10, 12), 7);
+    assert_eq!(v.at(1, 10, 12), 0);
+}
+
+#[test]
+fn oxide_sidewall_uses_the_pitch_normal_to_the_face() {
+    let mut p = sample();
+    p.die.w = 64;
+    p.die.unit = 0.5;
+    p.die.pitch = Some([0.5, 0.5, 5.]);
+    p.version = p.die.format_version();
+    p.masks[0].rects = vec![[20, 0, 44, 20]];
+    p.steps.push(Step::new("deposit", 1, 40., 0));
+    p.steps
+        .push(tuned("oxide", 2, 5., -1, &[("consumePct", 40.)]));
+    for (lateral, left, interface) in [(100., 14, 24), (50., 17, 22)] {
+        p.steps[2].params.insert("lateralPct".into(), lateral);
+        p.validate().unwrap();
+        let v = run(&p);
+        // On the vertical face, 5 nm oxide consumes 2 nm of Si at full rate.
+        for x in 0..32 {
+            let expected = if x < left {
+                0
+            } else if x < interface {
+                2
+            } else {
+                1
+            };
+            assert_eq!(v.at(x, 10, 5), expected, "{lateral}% at x={x}");
+            assert_eq!(v.at(63 - x, 10, 5), expected);
+        }
+        assert_eq!(v.col(32, 10).len(), 11);
+        assert_eq!(v.at(32, 10, 9), 1);
+        assert_eq!(v.at(32, 10, 10), 2);
+    }
+}
+
+#[test]
+fn cvd_keeps_the_film_continuous_above_a_sealed_trench() {
+    let mut p = sample();
+    p.die.w = 48;
+    p.die.d = 4;
+    p.die.unit = 0.5;
+    p.steps.push(Step::new("deposit", 4, 16., 0));
+    p.steps.push(physical("cvd", 2, 16., -1));
+    for width in [7, 8, 9, 10] {
+        p.masks[0].rects = vec![[0, 0, 20, 4], [20 + width, 0, 48, 4]];
+        for mode in [1., 2.] {
+            p.steps[2].params.insert("physics".into(), mode);
+            p.validate().unwrap();
+            let v = run(&p);
+            assert!(v.seal_nm.is_some());
+            assert_eq!(v.at(20 + width / 2, 2, 24), 0);
+            assert_eq!(v.col(0, 2).len(), 84);
+            for x in 20..20 + width {
+                let col = v.col(x, 2);
+                let mirror = v.col(39 + width - x, 2);
+                assert!(col.len().abs_diff(mirror.len()) <= 1);
+                // A buried void can extend above the original rim. Once
+                // bridged, the cap must be continuous up to the free surface.
+                let first = col[52..].iter().position(|&m| m == 2).unwrap() + 52;
+                assert!(
+                    col[first..].iter().all(|&m| m == 2),
+                    "mode {mode}, w={width}, x={x}, {col:?}"
+                );
+                assert!(col.len() >= 84 - width.div_ceil(2));
+            }
+        }
+    }
+}
+
+#[test]
+fn large_field_cvd_keeps_pitch_and_reacts_on_both_sides() {
+    // The previous 514 x 514 x 103 scratch grid exceeded 1.25 GB.
+    let mut p = sample();
+    p.die.w = 512;
+    p.die.d = 512;
+    p.die.unit = 0.5;
+    p.masks[0].rects = vec![[0, 0, 252, 512], [260, 0, 512, 512]];
+    p.steps.push(Step::new("deposit", 4, 16., 0));
+    let mut cvd = physical("cvd", 2, 16., -1);
+    cvd.params.insert("timeSec".into(), 16.);
+    p.steps.push(cvd);
+    for mode in [1., 2.] {
+        p.steps[2].params.insert("physics".into(), mode);
+        let v = run(&p);
+        let mut reference = p.clone();
+        reference.die.d = 4;
+        reference.masks[0].rects = vec![[0, 0, 252, 4], [260, 0, 512, 4]];
+        let small = run(&reference);
+        assert!((v.seal_nm.unwrap() - small.seal_nm.unwrap()).abs() < 0.01);
+        assert_eq!((v.w, v.d, v.pitch), (512, 512, [0.5; 3]));
+        for y in [0, 255, 256, 511] {
+            for x in [0, 511] {
+                assert_eq!(v.col(x, y).len(), 84);
+                assert_eq!(v.at(x, y, 51), 4);
+                assert_eq!(v.at(x, y, 52), 2);
+            }
+            assert_eq!(v.at(255, y, 24), 0);
+            assert_eq!(v.col(255, y).last(), Some(&2));
+            for x in 0..512 {
+                // The finite relaxation in precision mode includes transverse
+                // neighbours in the 4-row reference, unlike the folded solve.
+                let a = v.col(x, y);
+                let b = small.col(x, 0);
+                let delta =
+                    a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(l, r)| l != r).count();
+                assert!(
+                    delta <= usize::from(mode == 2.),
+                    "mode {mode}, x {x}, changed {delta}"
+                );
+            }
+        }
+        assert!(v.seal_nm.is_some());
+    }
+}
+
+#[test]
+fn large_field_masked_growth_keeps_fractional_front() {
+    let mut p = sample();
+    p.die.w = 600;
+    p.die.d = 600;
+    p.die.unit = 0.5;
+    p.masks[0].rects = vec![[0, 0, 300, 301], [300, 299, 600, 600]];
+    let mut step = physical("cvd", 2, 16., 0);
+    step.params.insert("timeSec".into(), 16.125);
+    p.steps.push(step);
+    let v = run(&p);
+    for (x, y) in [(0, 0), (299, 300), (300, 299), (599, 599)] {
+        assert_eq!(v.at(x, y, 51), 2);
+        assert!((v.front_nm(x, y) - 26.125).abs() < 1e-4);
+    }
+    assert_eq!(v.col(0, 599), &[1; 20]);
+    assert_eq!(v.col(599, 0), &[1; 20]);
+}
+
+#[test]
+fn large_field_epi_grows_only_from_exposed_seed() {
+    let mut p = sample();
+    p.die.w = 512;
+    p.die.d = 512;
+    p.steps.push(Step::new("deposit", 2, 1., 0));
+    p.steps.push(physical("epi", 3, 20., -1));
+    let v = run(&p);
+    assert_eq!(v.col(511, 511).len(), 30);
+    assert_eq!(v.at(10, 10, 10), 2);
+    assert!(v.col(10, 10).len() > 11 && v.col(10, 10).len() < 30);
+}
+
+#[test]
+fn large_field_long_exposure_reaches_the_stop_layer() {
+    let mut p = sample();
+    p.die.unit = 0.1;
+    p.die.max_z = 5000.;
+    p.steps.push(Step::new("deposit", 2, 2400., -1));
+    let mut s = physical("etch", 2, 2600., -1);
+    s.params.insert("stopMat".into(), 1.);
+    p.steps.push(s);
+    let v = run(&p);
+    assert_eq!(v.col(0, 0), &[1; 100]);
+}
+
+#[test]
+fn large_field_precision_oxide_and_cmp_follow_the_recipe() {
+    let mut p = sample();
+    p.die.w = 1024;
+    p.die.d = 1024;
+    p.die.unit = 0.1;
+    p.steps[0].nm = 40.;
+    let mut oxide = physical("oxide", 2, 10., -1);
+    oxide.params.insert("timeSec".into(), 550.);
+    p.steps.push(oxide);
+    let mut cmp = physical("cmp", 2, 16., -1);
+    cmp.params.insert("stopMat".into(), 1.);
+    cmp.params.insert("physics".into(), 2.);
+    p.steps.push(cmp);
+    let mut engine = Engine::default();
+    assert_eq!(engine.run(&p, 1).unwrap().col(0, 0).len(), 456);
+    let result = engine.run(&p, 2).unwrap();
+    assert_eq!(result.height(), 356);
+    assert_eq!(result.stats()[2], 0);
+}

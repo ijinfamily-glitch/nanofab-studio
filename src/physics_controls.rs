@@ -45,25 +45,16 @@ fn amount(ui: &mut Ui, s: &mut Step, unit: f32) {
             }
             ui.add(
                 DragValue::new(&mut v)
-                    .speed(by * 0.5)
+                    .speed(if key == "cycles" { 1. } else { by * 0.5 })
                     .range(lo..=hi)
-                    .max_decimals(3),
+                    .max_decimals(if key == "cycles" { 0 } else { 3 }),
             );
             if ui.small_button("−").clicked() {
                 v -= by;
             }
         });
     });
-    let id = ui.make_persistent_id(("physics-limit", key));
-    let range =
-        ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || (original * 2.).clamp(lo * 2., hi)));
-    let slider = ui.add_sized(
-        [ui.available_width(), 17.],
-        Slider::new(&mut v, lo..=range.max(original)).show_value(false),
-    );
-    if !slider.dragged() {
-        ui.data_mut(|d| d.remove::<f32>(id));
-    }
+    amount_slider(ui, key, &mut v, original, lo, hi);
     if original != v {
         v = v.clamp(lo, hi);
         if key.is_empty() {
@@ -78,6 +69,41 @@ fn amount(ui: &mut Ui, s: &mut Step, unit: f32) {
         }
     }
 }
+// The slider is a local zoom around the previous value. Typing another
+// digit in the numeric editor can legitimately exceed that zoom.
+fn amount_slider(ui: &mut Ui, key: &str, v: &mut f32, original: f32, lo: f32, hi: f32) {
+    let id = ui.make_persistent_id(("physics-limit", key));
+    let range =
+        ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || (original * 2.).clamp(lo * 2., hi)));
+    // Only a slider interaction may write back to the recipe. In particular,
+    // a range cached while dragging is not a constraint on keyboard input.
+    let mut thumb = *v;
+    ui.spacing_mut().slider_width = ui.available_width();
+    let slider = ui.add_sized(
+        [ui.available_width(), 17.],
+        Slider::new(&mut thumb, lo..=range.max(original).max(*v))
+            .clamping(SliderClamping::Edits)
+            .show_value(false),
+    );
+    if slider.changed() {
+        *v = thumb;
+    }
+    if !slider.dragged() {
+        ui.data_mut(|d| d.remove::<f32>(id));
+    }
+}
+
+#[test]
+fn typed_time_survives_the_slider_zoom_from_the_first_digit() {
+    let mut seconds = 16.;
+    let _ = Context::default().run(Default::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            amount_slider(ui, "timeSec", &mut seconds, 1., 0.001, 36000.);
+        });
+    });
+    assert_eq!(seconds, 16.);
+}
+
 type Variant<'a> = (&'a str, &'a [(&'a str, f32)]);
 fn variants(ui: &mut Ui, s: &mut Step, options: &[Variant<'_>]) {
     ui.horizontal(|ui| {
@@ -147,7 +173,7 @@ pub(super) fn show(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Opt
         "spacer" => "등각 증착 후 바닥을 방향성 식각합니다.",
         "cmp" => "높은 곳부터 압력에 따라 연마합니다.",
         "oxide" => "기존 산화막 두께와 온도로 성장을 계산합니다.",
-        "epi" => "노출된 시드에서 결정면별로 성장합니다.",
+        "epi" => "마스크 안의 노출된 시드에서 시작해 가장자리 밖으로도 자랍니다.",
         "wet" | "release" => "열린 경로를 따라 마스크 아래도 식각됩니다.",
         _ => "시간을 늘리면 깊어지고 측벽 보호가 강할수록 옆면이 덜 깎입니다.",
     };

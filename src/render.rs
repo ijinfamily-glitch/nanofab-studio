@@ -591,6 +591,15 @@ pub struct Frame {
     pub h: usize,
 }
 impl Frame {
+    // Preview textures are composited on top of the panel. Only the
+    // renderer knows which pixels are empty, including inside openings.
+    pub fn clear_background(&self, image: &mut ColorImage) {
+        for (p, px) in image.pixels.iter_mut().zip(&self.pixels) {
+            if px.m == 0 {
+                *p = Color32::from_black_alpha(246u8.saturating_sub(p.g()));
+            }
+        }
+    }
     pub fn dim_background(&self, image: &mut ColorImage) {
         for (p, px) in image.pixels.iter_mut().zip(&self.pixels) {
             if px.m == 0 {
@@ -614,6 +623,7 @@ impl Materials {
         Color32::from_rgb(r, g, b)
     }
 }
+#[cfg(test)]
 pub fn color(m: u8) -> Color32 {
     Materials::default().color(m)
 }

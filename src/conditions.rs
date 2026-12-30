@@ -52,11 +52,14 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
     };
     let editable = fixed_mat(&s.op).is_none() && !matches!(s.op.as_str(), "multi" | "flip");
     ui.horizontal(|ui| {
-        ui.label(sub(if s.op == "cmp" {
-            "디싱 대상"
-        } else {
-            label(&s.op)
-        }));
+        ui.label(
+            RichText::new(match s.op.as_str() {
+                "cmp" => "디싱 대상",
+                "base" => "기판 재료",
+                _ => label(&s.op),
+            })
+            .font(bold(13.)),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if editable {
                 material_picker(ui, list, &mut s.mat, s.op == "base", false, stop_id);
@@ -78,16 +81,19 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             let width = (ui.available_width() + 3.) / choices.len() as f32 - 3.;
             for &m in choices {
                 let on = s.mat == m;
-                let (r, resp) = ui.allocate_exact_size(vec2(width, 31.), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
                 let p = ui.painter();
-                p.rect_filled(r, 6, if on { PALE } else { SOFT });
+                p.rect_filled(r, 8, if on { PALE } else { SOFT });
                 let name = MAT[m as usize].0;
+                resp.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::SelectableLabel, m != stop_id, on, name)
+                });
                 txt(
                     p,
                     r.center() + vec2(0., -3.),
                     Align2::CENTER_CENTER,
                     name,
-                    11.5,
+                    12.,
                     true,
                     if on { BLUE } else { INK },
                 );
@@ -96,8 +102,13 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
                     2,
                     list.color(m),
                 );
-                if resp.hovered() || on {
-                    p.rect_stroke(r, 6, Stroke::new(1., BLUE), StrokeKind::Inside);
+                if resp.hovered() || resp.has_focus() || on {
+                    p.rect_stroke(
+                        r,
+                        8,
+                        Stroke::new(if on { 1.6 } else { 1. }, chrome::ACCENT_STROKE),
+                        StrokeKind::Inside,
+                    );
                 }
                 if m == stop_id {
                     p.rect_filled(r, 6, Color32::from_white_alpha(140));
@@ -120,6 +131,39 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             s.params.remove("stopMat");
         } else {
             s.params.insert("stopMat".into(), stop as f32);
+        }
+    }
+    if matches!(s.op.as_str(), "deposit" | "selective" | "oxide") {
+        let mut enabled = s.params.contains_key("lateralPct");
+        let mut ratio = s.param("lateralPct", 100.);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut enabled, "입체 성장").on_hover_text(
+                "노출된 윗면과 옆면에서 자랍니다. 끄면 이전 버전의 계산을 사용합니다.",
+            );
+            if enabled {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        DragValue::new(&mut ratio)
+                            .speed(0.5)
+                            .range(1.0..=200.0)
+                            .suffix("%"),
+                    );
+                    ui.label("측방 성장");
+                });
+            }
+        });
+        if enabled {
+            s.params.insert("lateralPct".into(), ratio);
+            ui.label(sub(
+                "마스크는 반응 시작 영역입니다. 가장자리 밖으로도 자랍니다.",
+            ));
+        } else {
+            s.params.remove("lateralPct");
+            if s.op == "deposit" {
+                ui.label(sub(
+                    "수직 증착 · 윗면에만 쌓입니다. 옆벽에도 쌓으려면 입체 성장을 켜세요.",
+                ));
+            }
         }
     }
     if physics_controls::show(ui, list, s, u, top) {
@@ -472,6 +516,7 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
             ui.label(sub("세부 조건에서 재료별 식각 속도 설정"));
         }
         "selective" => {
+            primary_seed(ui, list, s);
             let mut seed = s.param("extraSeed", 0.) as u8;
             ui.horizontal(|ui| {
                 ui.label("추가 시드");
@@ -503,7 +548,9 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
         }
         "oxide" => {
             number(ui, s, "consumePct", "Si 소모율 %", 44., 0., 100.);
-            number(ui, s, "wallNm", "측벽 산화 nm", 0., 0., 500.);
+            if !s.params.contains_key("lateralPct") {
+                number(ui, s, "wallNm", "측벽 산화 nm", 0., 0., 500.);
+            }
         }
         "etch" | "hole" => {
             number(ui, s, "overPct", "추가 식각 %", 0., 0., 500.);
@@ -546,18 +593,6 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
                 s.params.remove("barrierMat");
             } else {
                 s.params.insert("seedMat".into(), seed as f32);
-                let mut barrier = s.param("barrierMat", 0.) as u8;
-                ui.horizontal(|ui| {
-                    ui.label("바닥 배리어 검사").on_hover_text(
-                        "함몰부 바닥의 노출 시드 바로 아래에 지정한 막이 있는지 확인합니다.",
-                    );
-                    material_picker(ui, list, &mut barrier, false, true, seed);
-                });
-                if barrier == 0 || barrier == seed {
-                    s.params.remove("barrierMat");
-                } else {
-                    s.params.insert("barrierMat".into(), barrier as f32);
-                }
             }
             number(ui, s, "bottomPct", "바닥 성장 %", 100., 0., 200.);
             number(ui, s, "topPct", "상면 성장 %", 100., 0., 200.);
@@ -607,7 +642,8 @@ pub(super) fn basic(ui: &mut Ui, list: &Materials, s: &mut Step, u: f32, top: Op
     if matches!(
         s.op.as_str(),
         "ald" | "wet" | "spacer" | "coat" | "oxide" | "release"
-    ) {
+    ) && !s.params.contains_key("lateralPct")
+    {
         let mut exact = s.param("euclidean", 0.) == 1.;
         if ui
             .checkbox(
@@ -802,6 +838,20 @@ fn ratios(ui: &mut Ui, list: &Materials, s: &mut Step) {
         },
     );
 }
+fn primary_seed(ui: &mut Ui, list: &Materials, s: &mut Step) {
+    let original = s.param("seedMat", 1.) as u8;
+    let mut seed = original;
+    ui.horizontal(|ui| {
+        ui.label("시드 재료");
+        ui.push_id("seed", |ui| material(ui, list, &mut seed, false));
+    });
+    if seed != original {
+        s.params.insert("seedMat".into(), seed as f32);
+        if s.param("extraSeed", 0.) == seed as f32 {
+            s.params.remove("extraSeed");
+        }
+    }
+}
 pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
     if s.physics() > 0 && s.mask < 0 && s.op != "multi" {
         return;
@@ -809,7 +859,7 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
     if s.mask >= 0
         || matches!(
             s.op.as_str(),
-            "multi" | "etch" | "hole" | "pvd" | "cvd" | "selective" | "epi" | "spacer" | "cmp"
+            "multi" | "etch" | "hole" | "pvd" | "cvd" | "epi" | "spacer" | "cmp"
         )
     {
         ui.collapsing("세부 조건", |ui| {
@@ -857,27 +907,14 @@ pub(super) fn advanced(ui: &mut Ui, list: &Materials, s: &mut Step) {
                     ui.label(sub("0은 해당 막에서 식각 정지"));
                     ratios(ui, list, s);
                 }
-                "selective" | "epi" => {
-                    if s.op == "epi" {
-                        param("lateralNm", "측방 성장 nm", 0., 0., 500.);
-                        param("epiX", "X 성장률 %", 100., 0., 200.);
-                        param("epiY", "Y 성장률 %", 100., 0., 200.);
-                        param("facet", "기본 경사면 각도 °", 54.7, 1., 89.);
-                        let y = s.params.get("facet").copied().unwrap_or(54.7);
-                        number(ui, s, "facetY", "Y 경사면 각도 °", y, 1., 89.);
-                    }
-                    let original = s.param("seedMat", 1.) as u8;
-                    let mut seed = original;
-                    ui.horizontal(|ui| {
-                        ui.label("시드 재료");
-                        ui.push_id("seed", |ui| material(ui, list, &mut seed, false));
-                    });
-                    if seed != original {
-                        s.params.insert("seedMat".into(), seed as f32);
-                        if s.param("extraSeed", 0.) == seed as f32 {
-                            s.params.remove("extraSeed");
-                        }
-                    }
+                "epi" => {
+                    param("lateralNm", "측방 성장 nm", 0., 0., 500.);
+                    param("epiX", "X 성장률 %", 100., 0., 200.);
+                    param("epiY", "Y 성장률 %", 100., 0., 200.);
+                    param("facet", "기본 경사면 각도 °", 54.7, 1., 89.);
+                    let y = s.params.get("facet").copied().unwrap_or(54.7);
+                    number(ui, s, "facetY", "Y 경사면 각도 °", y, 1., 89.);
+                    primary_seed(ui, list, s);
                 }
                 "spacer" => {
                     param("wallLoss", "측벽 손실 nm", 0., 0., 500.);
@@ -958,7 +995,7 @@ pub(super) fn mask_picker(
     usage: &[usize],
 ) {
     ui.horizontal(|ui| {
-        ui.label(sub("마스크"));
+        ui.label(RichText::new("마스크").font(bold(13.)));
         if s.follows() {
             if s.invert {
                 if ui.selectable_label(true, "반전").clicked() {
@@ -1026,7 +1063,16 @@ pub(super) fn mask_picker(
         .map_or("전체 영역", |m| m.name.as_str());
     let (r, button) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
     let p = ui.painter();
+    button.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, ui.is_enabled(), name));
     p.rect_filled(r, 7, if button.hovered() { PALE } else { SOFT });
+    if button.has_focus() {
+        p.rect_stroke(
+            r,
+            7,
+            Stroke::new(1.5, chrome::ACCENT_STROKE),
+            StrokeKind::Inside,
+        );
+    }
     txt(
         &p.with_clip_rect(
             ui.clip_rect()
@@ -1042,7 +1088,7 @@ pub(super) fn mask_picker(
     let a = r.right_center() - vec2(15., 2.);
     p.add(Shape::line(
         vec![a - vec2(4., 0.), a + vec2(0., 4.), a + vec2(4., 0.)],
-        Stroke::new(1.6, INK),
+        Stroke::new(1.6, chrome::SYMBOL),
     ));
     if button.clicked() {
         ui.memory_mut(|m| m.toggle_popup(id));

@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "name": "입구가 닫힌 홈",
+  "die": {
+    "W": 80,
+    "D": 16,
+    "maxZ": 100,
+    "unit": 1
+  },
+  "masks": [
+    {
+      "name": "6 nm",
+      "rects": [
+        [
+          37,
+          0,
+          43,
+          16
+        ]
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "name": "Si 기판",
+      "op": "base",
+      "mat": 1,
+      "nm": 50,
+      "mask": -1,
+      "params": {}
+    },
+    {
+      "name": "하드마스크",
+      "op": "deposit",
+      "mat": 6,
+      "nm": 6,
+      "mask": -1,
+      "params": {}
+    },
+    {
+      "name": "개구 6 nm",
+      "op": "etch",
+      "mat": 6,
+      "nm": 6,
+      "mask": 0,
+      "params": {}
+    },
+    {
+      "name": "등방성 식각",
+      "op": "wet",
+      "mat": 1,
+      "nm": 12,
+      "mask": -1,
+      "params": {
+        "physics": 1,
+        "timeSec": 12,
+        "stick": 0
+      }
+    },
+    {
+      "name": "기본 증착 10 nm",
+      "op": "deposit",
+      "mat": 2,
+      "nm": 10,
+      "mask": -1,
+      "params": {
+        "lateralPct": 100
+      }
+    }
+  ]
+}

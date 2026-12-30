@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "name": "선택 증착 4 + 6 nm",
+  "die": {
+    "W": 80,
+    "D": 16,
+    "maxZ": 100,
+    "unit": 1
+  },
+  "masks": [
+    {
+      "name": "폭 40 nm 개구",
+      "rects": [
+        [
+          20,
+          0,
+          60,
+          16
+        ]
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "name": "Si 기판",
+      "op": "base",
+      "mat": 1,
+      "nm": 50,
+      "mask": -1,
+      "params": {}
+    },
+    {
+      "name": "선택 증착 4 nm",
+      "op": "selective",
+      "mat": 7,
+      "nm": 4,
+      "mask": 0,
+      "params": {
+        "seedMat": 1,
+        "lateralPct": 100
+      }
+    },
+    {
+      "name": "선택 증착 6 nm",
+      "op": "selective",
+      "mat": 7,
+      "nm": 6,
+      "mask": 0,
+      "params": {
+        "seedMat": 1,
+        "lateralPct": 100
+      }
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(test)]
 mod audit;
 mod compressed;
 mod distance;
@@ -8,6 +9,7 @@ mod grid;
 mod inspect;
 mod kinetics;
 mod limit;
+#[cfg(test)]
 mod metrology;
 mod model;
 mod outline;

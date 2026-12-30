@@ -6,7 +6,8 @@ type Result<T> = std::result::Result<T, String>;
 const EDGE: u8 = 255;
 const MASK: u8 = 254;
 const UNREACHED: f32 = -1.;
-const LIMIT: &str = "물리 계산 범위 초과 · 마스크 주변을 ROI로 자르거나 격자를 키우세요";
+#[path = "tiles.rs"]
+mod tiles;
 
 #[derive(Clone, Default)]
 pub struct Carry {
@@ -17,6 +18,7 @@ pub struct Carry {
     cells: Vec<(u32, u32, f32)>,
 }
 impl Volume {
+    #[cfg(test)]
     pub fn front_nm(&self, x: usize, y: usize) -> f32 {
         let n = self.col(x, y).len();
         let mut z = n as f32;
@@ -46,6 +48,11 @@ enum Mode {
     Cvd,
     Metal,
     Pvd,
+}
+impl Mode {
+    fn uses_distance(self) -> bool {
+        matches!(self, Self::Ald | Self::Wet | Self::Cvd | Self::Metal)
+    }
 }
 struct Recipe {
     profile: [f32; 4],
@@ -211,8 +218,16 @@ struct Grid {
     progress: Vec<f32>,
     head: Vec<usize>,
 }
-impl Grid {
-    fn new(v: &Volume, mask: &[bool], r: &Recipe, depth: f32, max: usize) -> Result<Self> {
+struct Layout {
+    uniform: bool,
+    a: [usize; 2],
+    b: [usize; 2],
+    top: usize,
+    low: usize,
+    nz: usize,
+}
+impl Layout {
+    fn measure(v: &Volume, mask: &[bool], r: &Recipe, depth: f32, max: usize) -> Self {
         let mut lo = [v.w, v.d];
         let mut hi = [0, 0];
         let mut bottom = v.height();
@@ -251,8 +266,6 @@ impl Grid {
         };
         let (nx, ny) = (b[0] - a[0], b[1] - a[1]);
         let base = a[1] * v.w + a[0];
-        let stride = nx + 2;
-        let area = stride * (ny + 2);
         let floors: Vec<_> = v
             .stacks
             .iter()
@@ -268,8 +281,35 @@ impl Grid {
         let low = bottom.saturating_sub(if r.grow { 2 } else { extent + 2 });
         let top = ceiling - low + 1; // first air layer
         let nz = top + 2 + if r.grow { extent.min(max) + 2 } else { 0 };
-        let size = area.saturating_mul(nz);
-        distance::bound(size, 52).map_err(|_| LIMIT.to_owned())?;
+        Self {
+            uniform,
+            a,
+            b,
+            top,
+            low,
+            nz,
+        }
+    }
+    fn area(&self) -> usize {
+        (self.b[0] - self.a[0] + 2) * (self.b[1] - self.a[1] + 2)
+    }
+}
+impl Grid {
+    fn new(v: &Volume, mask: &[bool], r: &Recipe, plan: Layout) -> Result<Self> {
+        let Layout {
+            uniform,
+            a,
+            b,
+            low,
+            top,
+            nz,
+        } = plan;
+        let (nx, ny) = (b[0] - a[0], b[1] - a[1]);
+        let base = a[1] * v.w + a[0];
+        let stride = nx + 2;
+        let area = plan.area();
+        let size = area * nz;
+        distance::bound(size, 52)?;
         let mut g = Self {
             loading: Vec::new(),
             uniform,
@@ -710,7 +750,13 @@ impl Grid {
                 c = c.max(self.gas[q]);
             }
             horizontal |= side < 4;
-            gradient[side / 2] = 1. / self.pitch[side / 2];
+            // Opposed CVD films advance into a narrowing opening from
+            // both sides. Two faces on the same axis share the last cell.
+            if r.mode == Mode::Cvd {
+                gradient[side / 2] += 1. / self.pitch[side / 2];
+            } else {
+                gradient[side / 2] = 1. / self.pitch[side / 2];
+            }
         }
         if r.loss > 0. && k / self.area < self.top {
             let depth = (self.top - k / self.area) as f32 * self.pitch[2];
@@ -724,8 +770,14 @@ impl Grid {
                 *g *= r.wall * (1. + lip);
             }
         }
-        // Upwind norm of the incident faces for the local interface update.
-        let normal = gradient.iter().map(|x| x * x).sum::<f32>().sqrt();
+        // ALD, metal and wet fronts already account for diagonal travel in the
+        // distance increment between sites. Counting two exposed faces as
+        // another sqrt(2) speed-up makes corners outrun the flat surface.
+        let normal = if matches!(r.mode, Mode::Wet | Mode::Ald | Mode::Metal) {
+            gradient.into_iter().fold(0., f32::max)
+        } else {
+            gradient.iter().map(|x| x * x).sum::<f32>().sqrt()
+        };
         let axial = if upward {
             1. / self.pitch[2]
         } else if horizontal {
@@ -819,14 +871,18 @@ impl Grid {
         }
     }
     fn initial_distance(&self, r: &Recipe) -> Result<Vec<f32>> {
-        if !r.high || !matches!(r.mode, Mode::Ald | Mode::Cvd | Mode::Wet) {
+        if self.uniform || !r.mode.uses_distance() {
             return Ok(vec![]);
         }
         let mut field: Vec<f32> = self
             .cells
             .iter()
-            .map(|&m| {
-                if (r.grow && (1..MATERIAL_CAP as u8).contains(&m)) || (!r.grow && m == 0) {
+            .enumerate()
+            .map(|(k, &m)| {
+                // Closed voids and non-seed surfaces are not sources.
+                if (r.grow && (1..MATERIAL_CAP as u8).contains(&m) && (r.seed == 0 || r.seed == m))
+                    || (!r.grow && self.gas[k] >= 0.)
+                {
                     0.
                 } else {
                     f32::INFINITY
@@ -842,6 +898,17 @@ impl Grid {
         }
         Ok(field)
     }
+    // A partially removed overlayer still shields the next film. Its
+    // remaining time cannot be transferred as a distance in another material.
+    fn next_rate_ratio(&self, k: usize, r: &Recipe) -> f32 {
+        let below = self.cells[k - self.area] as usize;
+        if below < MATERIAL_CAP && r.rates[below] > 0. {
+            r.rates[below] / r.rates[self.cells[k] as usize]
+        } else {
+            1.
+        }
+    }
+
     fn evolve(
         &mut self,
         v: &Volume,
@@ -858,8 +925,10 @@ impl Grid {
             *i = s.param("ionFlux", 1.) * (s.param("ionEv", 150.).sqrt() - threshold).max(0.)
                 / (150f32.sqrt() - law(m as u8).threshold.sqrt());
         }
+        let mut initial_offset = 0f32;
         if let Some(prev) = carry.filter(|p| p.mat == s.mat && p.grow == r.grow) {
             for &(i, z, f) in &prev.cells {
+                initial_offset = initial_offset.max(f);
                 if prev.uniform && !self.uniform {
                     for y in 0..self.ny {
                         for x in 0..self.nx {
@@ -874,9 +943,12 @@ impl Grid {
                 }
             }
         }
-        // In precision mode initialise an implicit distance front. The
-        // signed offset of its zero level evolves only in the exposed band.
-        let distance = self.initial_distance(r)?;
+        // The signed offset evolves only in the exposed band.
+        let mut distance = Vec::new();
+        let cvd = r.mode == Mode::Cvd;
+        let pitch = self.pitch.into_iter().fold(0., f32::max);
+        let max_speed = (r.wall * (1. + r.lip_gap)).max(1.) * (1. + r.lip);
+        let multiple_rates = r.rates.iter().filter(|&&v| v > 0.).count() > 1;
         let mut flux = vec![
             0.;
             if r.rays.is_empty() {
@@ -886,9 +958,9 @@ impl Grid {
             }
         ];
         let mut speed = vec![];
-        let mut elapsed = 0f32;
+        let mut elapsed = 0f64;
+        let total = f64::from(total);
         let mut rounds = 0;
-        let mut work = 0usize;
         let mut changed = vec![];
         let mut sealed = None;
         let mut prev_open = 0;
@@ -900,10 +972,13 @@ impl Grid {
                 self.top = self.head[self.stride + 1] + 1;
             }
             self.feed(r)?;
+            if first {
+                distance = self.initial_distance(r)?;
+            }
             if r.grow && !first && sealed.is_none() {
                 let added = (self.top - prev_top) * self.nx * self.ny;
                 if self.open.len() + removed < prev_open + added {
-                    sealed = Some(elapsed);
+                    sealed = Some(elapsed as f32);
                 }
             }
             prev_top = self.top;
@@ -911,10 +986,6 @@ impl Grid {
             first = false;
             if elapsed >= total - 1e-6 || self.band.is_empty() {
                 break;
-            }
-            work = work.saturating_add(self.open.len() + self.band.len());
-            if work > 600_000_000 || rounds >= 20000 {
-                return Err(LIMIT.into());
             }
             self.flux(r, &mut flux, rounds)?;
             speed.resize(self.band.len(), 0.);
@@ -933,20 +1004,67 @@ impl Grid {
             if peak <= 1e-10 {
                 break;
             }
-            let dt = (total - elapsed).min(if r.high { 0.5 / peak } else { 1. / peak });
-            if elapsed + dt == elapsed {
-                return Err(LIMIT.into());
+            // Long exposures can exceed 20,000 updates. Accumulate time in
+            // double precision and retain the same local CFL step throughout.
+            let curved = !distance.is_empty();
+            let mut dt = ((total - elapsed) as f32).min(if r.high || (curved && !cvd) {
+                0.5 / peak
+            } else {
+                1. / peak
+            });
+            if multiple_rates {
+                for (&k, &rate) in self.band.iter().zip(&speed) {
+                    // Let different columns cross their interfaces in the
+                    // same update. Limit excess time to less than half a
+                    // cell in the next film, so no interface can be skipped.
+                    let ratio = self.next_rate_ratio(k, r);
+                    if rate > 0. && ratio != 1. {
+                        dt = dt.min((1. - self.progress[k] + 0.49 / ratio) / rate);
+                    }
+                }
             }
-            elapsed += dt;
+            if elapsed + f64::from(dt) == elapsed {
+                return Err("반응 속도에 비해 시간 간격이 너무 작습니다".into());
+            }
+            elapsed += f64::from(dt);
             rounds += 1;
             changed.clear();
             for (&k, &rate) in self.band.iter().zip(&speed) {
                 if rate <= 0. {
                     continue;
                 }
-                let f = self.progress[k] + rate * dt;
-                if f >= 0.5 - 1e-6 {
-                    changed.push((k, f - 1.));
+                let mut f = self.progress[k] + rate * dt;
+                // CVD can receive flux from several walls during closure.
+                // The leading edge cannot outrun free-space growth at full
+                // supply, even where different faces meet on a staircase.
+                if curved && cvd {
+                    let reach = elapsed as f32 * max_speed + initial_offset * pitch;
+                    f = f.min((1. + (reach - distance[k]) / pitch).max(-0.5));
+                }
+                let ratio = if multiple_rates {
+                    self.next_rate_ratio(k, r)
+                } else {
+                    1.
+                };
+                let threshold = if ratio != 1. { 1. } else { 0.5 };
+                if f >= threshold - 1e-6 {
+                    // Initialize all newly exposed sites before any face
+                    // transfers its residual. Existing fronts keep their dose.
+                    if curved {
+                        for q in self.neighbors(k) {
+                            let m = self.cells[q] as usize;
+                            if !self.seen[q]
+                                && (if r.grow {
+                                    m == 0
+                                } else {
+                                    m < MATERIAL_CAP && r.rates[m] > 0.
+                                })
+                            {
+                                self.progress[q] = -0.5;
+                            }
+                        }
+                    }
+                    changed.push((k, f - 1., ratio));
                     self.progress[k] = 0.;
                     self.cells[k] = if r.grow { GROWN } else { 0 };
                 } else {
@@ -954,7 +1072,7 @@ impl Grid {
                 }
             }
             removed = changed.len();
-            for &(k, remainder) in &changed {
+            for &(k, remainder, ratio) in &changed {
                 let j = k % self.area;
                 let z = k / self.area;
                 if r.grow {
@@ -971,7 +1089,7 @@ impl Grid {
                 // Transfer signed subcell offsets to the next material front.
                 let vertical = if r.grow { k + self.area } else { k - self.area };
                 for q in self.neighbors(k) {
-                    if self.seen[q] || self.progress[q] != 0. {
+                    if self.seen[q] || (!curved && self.progress[q] != 0.) {
                         continue;
                     }
                     let m = self.cells[q];
@@ -984,7 +1102,7 @@ impl Grid {
                         if q != vertical && matches!(r.mode, Mode::Dry | Mode::Pvd) {
                             continue;
                         }
-                        let delta = if distance.is_empty() {
+                        let delta = if !curved {
                             0.
                         } else {
                             let axis = if k.abs_diff(q) == self.area {
@@ -997,12 +1115,26 @@ impl Grid {
                             // increasing distance signals a second, blocked
                             // front. In that case keep the local face pitch.
                             if d > 0. {
-                                (1. - d / self.pitch[axis]).clamp(0., 0.5)
+                                (1. - d / self.pitch[axis]).clamp(0., if cvd { 0.5 } else { 1. })
                             } else {
                                 0.
                             }
                         };
-                        self.progress[q] = (remainder + delta).clamp(-0.5, 0.49999);
+                        // Only the unused time crosses a vertical material
+                        // boundary. Convert it to progress at the new rate.
+                        let offset = if q == vertical && ratio != 1. {
+                            remainder.max(0.) * ratio
+                        } else {
+                            remainder + delta
+                        }
+                        .clamp(-0.5, 0.49999);
+                        // When several faces arrive together, the earliest
+                        // arrival wins, independent of traversal order.
+                        self.progress[q] = if curved {
+                            self.progress[q].max(offset)
+                        } else {
+                            offset
+                        };
                     }
                 }
             }
@@ -1025,10 +1157,11 @@ impl Grid {
         }
         Ok((next, rounds, sealed))
     }
-    fn save(&self, v: &mut Volume, mat: u8, max: usize) -> Result<()> {
+    fn save(&self, v: &mut Volume, mat: u8, max: usize, mask: &[bool]) -> Result<()> {
         let mut table = HashMap::new();
         let mut bytes = 0;
         let mut copy = HashMap::new();
+        let original = v.ids[0] as usize;
         for (i, id) in v.ids.iter_mut().enumerate() {
             if i % 8192 == 0 {
                 runtime::check()?;
@@ -1060,7 +1193,12 @@ impl Grid {
                 *id = key;
             }
         }
-        if self.uniform {
+        if self.uniform && !mask.is_empty() {
+            let old = intern(&mut table, &v.stacks[original], &mut bytes)?;
+            for (id, &active) in v.ids.iter_mut().zip(mask) {
+                *id = if active { 0 } else { old };
+            }
+        } else if self.uniform {
             v.ids.fill(0);
         }
         v.stacks = unpack(table);
@@ -1196,8 +1334,8 @@ impl Volume {
         if !mask.is_empty() && !mask.iter().any(|&v| v) {
             return Ok(());
         }
-        if !s.nominal().is_finite() || s.nominal() > 100000. {
-            return Err(LIMIT.into());
+        if !s.nominal().is_finite() {
+            return Err("공정 시간과 반응 속도를 확인하세요".into());
         }
         if matches!(s.op.as_str(), "etch" | "multi" | "hole") && self.repeat_etch(s, mask, max)? {
             return Ok(());
@@ -1234,24 +1372,19 @@ impl Volume {
                     1. + r.interface
                 }
         };
-        if !depth.is_finite() || depth > 1e7 {
-            return Err(LIMIT.into());
+        if !depth.is_finite() {
+            return Err("공정 깊이를 표현할 수 없습니다".into());
         }
         if total == 0. {
             return Ok(());
         }
-        let mut g = Grid::new(self, mask, &r, depth, max)?;
-        let (carry, n, sealed) = g.evolve(self, s, &r, total, self.carry.as_deref())?;
-        g.save(self, s.mat, max)?;
-        self.carry = Some(Arc::new(carry));
-        self.seal_nm = sealed;
-        self.physics_note = format!(
-            "표면 갱신 {n}회 · {} nm 기준",
-            (total * 100.).round() / 100.
+        // For very large rates, the reachable part of the grid is still
+        // bounded by the die, including any lateral mask padding.
+        let depth = depth.min(
+            (max as f32 * self.unit)
+                .max(10. * self.w.max(self.d) as f32 * self.pitch[0].max(self.pitch[1])),
         );
-        if s.op == "multi" {
-            self.physics_note = format!("표면 갱신 {n}회 · {}초", s.time_s());
-        }
+        self.transport(s, mask, &r, depth, total, max)?;
         if s.op == "spacer" {
             let mut etch = s.clone();
             etch.op = "etch".into();
@@ -1265,6 +1398,69 @@ impl Volume {
         }
         Ok(())
     }
+    fn transport(
+        &mut self,
+        s: &Step,
+        mask: &[bool],
+        r: &Recipe,
+        depth: f32,
+        total: f32,
+        max: usize,
+    ) -> Result<()> {
+        if !mask.is_empty() && !mask.iter().any(|&bit| bit) {
+            self.carry = None;
+            return Ok(());
+        }
+        let mask = if r.loading == 0. && mask.iter().all(|&bit| bit) {
+            &[]
+        } else {
+            mask
+        };
+        // On a solid plane every active growth site sees the reservoir
+        // directly. PVD is excluded because neighbouring rays can reflect.
+        let planar = r.grow
+            && r.rays.is_empty()
+            && !mask.is_empty()
+            && self
+                .carry
+                .as_ref()
+                .is_none_or(|c| c.uniform || c.cells.is_empty())
+            && self.ids.iter().all(|&id| id == self.ids[0])
+            && !self.stacks[self.ids[0] as usize].contains(&0);
+        let input = if planar { &[] } else { mask };
+        let plan = Layout::measure(self, input, r, depth, max);
+        let capacity = distance::capacity(52) / plan.nz;
+        if plan.area() > capacity {
+            let reach = depth.max(if r.loading > 0. { r.radius } else { 0. });
+            return self.split_field(mask, capacity, reach, r.rays.is_empty(), |v, bits| {
+                v.transport(s, bits, r, depth, total, max)
+            });
+        }
+        let mut g = Grid::new(self, input, r, plan)?;
+        let (mut carry, n, sealed) = g.evolve(self, s, r, total, self.carry.as_deref())?;
+        g.save(self, s.mat, max, mask)?;
+        if planar {
+            carry.uniform = false;
+            if let Some(&(_, z, f)) = carry.cells.first() {
+                carry.cells = mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &bit)| bit.then_some((i as u32, z, f)))
+                    .collect();
+            }
+        }
+        self.carry = Some(Arc::new(carry));
+        self.seal_nm = sealed;
+        self.physics_note = if s.op == "multi" {
+            format!("표면 갱신 {n}회 · {}초", s.time_s())
+        } else {
+            format!(
+                "표면 갱신 {n}회 · {} nm 기준",
+                (total * 100.).round() / 100.
+            )
+        };
+        Ok(())
+    }
 }
 
 #[test]
@@ -1274,7 +1470,9 @@ fn distance_axes_match_padded_storage() {
     let v = engine.run(&p, 0).unwrap();
     let mut recipe = Recipe::make(&Step::new("ald", 2, 2., -1), Mode::Ald);
     recipe.high = true;
-    let mut g = Grid::new(&v, &vec![true; v.w * v.d], &recipe, 3., 50).unwrap();
+    let mask = vec![true; v.w * v.d];
+    let plan = Layout::measure(&v, &mask, &recipe, 3., 50);
+    let mut g = Grid::new(&v, &mask, &recipe, plan).unwrap();
     g.pitch = [0.5, 1., 2.];
     g.cells.fill(0);
     let origin = g.area + g.stride + 1;

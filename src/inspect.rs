@@ -1,4 +1,5 @@
 use crate::{engine::Volume, render::Slice};
+#[cfg(test)]
 use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plane {
@@ -75,9 +76,11 @@ impl Plane {
 pub struct Opening {
     pub cd: [f32; 3],
     pub depth: f32,
+    #[cfg(test)]
     pub angle: f32,
     pub floor: f32,
 }
+#[cfg(test)]
 pub fn opening(v: &Volume, x: usize, y: usize) -> Option<Opening> {
     opening_axis(v, x, y, false)
 }
@@ -118,20 +121,24 @@ pub fn opening_axis(v: &Volume, x: usize, y: usize, yz: bool) -> Option<Opening>
     let top = (bottom..height).rev().find(|&z| width(z).is_some())?;
     let cd = [width(top)?, width((top + bottom) / 2)?, width(bottom)?];
     let depth = (top + 1 - bottom) as f32 * v.unit;
+    #[cfg(test)]
     let angle = ((top - bottom).max(1) as f32 * v.unit)
         .atan2((cd[0] - cd[2]) / 2.)
         .to_degrees();
     Some(Opening {
         cd,
         depth,
+        #[cfg(test)]
         angle,
         floor: bottom as f32 * v.unit,
     })
 }
+#[cfg(test)]
 pub fn conductive(v: &Volume, m: u8) -> bool {
     v.materials.kind(m as usize) == crate::model::Kind::Conductor
 }
 // Six-connected metal path, visiting whole vertical intervals at once.
+#[cfg(test)]
 pub fn connected(v: &Volume, a: [usize; 3], b: [usize; 3]) -> Result<bool, String> {
     for [x, y, z] in [a, b] {
         if x >= v.w || y >= v.d || !conductive(v, v.at(x, y, z)) {
