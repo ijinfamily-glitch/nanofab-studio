@@ -73,6 +73,44 @@ impl Volume {
         }
         a
     }
+    // For solid columns the top face and the drop to the lowest neighbour
+    // cover all exposed materials. Aggregate that range once per stack.
+    // A cavity requires the full connected-gas calculation instead.
+    fn exposed_set(&self) -> Result<u32, String> {
+        if self.stacks.iter().any(|c| c.contains(&0)) {
+            return Ok(u32::MAX);
+        }
+        let mut low: Vec<_> = self
+            .stacks
+            .iter()
+            .map(|c| c.len().saturating_sub(1))
+            .collect();
+        for (i, &id) in self.ids.iter().enumerate() {
+            if i.is_multiple_of(65536) {
+                crate::runtime::check()?;
+            }
+            let mut edge = |other: u32| {
+                if id != other {
+                    let (a, b) = (id as usize, other as usize);
+                    low[a] = low[a].min(self.stacks[b].len());
+                    low[b] = low[b].min(self.stacks[a].len());
+                }
+            };
+            if !i.is_multiple_of(self.w) {
+                edge(self.ids[i - 1]);
+            }
+            if i >= self.w {
+                edge(self.ids[i - self.w]);
+            }
+        }
+        let mut materials = 0;
+        for (c, z) in self.stacks.iter().zip(low) {
+            for &m in &c[z..] {
+                materials |= 1u32 << m;
+            }
+        }
+        Ok(materials)
+    }
     // The last material transition at this coordinate, including replacements.
     pub(crate) fn last_change(
         p: &Project,
@@ -299,10 +337,116 @@ impl Volume {
         self.stacks = unpack(lookup);
         Ok(())
     }
+    // An unchanged front cannot improve a neighbour on a later round.
+    // Snapshot each wave so no wall can travel over n cells.
+    fn advance_edges(
+        &self,
+        heights: &mut [u32],
+        n: usize,
+        update: impl Fn(u32, usize, u32, u32) -> u32,
+    ) -> Result<(), String> {
+        let len = heights.len();
+        let mut wave = Vec::new();
+        for (i, &h) in heights.iter().enumerate() {
+            if i.is_multiple_of(65536) {
+                crate::runtime::check()?;
+            }
+            if neighbors(i, self.w, len)
+                .into_iter()
+                .flatten()
+                .any(|j| update(h, j, heights[j], 1) != heights[j])
+            {
+                wave.push((i as u32, h));
+            }
+        }
+        let mut queued = vec![false; len];
+        let mut next = Vec::new();
+        for step in 1..=n as u32 {
+            if wave.is_empty() {
+                break;
+            }
+            crate::runtime::check()?;
+            for (i, h) in wave.drain(..) {
+                for j in neighbors(i as usize, self.w, len).into_iter().flatten() {
+                    let candidate = update(h, j, heights[j], step);
+                    if candidate != heights[j] {
+                        heights[j] = candidate;
+                        if !queued[j] {
+                            queued[j] = true;
+                            next.push((j as u32, 0));
+                        }
+                    }
+                }
+            }
+            for (i, h) in &mut next {
+                *h = heights[*i as usize];
+                queued[*i as usize] = false;
+            }
+            std::mem::swap(&mut next, &mut wave);
+        }
+        Ok(())
+    }
+    // On a cubic grid a lateral step costs exactly one layer of vertical
+    // growth. Start with the final vertical heights and propagate only
+    // improvements.
+    fn grow_edges(&mut self, mat: u8, n: usize, max: usize) -> Result<(), String> {
+        let mut heights: Vec<u32> = self
+            .ids
+            .par_iter()
+            .map(|&id| {
+                let h = self.stacks[id as usize].len();
+                if h == 0 {
+                    0
+                } else {
+                    (h + n) as u32
+                }
+            })
+            .collect();
+        self.advance_edges(&mut heights, n, |h, _, old, _| old.max(h.saturating_sub(1)))?;
+        self.resize_columns(mat, heights, max)
+    }
+
+    // A continuous top film stays continuous during unmasked erosion:
+    // the next height is the lowest of the neighbours and the receding
+    // roof, clipped at the first non-target material. Add t to wet heights
+    // at round t so that vertical removal costs no full-field sweeps.
+    fn etch_edges(&mut self, s: &Step, n: usize, max: usize) -> Result<bool, String> {
+        let mut floors = Vec::with_capacity(self.stacks.len());
+        for col in &self.stacks {
+            let z = col.iter().rposition(|&m| m != s.mat).map_or(0, |i| i + 1);
+            if col[..z].iter().any(|&m| m == 0 || m == s.mat) {
+                return Ok(false);
+            }
+            floors.push(z as u32);
+        }
+        let vertical = u32::from(s.op != "lateral");
+        let floor = |j: usize| floors[self.ids[j] as usize];
+        let mut heights: Vec<_> = self
+            .ids
+            .iter()
+            .map(|&id| self.stacks[id as usize].len() as u32)
+            .collect();
+        self.advance_edges(&mut heights, n, |h, j, old, step| {
+            old.min((h + vertical).max(floor(j) + step * vertical))
+        })?;
+        for (i, h) in heights.iter_mut().enumerate() {
+            *h = h.saturating_sub(n as u32 * vertical).max(floor(i));
+        }
+        self.resize_columns(s.mat, heights, max)?;
+        Ok(true)
+    }
+
     // Weighted six-neighbour growth on continuous columns. At distance t,
     // the best wall can arrive vertically or from a neighbour at t - pitch.
     // Store only the layers still needed. Heights are in tenths of a nm.
     fn grow(&mut self, m: u8, n: usize, mask: &[bool], max: usize) -> Result<(), String> {
+        if self.pitch == [self.unit; 3]
+            && mask.is_empty()
+            && n >= 4
+            && self.ids.len() <= crate::distance::capacity(37)
+        {
+            return self.grow_edges(m, n, max);
+        }
         let [x, y, z] = self.pitch.map(crate::grid::ticks);
         let distance = n * z;
         let quantum = crate::grid::ticks(crate::grid::mask_pitch(self.pitch));
@@ -371,9 +515,9 @@ impl Volume {
             };
             *h = ((*h as usize + rem + z / 2) / z) as u32;
         }
-        self.extend_columns(m, heights, max)
+        self.resize_columns(m, heights, max)
     }
-    fn extend_columns(&mut self, m: u8, heights: Vec<u32>, max: usize) -> Result<(), String> {
+    fn resize_columns(&mut self, m: u8, heights: Vec<u32>, max: usize) -> Result<(), String> {
         debug_assert_eq!(heights.len(), self.ids.len());
         let mut table = HashMap::new();
         let mut lookup = HashMap::new();
@@ -406,15 +550,52 @@ impl Volume {
         self.stacks = unpack(lookup);
         Ok(())
     }
-    // Unpack only the occupied height and the growth margin. Closed air stays zero.
     fn surface(&mut self, s: &Step, n: usize, mask: &[bool], max: usize) -> Result<(), String> {
+        if mask.is_empty()
+            && n >= 4
+            && self.ids.len() > 120_000
+            && self.solve_reflections(|tile| tile.surface_full(s, n, &[], max))?
+        {
+            return Ok(());
+        }
+        self.surface_full(s, n, mask, max)
+    }
+    // Unpack only the occupied height and the growth margin. Closed air stays zero.
+    fn surface_full(
+        &mut self,
+        s: &Step,
+        n: usize,
+        mask: &[bool],
+        max: usize,
+    ) -> Result<(), String> {
         let op = s.op.as_str();
         let grow = matches!(op, "ald" | "coat" | "metal" | "spacer" | "cvd" | "pvd");
         if grow && self.stacks.iter().all(|c| !c.contains(&0)) {
             return self.grow(s.mat, n, mask, max);
         }
+        if matches!(op, "wet" | "release" | "lateral")
+            && mask.is_empty()
+            && self.pitch == [self.unit; 3]
+            && n >= 4
+            && self.ids.len() <= crate::distance::capacity(37)
+            && self.etch_edges(s, n, max)?
+        {
+            return Ok(());
+        }
         let h = self.height() + if grow { n } else { 0 } + 1;
-        if self.pitch != [self.unit; 3] || op == "strip" || h * self.ids.len() > MAX_SURFACE_CELLS {
+        // A dense sweep visits the full depth once per removed layer.
+        // For repeated sections keep only one copy and reuse the column
+        // dictionary even if the dense buffer itself would fit.
+        if self.section_size(mask, true) != [self.w, self.d] {
+            return self.split_field(mask, (self.w + 2) * (self.d + 2), 0., true, |tile, bits| {
+                crate::compressed::apply(tile, s, n, bits, max)
+            });
+        }
+        if self.pitch != [self.unit; 3]
+            || op == "strip"
+            || h * self.ids.len() > MAX_SURFACE_CELLS
+            || h * self.ids.len() * n > MAX_SURFACE_CELLS && self.stacks.len() <= 256
+        {
             return crate::compressed::apply(self, s, n, mask, max);
         }
         let mut a = vec![0u8; h * self.ids.len()];
@@ -1659,4 +1840,67 @@ fn linked_and_extracted_w_examples_agree_on_every_column() {
             assert_eq!(a.col(x, y), b.col(x, y));
         }
     }
+}
+
+#[test]
+fn sparse_waves_match_full_sweeps_on_irregular_films() {
+    for (w, d) in [(1, 29), (27, 1), (23, 19)] {
+        let mut v = Volume::new(&Die {
+            w,
+            d,
+            unit: 0.5,
+            ..Default::default()
+        });
+        v.stacks = (0..41)
+            .map(|i| {
+                let mut col = vec![1; i % 7];
+                col.resize(col.len() + i % 13, 2);
+                col
+            })
+            .collect();
+        for (i, id) in v.ids.iter_mut().enumerate() {
+            *id = ((i * i + i / 7 + 9 * (i / w)) % v.stacks.len()) as u32;
+        }
+        let all = vec![true; w * d];
+        for n in [4, 7, 15] {
+            for op in ["ald", "lateral", "wet", "release"] {
+                let mut sparse = v.clone();
+                let mut full = v.clone();
+                let step = Step::new(op, 2, n as f32 * 0.5, -1);
+                sparse.surface(&step, n, &[], 100).unwrap();
+                if op == "ald" {
+                    full.grow(2, n, &all, 100).unwrap();
+                } else {
+                    crate::compressed::apply(&mut full, &step, n, &all, 100).unwrap();
+                }
+                for i in 0..w * d {
+                    assert_eq!(
+                        sparse.col(i % w, i / w),
+                        full.col(i % w, i / w),
+                        "{op} {w}x{d} {n} at {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exposed_materials_include_walls_and_conservatively_handle_voids() {
+    let mut v = Volume::new(&Die {
+        w: 2,
+        d: 1,
+        unit: 0.5,
+        ..Default::default()
+    });
+    v.stacks = vec![vec![1, 3, 2], vec![1, 2]];
+    v.ids[1] = 1;
+    assert_eq!(v.exposed_set().unwrap(), 1 << 2);
+    v.stacks[1].pop();
+    assert_eq!(v.exposed_set().unwrap(), (1 << 1) | (1 << 2) | (1 << 3));
+    let wet = Step::new("wet", 3, 5., -1);
+    assert!(!v.etch_edges(&wet, 10, 100).unwrap());
+    v.stacks[0][1] = 0;
+    assert_eq!(v.exposed_set().unwrap(), u32::MAX);
+    assert!(!v.etch_edges(&wet, 10, 100).unwrap());
 }

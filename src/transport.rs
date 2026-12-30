@@ -1205,8 +1205,7 @@ impl Grid {
         Ok(())
     }
 }
-// Only fold exact repeats in a flat, solid input. A masked rim that stays
-// solid separates every pair of tiles throughout a removal-only process.
+// Shortest exact repeating block of at least three cells, or the full span.
 fn period(n: usize, equal: impl Fn(usize, usize) -> bool) -> usize {
     let mut prefix = vec![0; n];
     for i in 1..n {
@@ -1227,6 +1226,8 @@ fn period(n: usize, equal: impl Fn(usize, usize) -> bool) -> usize {
     }
 }
 impl Volume {
+    // Only fold exact repeats in a flat, solid input. A masked rim that stays
+    // solid separates every pair of tiles throughout a removal-only process.
     fn repeat_etch(&mut self, s: &Step, mask: &[bool], max: usize) -> Result<bool> {
         let (w, d) = (self.w, self.d);
         if mask.is_empty()
@@ -1356,6 +1357,22 @@ impl Volume {
             }
         };
         let r = Recipe::make(s, mode);
+        if (!r.grow || r.seed != 0) && self.carry.as_ref().is_none_or(|c| c.cells.is_empty()) {
+            let exposed = self.exposed_set()?;
+            let reacts = if r.grow {
+                exposed & (1 << r.seed) != 0
+            } else {
+                r.rates
+                    .iter()
+                    .enumerate()
+                    .any(|(m, &rate)| rate > 0. && exposed & (1 << m) != 0)
+            };
+            if !reacts {
+                self.carry = None;
+                self.physics_note = "반응 가능한 노출면 없음".into();
+                return Ok(());
+            }
+        }
         let total = if s.op == "multi" {
             s.time_s() / 60.
         } else {
@@ -1430,7 +1447,14 @@ impl Volume {
         let input = if planar { &[] } else { mask };
         let plan = Layout::measure(self, input, r, depth, max);
         let capacity = distance::capacity(52) / plan.nz;
-        if plan.area() > capacity {
+        // Extruded trenches need just one cross section, even when the
+        // whole volume would fit. Keep the full stencil for iterative
+        // relaxation and all ray tracing, including reflected rays.
+        let extruded = !plan.uniform
+            && !r.high
+            && r.rays.is_empty()
+            && self.section_size(mask, true) != [self.w, self.d];
+        if plan.area() > capacity || extruded {
             let reach = depth.max(if r.loading > 0. { r.radius } else { 0. });
             return self.split_field(mask, capacity, reach, r.rays.is_empty(), |v, bits| {
                 v.transport(s, bits, r, depth, total, max)
@@ -1535,5 +1559,47 @@ fn repeating_mixed_stack_matches_full() {
             tile.col(j % tile.w, j / tile.w),
             full.col(j % tile.w, j / tile.w)
         );
+    }
+}
+
+#[test]
+fn extruded_trench_matches_full_transport_including_fractional_progress() {
+    let mut input = Volume::new(&Die {
+        w: 31,
+        d: 9,
+        unit: 0.5,
+        ..Default::default()
+    });
+    input.stacks = vec![vec![1; 30], vec![1; 11]];
+    for row in input.ids.chunks_mut(input.w) {
+        row[8..21].fill(1);
+    }
+    for (op, mat, mode) in [
+        ("ald", 2, Mode::Ald),
+        ("cvd", 2, Mode::Cvd),
+        ("wet", 1, Mode::Wet),
+    ] {
+        let mut s = Step::new(op, mat, 2.5, -1);
+        s.params.insert("physics".into(), 1.);
+        let r = Recipe::make(&s, mode);
+        let mut section = input.clone();
+        section.transport(&s, &[], &r, 5., 2.5, 100).unwrap();
+        let mut full = input.clone();
+        let plan = Layout::measure(&full, &[], &r, 5., 100);
+        let mut g = Grid::new(&full, &[], &r, plan).unwrap();
+        let (mut carry, _, seal) = g.evolve(&full, &s, &r, 2.5, None).unwrap();
+        g.save(&mut full, mat, 100, &[]).unwrap();
+        assert_eq!(section.seal_nm, seal);
+        for i in 0..input.ids.len() {
+            assert_eq!(
+                section.col(i % input.w, i / input.w),
+                full.col(i % input.w, i / input.w),
+                "{op} {i}"
+            );
+        }
+        let mut actual = section.carry.unwrap().cells.clone();
+        carry.cells.sort_by_key(|&(i, z, _)| (i, z));
+        actual.sort_by_key(|&(i, z, _)| (i, z));
+        assert!(actual == carry.cells, "{op} carry mismatch");
     }
 }

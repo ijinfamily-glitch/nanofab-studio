@@ -69,9 +69,70 @@ impl Patch {
 }
 
 impl Volume {
+    // In an even, mirror-symmetric period, the two columns across each
+    // reflection plane are identical. For max-height dilation, six-face
+    // growth and etching, that is exactly the closed edge of half a period.
+    // Do not use this for directional flux, fractional history or masks.
+    pub(in crate::engine) fn solve_reflections(
+        &mut self,
+        solve: impl FnOnce(&mut Volume) -> Result<()>,
+    ) -> Result<bool> {
+        if self.carry.is_some() || self.stacks.len() == 1 {
+            return Ok(false);
+        }
+        let (w, d) = (self.w, self.d);
+        let row = |y: usize| &self.ids[y * w..(y + 1) * w];
+        let py = period(d, |a, b| row(a) == row(b));
+        let h = if py.is_multiple_of(2) && (0..py / 2).all(|y| row(y) == row(py - 1 - y)) {
+            py / 2
+        } else {
+            d
+        };
+        runtime::check()?;
+        // A single non-flat row suggests a period. Verify every row,
+        // including the reflection, before discarding any columns.
+        let rows = self.ids.chunks_exact(w).take(h);
+        let px = rows
+            .clone()
+            .find(|r| r.iter().any(|&id| id != r[0]))
+            .map_or(w, |r| period(w, |a, b| r[a] == r[b]));
+        let l = if px.is_multiple_of(2)
+            && rows.into_iter().all(|r| {
+                r[px..] == r[..w - px] && r[..px / 2].iter().eq(r[px / 2..px].iter().rev())
+            }) {
+            px / 2
+        } else {
+            w
+        };
+        if (l, h) == (w, d) {
+            return Ok(false);
+        }
+        runtime::check()?;
+        let (mut tile, _) = Patch {
+            lo: [0; 2],
+            hi: [l, h],
+        }
+        .read(self, &[]);
+        solve(&mut tile)?;
+        runtime::check()?;
+        self.ids.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let y = y % (2 * h);
+            let start = y.min(2 * h - 1 - y) * l;
+            let src = &tile.ids[start..start + l];
+            for (i, part) in row.chunks_exact_mut(l).enumerate() {
+                part.copy_from_slice(src);
+                if i % 2 == 1 {
+                    part.reverse();
+                }
+            }
+        });
+        self.stacks = tile.stacks;
+        Ok(true)
+    }
+
     // A direction with identical cross sections has no transverse gradient.
     // Collapse it only for solvers without oblique rays or spatial history.
-    fn section_size(&self, mask: &[bool], fold: bool) -> [usize; 2] {
+    pub(in crate::engine) fn section_size(&self, mask: &[bool], fold: bool) -> [usize; 2] {
         if !fold
             || self
                 .carry
@@ -248,4 +309,34 @@ fn overlapping_tiles_retain_fractional_history_without_duplicate_edges() {
     for i in 0..mask.len() {
         assert_eq!(v.col(i % 32, i / 32), whole.col(i % 32, i / 32));
     }
+}
+
+#[test]
+fn mirrored_repeats_require_every_row_and_preserve_the_closed_boundary() {
+    let mut v = Volume::new(&Die {
+        w: 18,
+        d: 10,
+        unit: 0.5,
+        ..Default::default()
+    });
+    v.stacks = vec![vec![1; 12], vec![], vec![1; 5]];
+    for (i, id) in v.ids.iter_mut().enumerate() {
+        let (x, y) = (i % 6, i / 18);
+        *id = ((x.min(5 - x) + y.min(9 - y)) % 3) as u32;
+    }
+    let mut full = v.clone();
+    let s = Step::new("ald", 2, 4., -1);
+    full.surface(&s, 8, &[], 50).unwrap();
+    let mut folded = v.clone();
+    assert!(folded
+        .solve_reflections(|tile| {
+            assert_eq!((tile.w, tile.d), (3, 5));
+            tile.surface(&s, 8, &[], 50)
+        })
+        .unwrap());
+    for i in 0..v.ids.len() {
+        assert_eq!(full.col(i % 18, i / 18), folded.col(i % 18, i / 18));
+    }
+    v.ids[25] = (v.ids[25] + 1) % 3;
+    assert!(!v.solve_reflections(|_| panic!("asymmetric input")).unwrap());
 }

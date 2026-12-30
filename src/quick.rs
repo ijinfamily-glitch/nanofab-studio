@@ -206,10 +206,8 @@ impl Studio {
                 self.mask = Some(self.p.steps[i].mask as usize);
             }
             Go::Add(i) => {
-                if let Err(e) = self.insert_after(
-                    self.index,
-                    composer::preset(OPS[i].0, !self.p.masks.is_empty()),
-                ) {
+                if let Err(e) = self.insert_after(self.index, composer::new_step(OPS[i].0, &self.p))
+                {
                     self.message(Err(e));
                 }
             }

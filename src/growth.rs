@@ -132,7 +132,6 @@ impl Volume {
     // Each contribution fills a continuous interval from the substrate.
     // No gas can be trapped, so we only need to track the highest cell.
     fn blanket_growth(&mut self, mat: u8, r: usize, max: usize) -> Result<(), String> {
-        let w = self.w;
         let top = self.height() as u32;
         if top == 0 {
             return Ok(());
@@ -140,7 +139,18 @@ impl Volume {
         if top as usize + r > max {
             return Err("성장 높이가 도면 높이 한도를 넘습니다".into());
         }
-        let height = |i: usize| self.stacks[self.ids[i] as usize].len() as u32;
+        let out = self.spherical_surface(r, top, |h| h)?;
+        self.resize_columns(mat, out, max)
+    }
+
+    fn spherical_surface(
+        &self,
+        r: usize,
+        top: u32,
+        transform: impl Fn(u32) -> u32,
+    ) -> Result<Vec<u32>, String> {
+        let w = self.w;
+        let height = |i: usize| transform(self.stacks[self.ids[i] as usize].len() as u32);
         let mut out = Vec::with_capacity(self.ids.len());
         let mut edges = Vec::with_capacity(self.d);
         for y in 0..self.d {
@@ -198,7 +208,57 @@ impl Volume {
                 }
             });
         }
-        self.extend_columns(mat, out, max)
+        Ok(out)
+    }
+
+    // Bare silicon has two spherical fronts. Dilating the gas down into
+    // the silicon gives the consumed interface, dilating silicon up into
+    // the gas gives the outer film. Both require the full reaction depth
+    // behind every exposed face, including along both sidewall normals.
+    fn bare_oxide(
+        &mut self,
+        mat: u8,
+        inward: usize,
+        outward: usize,
+        max: usize,
+    ) -> Result<bool, String> {
+        if self
+            .stacks
+            .iter()
+            .any(|c| c.len() <= inward || !c.iter().copied().all(silicon))
+        {
+            return Ok(false);
+        }
+        let height = |i: usize| self.stacks[self.ids[i] as usize].len();
+        for (i, &id) in self.ids.iter().enumerate() {
+            if i.is_multiple_of(65536) {
+                runtime::check()?;
+            }
+            let h = self.stacks[id as usize].len();
+            for (stride, pos, len) in [(1, i % self.w, self.w), (self.w, i / self.w, self.d)] {
+                if pos > 0
+                    && height(i - stride) < h
+                    && (pos + inward >= len || (1..=inward).any(|j| height(i + j * stride) < h))
+                {
+                    return Ok(false);
+                }
+                if pos + 1 < len
+                    && height(i + stride) < h
+                    && (pos < inward || (1..=inward).any(|j| height(i - j * stride) < h))
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let roof = self.height() as u32 + 1;
+        let mut inner = self.spherical_surface(inward, roof, |h| roof - h)?;
+        for z in &mut inner {
+            *z = roof.saturating_sub(*z);
+        }
+        let outer = self.spherical_surface(outward, roof - 1, |h| h)?;
+        self.resize_columns(mat, inner, max)?;
+        self.resize_columns(mat, outer, max)?;
+        Ok(true)
     }
 
     pub(super) fn rounded_growth(
@@ -218,18 +278,49 @@ impl Volume {
         if nm <= 0. || (!mask.is_empty() && !mask.contains(&true)) {
             return Ok(());
         }
+        let seed = s.param("seedMat", 1.) as u8;
+        let extra = s.param("extraSeed", 0.) as u8;
+        let seeded = (nm - s.param("seedDelayNm", 0.)).max(0.);
+        let unseeded = (nm - s.param("otherDelayNm", 0.)).max(0.) * s.param("leakPct", 0.) * 0.01;
+        let mut blanket = s.op == "deposit";
+        if matches!(s.op.as_str(), "selective" | "epi") {
+            let surfaces = self.exposed_set()?;
+            let seeds = (1u32 << seed) | (1u32 << extra);
+            if (seeded == 0. || surfaces & seeds == 0) && (unseeded == 0. || surfaces & !seeds == 0)
+            {
+                self.physics_note = "성장 가능한 노출면 없음".into();
+                return Ok(());
+            }
+            blanket = s.op == "selective" && seeded == nm && surfaces & !seeds == 0;
+        }
         // Only equal face radii and solid columns admit the spherical
         // envelope. Bound the arc table and worst-case edge storage.
         let radius = (nm / u).round() as usize;
-        if s.op == "deposit"
-            && mask.is_empty()
+        let isotropic = mask.iter().all(|&active| active)
             && ratio == 1.
             && self.pitch == [u; 3]
-            && radius <= 256
+            && radius <= 256;
+        let inward = (nm * consume / u).round() as usize;
+        if oxide
+            && s.physics() == 0
+            && isotropic
+            && self.ids.len() <= distance::capacity(24)
+            && self.bare_oxide(s.mat, inward, radius.saturating_sub(inward), max)?
+        {
+            self.physics_note = format!("노출면 성장 · 평면 {nm:.2} nm · 측방 100%");
+            return Ok(());
+        }
+        if blanket
+            && isotropic
             && self.stacks.iter().all(|c| !c.contains(&0))
             && self.ids.len() <= distance::capacity(20)
         {
-            self.blanket_growth(s.mat, radius, max)?;
+            if self.ids.len() <= 120_000
+                || radius < 4
+                || !self.solve_reflections(|tile| tile.blanket_growth(s.mat, radius, max))?
+            {
+                self.blanket_growth(s.mat, radius, max)?;
+            }
             self.physics_note = format!("노출면 성장 · 평면 {nm:.2} nm · 측방 100%");
             return Ok(());
         }
@@ -250,17 +341,23 @@ impl Volume {
             })
             .min()
             .unwrap_or(0);
+        // Surface oxide can lead to silicon below it. 'bottom' already
+        // includes that interface, even through a pre-existing oxide film.
+        if oxide
+            && !self
+                .stacks
+                .iter()
+                .any(|c| c[bottom.saturating_sub(1)..].iter().copied().any(silicon))
+        {
+            self.physics_note = "산화 가능한 실리콘 노출면 없음".into();
+            return Ok(());
+        }
         let low = bottom.saturating_sub(1 + if oxide { layers } else { 0 });
         let nz = (h + layers).min(max + 1) - low + 2;
         let stride = self.w + 2;
         let area = stride * (self.d + 2);
         let capacity = distance::capacity(52) / nz;
-        if self.ids.len() > 1 && self.stacks.len() == 1 && mask.iter().all(|&b| b) {
-            return self.split_field(mask, 9, reach, true, |v, bits| {
-                v.rounded_growth(s, bits, max)
-            });
-        }
-        if area > capacity {
+        if area > capacity || self.section_size(mask, true) != [self.w, self.d] {
             return self.split_field(mask, capacity, reach, true, |v, bits| {
                 v.rounded_growth(s, bits, max)
             });
@@ -295,10 +392,6 @@ impl Volume {
             }
         }
         drop((outside, keys));
-        let seed = s.param("seedMat", 1.) as u8;
-        let extra = s.param("extraSeed", 0.) as u8;
-        let seeded = (nm - s.param("seedDelayNm", 0.)).max(0.);
-        let unseeded = (nm - s.param("otherDelayNm", 0.)).max(0.) * s.param("leakPct", 0.) * 0.01;
         for (i, &id) in self.ids.iter().enumerate() {
             if i.is_multiple_of(4096) {
                 runtime::check()?;
@@ -412,6 +505,51 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_oxide_matches_all_sources_and_rejects_thin_walls() {
+        let mut v = Volume::new(&Die {
+            w: 43,
+            d: 37,
+            unit: 0.5,
+            ..Default::default()
+        });
+        v.stacks = vec![vec![1; 32], vec![1; 12]];
+        for (i, id) in v.ids.iter_mut().enumerate() {
+            let (x, y) = (i % v.w, i / v.w);
+            *id = u32::from(x.abs_diff(23).pow(2) + y.abs_diff(17).pow(2) < 64);
+        }
+        for nm in [2., 5., 9.] {
+            let s = Step::new("oxide", 2, nm, -1);
+            let mut fast = v.clone();
+            fast.rounded_growth(&s, &[], 80).unwrap();
+            // Check both interfaces against every source, including exact
+            // radius ties where a single winning-front queue can lose a seed.
+            let inward = (nm * 0.44 / v.unit).round() as usize;
+            let outward = (nm / v.unit).round() as usize - inward;
+            for i in 0..v.ids.len() {
+                let (x, y) = (i % v.w, i / v.w);
+                let (mut inner, mut outer) = (usize::MAX, 0);
+                for (j, &id) in v.ids.iter().enumerate() {
+                    let h = v.stacks[id as usize].len();
+                    let d2 = x.abs_diff(j % v.w).pow(2) + y.abs_diff(j / v.w).pow(2);
+                    if d2 <= inward * inward {
+                        inner = inner.min(h - (inward * inward - d2).isqrt());
+                    }
+                    if d2 <= outward * outward {
+                        outer = outer.max(h + (outward * outward - d2).isqrt());
+                    }
+                }
+                let mut expected = vec![1; inner];
+                expected.resize(outer, 2);
+                assert_eq!(fast.col(x, y), expected, "{x} {y} {nm}");
+            }
+        }
+        v.ids[17 * v.w + 23] = 0;
+        assert!(!v.bare_oxide(2, 4, 6, 80).unwrap());
+        v.stacks[0].push(2);
+        assert!(!v.bare_oxide(2, 1, 1, 80).unwrap());
+    }
 
     #[test]
     fn blanket_matches_all_sources_including_empty_columns_and_boundaries() {

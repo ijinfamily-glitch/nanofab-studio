@@ -531,3 +531,130 @@ mod continuity {
         }
     }
 }
+
+// Opt-in release survey. Each operation starts from the same cached input.
+// Bound long solves via the same cancellation ticket used by live previews.
+#[test]
+#[ignore = "manual fine-grid process timings"]
+fn fine_grid_survey() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let limit = std::env::var("NANOFAB_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3000);
+    let cases = std::env::var("NANOFAB_CASES").unwrap_or("0.5,0.2,0.1,nand".into());
+    let ops = std::env::var("NANOFAB_OPS").unwrap_or_default();
+    let mut cancelled = Vec::new();
+    for case in cases.split(',') {
+        let nand = case.starts_with("nand");
+        let p = if nand {
+            Project::automatic_example(2)
+                .resampled(if case == "nand1" { 0.1 } else { 0.5 })
+                .unwrap()
+        } else {
+            let mut layout = trench();
+            let pitch = if let Some(pitch) = case.strip_prefix("via") {
+                layout.die.d = 60;
+                layout.masks[0].rects.clear();
+                layout.masks[0].circles = vec![[39., 27., 16.]];
+                pitch
+            } else {
+                case
+            };
+            layout.resampled(pitch.parse().unwrap()).unwrap()
+        };
+        let mut engine = Engine::default();
+        let input = engine.run(&p, p.steps.len() - 1).unwrap();
+        for &(op, _) in OPS {
+            if !ops.is_empty() && !ops.split(',').any(|name| op == name) {
+                continue;
+            }
+            let mut v = if op == "base" {
+                Volume::new(&p.die)
+            } else {
+                (*input).clone()
+            };
+            let mut s = if std::env::var("NANOFAB_MODE").as_deref() == Ok("original") {
+                composer::preset(op, true)
+            } else {
+                composer::new_step(op, &p)
+            };
+            let target = if nand { 10 } else { 1 };
+            match op {
+                "etch" | "hole" | "wet" | "lateral" | "release" | "strip" | "clean" | "anneal"
+                | "recess" => {
+                    s.mat = target;
+                    s.params.remove("timeSec");
+                }
+                "base" => s = p.steps[0].clone(),
+                "multi" => {
+                    s.rates.clear();
+                    s.rates.insert(target.to_string(), 20.);
+                }
+                "fill" => s.nm = input.height() as f32 * v.unit,
+                "expose" | "develop" | "ash" => {
+                    v.apply(&p, &Step::new("resist", 9, 20., -1)).unwrap();
+                    if op == "develop" {
+                        v.apply(&p, &Step::new("expose", 9, 5., 0)).unwrap();
+                    }
+                }
+                _ => {}
+            }
+            let mut project = p.clone();
+            if op == "base" {
+                project.steps.truncate(1);
+            } else {
+                project.steps.push(s.clone());
+            }
+            project.validate().unwrap();
+            let ticket: crate::runtime::Ticket = Default::default();
+            crate::runtime::begin(ticket.clone(), 0);
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let timer = std::thread::spawn(move || {
+                if matches!(
+                    rx.recv_timeout(Duration::from_millis(limit)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    ticket.store(1, Ordering::Relaxed);
+                }
+            });
+            let start = Instant::now();
+            let result = v.apply(&p, &s);
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            drop(tx);
+            timer.join().unwrap();
+            crate::runtime::begin(Default::default(), 0);
+            let status = match result {
+                Err(e) if e == "공정 계산 취소" => {
+                    cancelled.push(format!("{case}/{op}"));
+                    e
+                }
+                Err(e) => panic!("{case}/{op} {e}"),
+                Ok(()) => {
+                    let hash = |x: &[u8]| {
+                        let mut h = DefaultHasher::new();
+                        x.hash(&mut h);
+                        h.finish()
+                    };
+                    let keys: Vec<_> = v.stacks.iter().map(|c| hash(c)).collect();
+                    let mut h = DefaultHasher::new();
+                    for &k in &v.ids {
+                        keys[k as usize].hash(&mut h);
+                    }
+                    format!(
+                        "{:016x} h={} {} {:?}",
+                        h.finish(),
+                        v.height(),
+                        v.physics_note,
+                        v.seal_nm
+                    )
+                }
+            };
+            eprintln!("GRID {case} {op} {ms:.3} {status}");
+        }
+    }
+    assert!(
+        cancelled.is_empty(),
+        "timed out after {limit} ms: {cancelled:?}"
+    );
+}

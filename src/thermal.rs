@@ -37,28 +37,41 @@ impl Volume {
             let mut moved = false;
             for sub in 0..4 {
                 let phase = (pass + sub) % 4;
-                let axis = phase / 2;
-                let stride = [1, self.w][axis];
-                let len = [self.w, self.d][axis];
-                for i in 0..n - stride {
-                    let k = i / stride % len;
-                    if k + 1 == len || k % 2 != phase % 2 {
-                        continue;
-                    }
-                    let (a, b) = if height[i] > height[i + stride] {
-                        (i, i + stride)
-                    } else {
-                        (i + stride, i)
-                    };
-                    if floor[b] == usize::MAX || height[a] <= floor[a] || height[a] <= height[b] + 1
-                    {
-                        continue;
-                    }
-                    let delta = ((height[a] - height[b]) / 2).min(height[a] - floor[a]);
-                    height[a] -= delta;
-                    height[b] += delta;
-                    moved = true;
-                }
+                // Pairs in one phase are disjoint. Process whole rows or
+                // pairs of rows together, keeping the four phases ordered.
+                let parity = phase % 2;
+                let w = self.w;
+                let (offset, chunk, stride) = if phase < 2 {
+                    (0, w, 1)
+                } else {
+                    (parity * w, 2 * w, w)
+                };
+                moved |= height[offset..]
+                    .par_chunks_exact_mut(chunk)
+                    .zip(floor[offset..].par_chunks_exact(chunk))
+                    .map(|(row, pinned)| {
+                        let mut changed = false;
+                        let (first, step) = if phase < 2 { (parity, 2) } else { (0, 1) };
+                        for i in (first..chunk - stride).step_by(step) {
+                            let (a, b) = if row[i] > row[i + stride] {
+                                (i, i + stride)
+                            } else {
+                                (i + stride, i)
+                            };
+                            if pinned[b] == usize::MAX
+                                || row[a] <= pinned[a]
+                                || row[a] <= row[b] + 1
+                            {
+                                continue;
+                            }
+                            let delta = ((row[a] - row[b]) / 2).min(row[a] - pinned[a]);
+                            row[a] -= delta;
+                            row[b] += delta;
+                            changed = true;
+                        }
+                        changed
+                    })
+                    .reduce(|| false, |a, b| a || b);
             }
             if !moved {
                 break;
@@ -66,44 +79,77 @@ impl Volume {
         }
         // Quantize each connected film independently with error diffusion.
         // No material can leak between disconnected islands.
-        let mut queue = Vec::new();
-        for seed in 0..n {
-            if seed % 65536 == 0 {
-                crate::runtime::check()?;
+        let fractional = height.iter().any(|&h| h % SCALE != 0);
+        if fractional && !floor.contains(&usize::MAX) {
+            // On a full film the neighbour queue visits increasing x+y,
+            // then increasing y. Prefix the rounding error per diagonal
+            // to reproduce that order in two cache-friendly row scans.
+            let mut errors = vec![0; self.w + self.d - 1];
+            for (y, row) in height.chunks_exact(self.w).enumerate() {
+                for (x, &h) in row.iter().enumerate() {
+                    errors[x + y] += h % SCALE;
+                }
             }
-            if floor[seed] == usize::MAX {
-                continue;
-            }
-            queue.clear();
-            queue.push(seed);
-            floor[seed] = usize::MAX;
-            let mut j = 0;
             let mut remainder = SCALE / 2;
-            while j < queue.len() {
-                let i = queue[j];
-                j += 1;
-                let total = height[i] + remainder;
-                height[i] = total / SCALE * SCALE;
-                remainder = total % SCALE;
-                for q in neighbors(i, self.w, n).into_iter().flatten() {
-                    if floor[q] != usize::MAX {
-                        floor[q] = usize::MAX;
-                        queue.push(q);
+            for error in &mut errors {
+                let next = (remainder + *error) % SCALE;
+                *error = remainder;
+                remainder = next;
+            }
+            for (y, row) in height.chunks_exact_mut(self.w).enumerate() {
+                for (x, h) in row.iter_mut().enumerate() {
+                    let total = *h + errors[x + y];
+                    *h = total / SCALE * SCALE;
+                    errors[x + y] = total % SCALE;
+                }
+            }
+        } else if fractional {
+            let mut queue = Vec::new();
+            for seed in 0..n {
+                if seed % 65536 == 0 {
+                    crate::runtime::check()?;
+                }
+                if floor[seed] == usize::MAX {
+                    continue;
+                }
+                queue.clear();
+                queue.push(seed);
+                floor[seed] = usize::MAX;
+                let mut j = 0;
+                let mut remainder = SCALE / 2;
+                while j < queue.len() {
+                    let i = queue[j];
+                    j += 1;
+                    let total = height[i] + remainder;
+                    height[i] = total / SCALE * SCALE;
+                    remainder = total % SCALE;
+                    for q in neighbors(i, self.w, n).into_iter().flatten() {
+                        if floor[q] != usize::MAX {
+                            floor[q] = usize::MAX;
+                            queue.push(q);
+                        }
                     }
                 }
             }
         }
-        drop(queue);
         drop(floor);
         let mut table = HashMap::new();
         let mut seen = HashMap::new();
+        let mut last = None;
         let mut bytes = 0;
         for (i, id) in self.ids.iter_mut().enumerate() {
             if i % 65536 == 0 {
                 crate::runtime::check()?;
             }
             let key = (*id, height[i]);
+            if let Some((prior, idx)) = last {
+                if prior == key {
+                    *id = idx;
+                    continue;
+                }
+            }
             if let Some(&idx) = seen.get(&key) {
+                last = Some((key, idx));
                 *id = idx;
                 continue;
             }
@@ -112,6 +158,7 @@ impl Volume {
             trim(&mut c);
             *id = intern(&mut table, &c, &mut bytes)?;
             seen.insert(key, *id);
+            last = Some((key, *id));
         }
         self.stacks = unpack(table);
         Ok(())

@@ -43,6 +43,22 @@ pub(super) fn preset(op: &str, has_masks: bool) -> Step {
     s
 }
 
+// Only choose a mode for a newly created row. Files, copied steps and
+// previously edited drafts retain the user's recipe and exposure time.
+fn initial_mode(mut step: Step, die: &Die) -> Step {
+    if step.physics() > 0
+        && (die.axes().iter().any(|&pitch| pitch <= 0.5) || die.w * die.d > 120_000)
+    {
+        step.params.remove("physics");
+        step.params.remove("timeSec");
+    }
+    step
+}
+
+pub(super) fn new_step(op: &str, p: &Project) -> Step {
+    initial_mode(preset(op, !p.masks.is_empty()), &p.die)
+}
+
 const GROUPS: [&str; 4] = [
     "증착 · 성장",
     "리소그래피",
@@ -172,9 +188,12 @@ impl Sheet {
 }
 
 impl Composer {
-    fn select(&mut self, op: &str, masks: bool) {
+    fn select(&mut self, op: &str, project: &Project) {
         if self.draft.op != op {
-            let next = self.saved.remove(op).unwrap_or_else(|| preset(op, masks));
+            let next = self
+                .saved
+                .remove(op)
+                .unwrap_or_else(|| new_step(op, project));
             self.saved.insert(
                 self.draft.op.clone(),
                 std::mem::replace(&mut self.draft, next),
@@ -241,7 +260,7 @@ impl Studio {
             self.picked = None;
             self.open_composer(after);
             let c = self.composer.as_mut().unwrap();
-            c.draft = picked_step(k, mat, height);
+            c.draft = initial_mode(picked_step(k, mat, height), &self.p.die);
             if k == 5 {
                 let mut p = self.p.clone();
                 match insert(&mut p, after, c.draft.clone()).and_then(|_| {
@@ -278,7 +297,7 @@ impl Studio {
             focus: true,
             materials: self.p.materials.clone(),
             material_dialog: None,
-            draft: preset("deposit", !self.p.masks.is_empty()),
+            draft: new_step("deposit", &self.p),
             saved: Default::default(),
             live: Default::default(),
             error: String::new(),
@@ -417,7 +436,7 @@ impl Studio {
                         if down {
                             pos = (pos + 1) % hits.len();
                         }
-                        c.select(hits[pos], !p.masks.is_empty());
+                        c.select(hits[pos], p);
                         if enter {
                             add = true;
                         }
@@ -448,7 +467,7 @@ impl Studio {
                                                 response.scroll_to_me(None);
                                             }
                                             if response.clicked() && !on {
-                                                c.select(op, !p.masks.is_empty());
+                                                c.select(op, p);
                                             }
                                             if response.double_clicked() {
                                                 add = true;
@@ -713,13 +732,45 @@ mod tests {
         c.draft.invert = true;
         c.draft.params.insert("bias".into(), 5.);
         let expected = c.draft.clone();
-        c.select("cvd", true);
+        let p = example(2).resampled(0.5).unwrap();
+        c.select("cvd", &p);
+        assert_eq!(c.draft.physics(), 0);
         c.draft.nm = 50.;
-        c.select("ald", true);
+        c.select("ald", &p);
         assert_eq!(c.draft, expected);
-        c.select("cvd", true);
+        c.select("cvd", &p);
         assert_eq!(c.draft.nm, 50.);
     }
+    #[test]
+    fn new_heavy_steps_follow_grid_cost_without_rewriting_existing_recipes() {
+        let mut p = example(4);
+        p.die = Die {
+            w: 400,
+            d: 300,
+            unit: 1.,
+            ..Default::default()
+        };
+        let mut explicit = preset("cvd", false);
+        explicit.params.insert("physics".into(), 2.);
+        explicit.params.insert("timeSec".into(), 17.);
+        p.steps.push(explicit.clone());
+        for &op in crate::kinetics::OPS {
+            assert_eq!(new_step(op, &p).physics(), 1, "{op}");
+        }
+        p.die.pitch = Some([1., 1., 0.5]);
+        for &op in crate::kinetics::OPS {
+            let step = new_step(op, &p);
+            assert_eq!(step.physics(), 0, "{op}");
+            assert!(!step.params.contains_key("timeSec"));
+        }
+        p.die.pitch = None;
+        p.die.w += 1;
+        assert_eq!(new_step("etch", &p).physics(), 0);
+        let saved = serde_json::to_string(&p).unwrap();
+        let loaded: Project = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.steps.last(), Some(&explicit));
+    }
+
     #[test]
     fn operation_search_and_defaults_cover_all_insertable_ops() {
         let all = operations("");
@@ -735,7 +786,8 @@ mod tests {
             p.set_auto(true);
             for &(op, name) in OPS.iter().skip(1) {
                 assert!(all.contains(&op) && operations(name).contains(&op));
-                insert(&mut p, 0, preset(op, false)).unwrap();
+                let step = new_step(op, &p);
+                insert(&mut p, 0, step).unwrap();
                 assert_eq!(p.steps[1].op, op);
             }
         }
